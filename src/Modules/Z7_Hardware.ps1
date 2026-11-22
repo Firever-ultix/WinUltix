@@ -649,15 +649,50 @@ function Get-HardwareState_IRQ {
                             foreach ($descEntry in ([WinUltix.PnpTree]::GetDescendants($instanceId))) {
                                 $childId = ($descEntry -split '\|', 2)[1]
                                 if ([string]::IsNullOrWhiteSpace($childId)) { continue }
+                                if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
+
                                 $childKey = $enumRoot.OpenSubKey($childId, $false)
                                 if ($null -ne $childKey) {
                                     try {
                                         $cClass = [string]$childKey.GetValue("Class", "")
-                                        $cName  = [string]$childKey.GetValue("FriendlyName", "")
-                                        if ($cClass -eq "DiskDrive" -and -not [string]::IsNullOrWhiteSpace($cName)) {
-                                            $shortDisk = ($cName -replace '(?i)\s*(SCSI Disk Device|NVMe Disk Device|ATA Device)\s*$', '').Trim()
+                                        $cGuid  = [string]$childKey.GetValue("ClassGUID", "")
+                                        $cSvc   = [string]$childKey.GetValue("Service", "")
+
+                                        $isDiskNode = (
+                                            $cClass  -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or
+                                            $cGuid   -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or
+                                            $cSvc    -match '^(?i)(disk|nvmedisk)$' -or
+                                            $childId -match '^(?i)(SCSI|IDE|NVME)\\DISK'
+                                        )
+                                        if (-not $isDiskNode) { continue }
+
+                                        # 4-tier zero-WMI drive model resolution (FriendlyName -> BusReportedDesc -> DeviceDesc -> PnP VEN_/PROD_)
+                                        $cName = [string]$childKey.GetValue("FriendlyName", "")
+                                        if ([string]::IsNullOrWhiteSpace($cName)) {
+                                            $cName = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId)
+                                        }
+                                        if ([string]::IsNullOrWhiteSpace($cName)) {
+                                            $cRawDesc = [string]$childKey.GetValue("DeviceDesc", "")
+                                            if ($cRawDesc -notmatch '^(?i)@(disk|nvmedisk)\.inf,') {
+                                                $cName = Format-UltixDeviceName -RawName $cRawDesc
+                                            }
+                                        }
+                                        if ([string]::IsNullOrWhiteSpace($cName) -and $childId -match '(?i)(?:VEN_([^&\\]+)&)?PROD_([^&\\]+)') {
+                                            $vPart = if ($matches[1]) { ($matches[1] -replace '_', ' ').Trim() } else { "" }
+                                            $pPart = ($matches[2] -replace '_', ' ').Trim()
+                                            if (-not [string]::IsNullOrWhiteSpace($vPart) -and $vPart -notmatch '^(?i)(NVME|ATA|SCSI)$' -and $pPart -notmatch [regex]::Escape($vPart)) {
+                                                $cName = "$vPart $pPart"
+                                            } else {
+                                                $cName = $pPart
+                                            }
+                                        }
+
+                                        if (-not [string]::IsNullOrWhiteSpace($cName)) {
+                                            $shortDisk = ($cName -replace '(?i)\s*(SCSI Disk Device|NVMe Disk Device|ATA Device|Disk Device)\s*$', '' -replace '\s+', ' ').Trim()
                                             if ($shortDisk.Length -gt 22) { $shortDisk = $shortDisk.Substring(0, 22).Trim() }
-                                            $diskNames.Add($shortDisk)
+                                            if (-not [string]::IsNullOrWhiteSpace($shortDisk) -and -not $diskNames.Contains($shortDisk)) {
+                                                $diskNames.Add($shortDisk)
+                                            }
                                         }
                                     } finally {
                                         $childKey.Dispose()
@@ -679,11 +714,35 @@ function Get-HardwareState_IRQ {
                                 $devName = $shortCtrl
                             }
                         } elseif ($isUsb -and -not [string]::IsNullOrEmpty($bdfTag)) {
-                            $shortUsb = ($devName -replace '\s*-\s*\d+[\.,]\d+\s*\(Microsoft\)', '' -replace '\s*\(Microsoft\)', '' -replace '(?i)eXtensible Host Controller', 'XHCI').Trim()
-                            if ($shortUsb -notmatch '(?i)XHCI' -and $svcName -match '^(?i)USBXHCI$') {
-                                $shortUsb = "$shortUsb XHCI"
+                            $shortUsb = ($devName `
+                                -replace '\s*-\s*\d+[\.,]\d+\s*\(Microsoft\)', '' `
+                                -replace '\s*\(Microsoft\)', '' `
+                                -replace '(?i)\(TM\)|\(R\)', '' `
+                                -replace '(?i)xHCI Compliant Host Controller', 'xHCI' `
+                                -replace '(?i)eXtensible Host Controller', 'xHCI' `
+                                -replace '\s+', ' ').Trim()
+                            if ($shortUsb -notmatch '(?i)(xHCI|USB4)' -and $svcName -match '^(?i)USBXHCI$') {
+                                $shortUsb = "$shortUsb xHCI"
                             }
-                            $devName = "$shortUsb [$bdfTag]"
+
+                            if ($svcName -match '^(?i)USB4' -or $shortUsb -match '(?i)Host Router') {
+                                $devName = "$shortUsb [$bdfTag]"
+                            } else {
+                                $usbParents = @([WinUltix.PnpTree]::GetParentChain($instanceId))
+                                $usbHops    = @($usbParents | Where-Object { $_ -like "PCI\*" }).Count
+                                $routeTag   = if ($venName -match 'DEV_43[A-F0-9]{2}' -or $devName -match '(?i)Chipset') {
+                                    "PCH"
+                                } elseif ($venName -match 'VEN_8086' -and $usbHops -eq 0 -and $devName -notmatch '(?i)(USB4|Thunderbolt)') {
+                                    "DMI"
+                                } elseif ($usbHops -le 1) {
+                                    "SoC"
+                                } elseif ($venName -match 'DEV_2426' -or $devName -match '(?i)USB4') {
+                                    "USB4"
+                                } else {
+                                    "Bridge"
+                                }
+                                $devName = "$shortUsb [$bdfTag | $routeTag]"
+                            }
                         } elseif ($isAudio) {
                             $codecNames = [System.Collections.Generic.List[string]]::new()
                             if ($null -ne $enumRoot) {
@@ -799,7 +858,7 @@ function Get-HardwareState_IRQ {
                             $deviceRole = "USB"
                             if ($isOnCore0) {
                                 $sortRank   = 10
-                                $adviceText = "Optional C1 (HID via Wdf01000)"
+                                $adviceText = "Optional C2 (HID via Wdf01000)"
                             } else {
                                 $sortRank   = 11
                                 $adviceText = "✓ Offloaded (HID via Wdf01000)"
@@ -2158,6 +2217,241 @@ function Show-CPPCModal {
     try { [void]$modal.ShowDialog($global:form) } finally { $modal.Dispose() }
 }
 
+function Get-UltixPciEndpointSummary {
+    param(
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [string]$DeviceRole = "Other"
+    )
+
+    $enumRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
+    if ($null -eq $enumRoot) {
+        return [PSCustomObject]@{ Text = "ATTACHED : Enum registry unavailable."; IsAlert = $false }
+    }
+
+    try {
+        if ($DeviceRole -eq "USB") {
+            $descendants = @([WinUltix.PnpTree]::GetDescendants($InstanceId))
+            $hubDepths   = [System.Collections.Generic.HashSet[int]]::new()
+            $physDevices = [System.Collections.Generic.List[PSCustomObject]]::new()
+            $currentPhys = $null
+
+            foreach ($entry in $descendants) {
+                $parts = $entry -split '\|', 2
+                if ($parts.Count -lt 2) { continue }
+                $depth = [int]$parts[0]
+                $devId = $parts[1]
+
+                foreach ($stale in @($hubDepths)) {
+                    if ($stale -ge $depth) { [void]$hubDepths.Remove($stale) }
+                }
+
+                if ($devId -match '^(?i)(BTHENUM|BTHLE|SWD|MMDEVAPI)\\') { continue }
+                if ([WinUltix.PnpTree]::GetDeviceConfigStatus($devId) -ne 0) { continue }
+
+                if ($devId -match '^USB\\ROOT_HUB') {
+                    [void]$hubDepths.Add($depth)
+                    continue
+                }
+
+                $dKey = $enumRoot.OpenSubKey($devId, $false)
+                if ($null -eq $dKey) { continue }
+                $dRawDesc = ""; $dFriend = ""; $dSvc = ""; $dCls = ""
+                try {
+                    $dRawDesc = [string]$dKey.GetValue("DeviceDesc", "")
+                    $dFriend  = [string]$dKey.GetValue("FriendlyName", "")
+                    $dSvc     = [string]$dKey.GetValue("Service", "")
+                    $dCls     = [string]$dKey.GetValue("Class", "")
+                } finally {
+                    $dKey.Dispose()
+                }
+
+                $rawDName = if ($dRawDesc -match '^@(usb|input|keyboard|msmouse|usbhub3|hidclass|hidserv)\.inf,') { $dRawDesc } elseif (-not [string]::IsNullOrWhiteSpace($dFriend)) { $dFriend } else { $dRawDesc }
+                $dName    = Format-UltixDeviceName -RawName $rawDName
+                $busDesc  = if ($devId -match '^USB\\') { [WinUltix.UsbProberV2]::GetBusReportedDesc($devId) } else { "" }
+
+                if ($dSvc -match '^(?i)(USBHUB3|usbhub)$') {
+                    [void]$hubDepths.Add($depth)
+                }
+
+                $isDirectChild = $hubDepths.Contains($depth - 1)
+                $isPhysNode    = (
+                    $isDirectChild -and
+                    $devId -match '^USB\\(?!ROOT_HUB)[^\\]+\\[^\\]+$' -and
+                    $devId -notmatch '(?i)&MI_' -and
+                    (-not [string]::IsNullOrWhiteSpace($dSvc))
+                )
+
+                if ($isPhysNode) {
+                    $currentPhys = [PSCustomObject]@{
+                        Depth       = $depth
+                        DevId       = $devId
+                        BusName     = $busDesc
+                        BaseName    = $dName
+                        BaseService = $dSvc
+                        BaseClass   = $dCls
+                        Children    = [System.Collections.Generic.List[PSCustomObject]]::new()
+                    }
+                    $physDevices.Add($currentPhys)
+                } elseif ($null -ne $currentPhys -and $depth -gt $currentPhys.Depth) {
+                    $currentPhys.Children.Add([PSCustomObject]@{
+                        DevId   = $devId
+                        Name    = $dName
+                        BusName = $busDesc
+                        Service = $dSvc
+                        Class   = $dCls
+                    })
+                }
+            }
+
+            $labels      = [System.Collections.Generic.List[string]]::new()
+            $seen        = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $hubCount    = 0
+            $hasMouse    = $false
+            $hasHeavy    = $false
+
+            foreach ($phys in $physDevices) {
+                $nodes = @([PSCustomObject]@{ DevId = $phys.DevId; Name = $phys.BaseName; BusName = $phys.BusName; Service = $phys.BaseService; Class = $phys.BaseClass }) + @($phys.Children)
+
+                $bestName = $phys.BusName
+                if ([string]::IsNullOrWhiteSpace($bestName) -or $bestName -match '^(?i)(USB Receiver|USB Composite Device|Generic|USB Input Device|HID-compliant)') {
+                    foreach ($n in $nodes) {
+                        if (-not [string]::IsNullOrWhiteSpace($n.BusName) -and $n.BusName -notmatch '^(?i)(USB Receiver|USB Composite Device|Generic|USB Input Device)') {
+                            $bestName = $n.BusName; break
+                        }
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($bestName) -or $bestName -match '^(?i)(USB Composite Device|Generic|USB Input Device|HID-compliant)') {
+                    foreach ($n in $nodes) {
+                        if (-not [string]::IsNullOrWhiteSpace($n.Name) -and $n.Name -notmatch '^(?i)(USB Composite Device|USB Input Device|HID Keyboard Device|HID-compliant|Generic)') {
+                            $bestName = $n.Name; break
+                        }
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($bestName)) { $bestName = $phys.BaseName }
+
+                $isHub = ($phys.BaseService -match '^(?i)(USBHUB3|usbhub)$')
+                if ($isHub) { $hubCount++; continue }
+
+                $isMcu  = ($bestName -match '(?i)(AURA\s*LED|Mystic\s*Light|RGB\s*Fusion|Polychrome|ITE\s*Device|Nuvoton)')
+                $isRx   = ($bestName -match '(?i)(Receiver|Lightspeed|HyperSpeed|Dongle|2\.4G|Unifying|Bolt)')
+                $isBt   = ($phys.BaseClass -eq "Bluetooth" -or $phys.BaseService -match '^(?i)(BTHUSB|BTHMINI|ibtusb|BtFilter|RtkBtFilter)$' -or $bestName -match '(?i)\b(BT|Bluetooth)\b')
+                $isCard = $false; $isStor = $false; $isAud = $false; $isVr = $false; $isCam = $false
+                $hasMou = $false; $hasKbd = $false; $mi00Mou = $false; $mi00Kbd = $false
+
+                foreach ($n in $nodes) {
+                    if ($isBt) { break }
+                    if ($n.Service -match '^(?i)(AmUStor|rtsuer)$' -or $bestName -match '(?i)Card\s*Reader') { $isCard = $true }
+                    elseif ($n.Service -match '^(?i)(USBSTOR|UASPStor)$' -or $n.Class -eq "DiskDrive") { $isStor = $true }
+                    elseif ($n.Class -eq "Bluetooth" -or $n.Service -match '^(?i)(BTHUSB|BTHMINI|ibtusb)$') { $isBt = $true }
+                    elseif ($n.Class -eq "Media" -or $n.Service -match '^(?i)(usbaudio|usbaudio2|iFiUsbAudio)' -or $n.Name -match '(?i)(DAC|iFi|Audio|Headset|Microphone|Sound)') {
+                        if ($n.Class -ne "AudioEndpoint" -and $n.Class -ne "SoftwareDevice") { $isAud = $true }
+                    }
+                    elseif ($n.Name -match '(?i)(Index|Steam Frame|VR|HMD|Watchman|Tracker|Beyond)') { $isVr = $true }
+                    elseif ($n.Service -eq "usbvideo" -or $n.Class -in @("Camera", "Image")) { $isCam = $true }
+                    elseif ($n.Service -eq "mouhid" -or $n.Class -eq "Mouse") {
+                        $hasMou = $true
+                        if ($n.DevId -match '(?i)&MI_00' -or $n.DevId -notmatch '(?i)&MI_0[1-9]') { $mi00Mou = $true }
+                    }
+                    elseif ($n.Service -eq "kbdhid" -or $n.Class -eq "Keyboard") {
+                        $hasKbd = $true
+                        if ($n.DevId -match '(?i)&MI_00' -or $n.DevId -notmatch '(?i)&MI_0[1-9]') { $mi00Kbd = $true }
+                    }
+                }
+
+                $tag = if ($isMcu) { "[MCU]" }
+                elseif ($isBt)     { "[BT]" }
+                elseif ($isCard)   { "[CARD]" }
+                elseif ($isStor)   { $hasHeavy = $true; "[STORAGE]" }
+                elseif ($isVr)     { "[VR]" }
+                elseif ($isAud)    { $hasHeavy = $true; "[AUDIO]" }
+                elseif ($isCam)    { $hasHeavy = $true; "[CAM]" }
+                elseif ($hasMou -and $hasKbd) {
+                    if ($isRx -or $mi00Mou -or -not $mi00Kbd) { $hasMouse = $true; "[MOUSE]" } else { "[KBD]" }
+                }
+                elseif ($hasMou -or ($isRx -and -not $hasKbd)) { $hasMouse = $true; "[MOUSE]" }
+                elseif ($hasKbd)   { "[KBD]" }
+                else               { "[HID]" }
+
+                $entryText = "$tag $bestName"
+                if ($seen.Add($entryText)) { $labels.Add($entryText) }
+            }
+
+            if ($labels.Count -gt 0) {
+                $joined = $labels -join "  |  "
+                $isContention = ($hasMouse -and $hasHeavy)
+                $prefix = if ($isContention) { "ATTACHED [!] CONTENTION : " } else { "ATTACHED : " }
+                $full = "$prefix$joined"
+                if ($full.Length -gt 162) { $full = $full.Substring(0, 159).TrimEnd() + "..." }
+                return [PSCustomObject]@{ Text = $full; IsAlert = $isContention }
+            }
+            if ($InstanceId -match 'DEV_15B8') {
+                return [PSCustomObject]@{ Text = "ATTACHED : Internal SoC USB 2.0 node (unrouted on desktop PCB)"; IsAlert = $false }
+            }
+            $hubNote = if ($hubCount -gt 0) { " ($hubCount passive onboard hub(s))" } else { "" }
+            return [PSCustomObject]@{ Text = "ATTACHED : Idle Root Hub - no active external USB devices$hubNote"; IsAlert = $false }
+        }
+
+        if ($DeviceRole -eq "Storage") {
+            $driveCounts = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $seenIds     = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($entry in ([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
+                $childId = ($entry -split '\|', 2)[1]
+                if ([string]::IsNullOrWhiteSpace($childId) -or -not $seenIds.Add($childId)) { continue }
+                if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
+                $cKey = $enumRoot.OpenSubKey($childId, $false)
+                if ($null -eq $cKey) { continue }
+                try {
+                    $cClass = [string]$cKey.GetValue("Class", "")
+                    $cGuid  = [string]$cKey.GetValue("ClassGUID", "")
+                    $cSvc   = [string]$cKey.GetValue("Service", "")
+                    $isDisk = ($cClass -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or $cGuid -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or $cSvc -match '^(?i)(disk|nvmedisk)$' -or $childId -match '^(?i)(SCSI|IDE|NVME)\\DISK')
+                    if (-not $isDisk) { continue }
+                    $name = [string]$cKey.GetValue("FriendlyName", "")
+                    if ([string]::IsNullOrWhiteSpace($name)) { $name = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId) }
+                    if ([string]::IsNullOrWhiteSpace($name) -and $childId -match '(?i)PROD_([^&\\]+)') { $name = ($matches[1] -replace '_', ' ').Trim() }
+                    if (-not [string]::IsNullOrWhiteSpace($name)) {
+                        $driveCounts[$name] = if ($driveCounts.Contains($name)) { $driveCounts[$name] + 1 } else { 1 }
+                    }
+                } finally {
+                    $cKey.Dispose()
+                }
+            }
+            $driveLabels = [System.Collections.Generic.List[string]]::new()
+            foreach ($k in $driveCounts.Keys) {
+                $cnt = $driveCounts[$k]
+                $driveLabels.Add($(if ($cnt -gt 1) { "${cnt}x $k" } else { $k }))
+            }
+            $txt = if ($driveLabels.Count -gt 0) { "DRIVES   : $($driveLabels -join '  |  ')" } else { "DRIVES   : Empty storage controller (no active drives attached)" }
+            return [PSCustomObject]@{ Text = $txt; IsAlert = $false }
+        }
+
+        if ($DeviceRole -eq "Audio") {
+            $codecs = [System.Collections.Generic.List[string]]::new()
+            foreach ($entry in ([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
+                $childId = ($entry -split '\|', 2)[1]
+                if ([string]::IsNullOrWhiteSpace($childId)) { continue }
+                if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
+                if ($childId -notmatch '^(?i)(HDAUDIO|INTELAUDIO|ACP)\\') { continue }
+                $cKey = $enumRoot.OpenSubKey($childId, $false)
+                if ($null -eq $cKey) { continue }
+                try {
+                    $fn = [string]$cKey.GetValue("FriendlyName", "")
+                    if ([string]::IsNullOrWhiteSpace($fn)) { $fn = Format-UltixDeviceName -RawName ([string]$cKey.GetValue("DeviceDesc", "")) }
+                    if (-not [string]::IsNullOrWhiteSpace($fn) -and -not $codecs.Contains($fn)) { $codecs.Add($fn) }
+                } finally {
+                    $cKey.Dispose()
+                }
+            }
+            $txt = if ($codecs.Count -gt 0) { "CODECS   : $($codecs -join '  |  ')" } else { "CODECS   : No active HDAUDIO child codec endpoints" }
+            return [PSCustomObject]@{ Text = $txt; IsAlert = $false }
+        }
+
+        return [PSCustomObject]@{ Text = "PCI PATH : $InstanceId"; IsAlert = $false }
+    } finally {
+        $enumRoot.Dispose()
+    }
+}
+
 function Show-MsiModal {
     param ([string]$Title, [string]$Description)
     
@@ -2193,13 +2487,13 @@ function Show-MsiModal {
     $lblPrio = New-Object System.Windows.Forms.Label
     $lblPrio.Text = "Priority:"
     $lblPrio.Location = New-Object System.Drawing.Point(15, 169)
-    $lblPrio.Size = New-Object System.Drawing.Size(55, 22)
+    $lblPrio.Size = New-Object System.Drawing.Size(52, 22)
     $lblPrio.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
     $lblPrio.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
     $comboPrio = New-Object System.Windows.Forms.ComboBox
-    $comboPrio.Location = New-Object System.Drawing.Point(72, 166)
-    $comboPrio.Size = New-Object System.Drawing.Size(140, 25)
+    $comboPrio.Location = New-Object System.Drawing.Point(69, 166)
+    $comboPrio.Size = New-Object System.Drawing.Size(132, 25)
     $comboPrio.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
     $comboPrio.ForeColor = [System.Drawing.Color]::White
     $comboPrio.DropDownStyle = "DropDownList"
@@ -2207,32 +2501,57 @@ function Show-MsiModal {
     [void]$comboPrio.Items.AddRange(@("Keep Current", "High (3)", "Normal (2)", "Low (1)", "Undefined (Default)"))
     $comboPrio.SelectedIndex = 0
 
-    $chkOffloadCore0 = New-Object System.Windows.Forms.CheckBox
-    $chkOffloadCore0.Text = "Offload C0 -> C1"
-    $chkOffloadCore0.Location = New-Object System.Drawing.Point(222, 168)
-    $chkOffloadCore0.Size = New-Object System.Drawing.Size(135, 24)
-    $chkOffloadCore0.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
-    $chkOffloadCore0.ForeColor = [System.Drawing.Color]::LightGray
-    $chkOffloadCore0.Checked = $false
+    $lblTargetCore = New-Object System.Windows.Forms.Label
+    $lblTargetCore.Text = "IRQ Core:"
+    $lblTargetCore.Location = New-Object System.Drawing.Point(209, 169)
+    $lblTargetCore.Size = New-Object System.Drawing.Size(66, 22)
+    $lblTargetCore.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblTargetCore.ForeColor = [System.Drawing.Color]::LightSkyBlue
+
+    $targetCoreChoices = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $targetCoreChoices.Add([PSCustomObject]@{ Label = "Keep Current"; Mode = "Keep"; CoreIndex = -1; Mask = [uint64]0 })
+    [int64[]]$physCoreMasks = Get-UltixPhysicalCoreMasks
+    for ($cIdx = 1; $cIdx -lt $physCoreMasks.Count; $cIdx++) {
+        [uint64]$cMaskU64 = [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$physCoreMasks[$cIdx]), 0)
+        $targetCoreChoices.Add([PSCustomObject]@{
+            Label     = "Offload -> C$cIdx (0x$($cMaskU64.ToString('X')))"
+            Mode      = "Pin"
+            CoreIndex = $cIdx
+            Mask      = $cMaskU64
+        })
+    }
+    $targetCoreChoices.Add([PSCustomObject]@{ Label = "Default (Core 0 / Auto)"; Mode = "Default"; CoreIndex = 0; Mask = [uint64]0 })
+
+    $comboTargetCore = New-Object System.Windows.Forms.ComboBox
+    $comboTargetCore.Location = New-Object System.Drawing.Point(277, 166)
+    $comboTargetCore.Size = New-Object System.Drawing.Size(178, 25)
+    $comboTargetCore.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
+    $comboTargetCore.ForeColor = [System.Drawing.Color]::White
+    $comboTargetCore.DropDownStyle = "DropDownList"
+    $comboTargetCore.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+    foreach ($choice in $targetCoreChoices) {
+        [void]$comboTargetCore.Items.Add($choice.Label)
+    }
+    $comboTargetCore.SelectedIndex = 0
 
     $chkShowKernel = New-Object System.Windows.Forms.CheckBox
     $chkShowKernel.Text = "Show OS Kernel .sys"
-    $chkShowKernel.Location = New-Object System.Drawing.Point(362, 168)
-    $chkShowKernel.Size = New-Object System.Drawing.Size(150, 24)
+    $chkShowKernel.Location = New-Object System.Drawing.Point(464, 168)
+    $chkShowKernel.Size = New-Object System.Drawing.Size(148, 24)
     $chkShowKernel.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
     $chkShowKernel.ForeColor = [System.Drawing.Color]::Cyan
     $chkShowKernel.Checked = $true
 
     $lblSort = New-Object System.Windows.Forms.Label
     $lblSort.Text = "Sort By:"
-    $lblSort.Location = New-Object System.Drawing.Point(518, 169)
-    $lblSort.Size = New-Object System.Drawing.Size(55, 22)
+    $lblSort.Location = New-Object System.Drawing.Point(618, 169)
+    $lblSort.Size = New-Object System.Drawing.Size(54, 22)
     $lblSort.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
     $lblSort.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
     $comboSort = New-Object System.Windows.Forms.ComboBox
-    $comboSort.Location = New-Object System.Drawing.Point(575, 166)
-    $comboSort.Size = New-Object System.Drawing.Size(230, 25)
+    $comboSort.Location = New-Object System.Drawing.Point(674, 166)
+    $comboSort.Size = New-Object System.Drawing.Size(236, 25)
     $comboSort.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
     $comboSort.ForeColor = [System.Drawing.Color]::White
     $comboSort.DropDownStyle = "DropDownList"
@@ -2255,7 +2574,7 @@ function Show-MsiModal {
 
     $listView = New-Object System.Windows.Forms.ListView
     $listView.Location = New-Object System.Drawing.Point(15, 200)
-    $listView.Size = New-Object System.Drawing.Size(1235, 498)
+    $listView.Size = New-Object System.Drawing.Size(1235, 452)
     $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
     $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 230, 236, 242)
     $listView.BorderStyle = "FixedSingle"
@@ -2266,6 +2585,51 @@ function Show-MsiModal {
     $listView.GridLines = $false
     $listView.Anchor = 'Top, Bottom, Left, Right'
     Enable-UltixDoubleBuffer -Control $listView
+
+    $lblDeviceDetails = New-Object System.Windows.Forms.Label
+    $lblDeviceDetails.UseMnemonic = $false
+    $lblDeviceDetails.Location = New-Object System.Drawing.Point(15, 658)
+    $lblDeviceDetails.Size = New-Object System.Drawing.Size(1235, 42)
+    $lblDeviceDetails.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 26)
+    $lblDeviceDetails.ForeColor = [System.Drawing.Color]::FromArgb(255, 185, 215, 238)
+    $lblDeviceDetails.Font = New-Object System.Drawing.Font("Consolas", 9.0, [System.Drawing.FontStyle]::Bold)
+    $lblDeviceDetails.BorderStyle = "FixedSingle"
+    $lblDeviceDetails.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 2)
+    $lblDeviceDetails.Anchor = 'Bottom, Left, Right'
+    $lblDeviceDetails.Text = "SELECTED : Click any PCI device or USB xHCI controller above to inspect connected hardware.`r`nATTACHED : Shows active USB endpoints (Mouse/DAC/KBD/Storage), attached NVMe/SATA drives, and PCI ID."
+
+    $endpointDetailCache = @{}
+
+    $listView.Add_SelectedIndexChanged({
+        if ($listView.SelectedItems.Count -eq 0) { return }
+        $selItem = $listView.SelectedItems[0]
+        $dev = $selItem.Tag
+        if ($null -eq $dev) { return }
+
+        if ($dev.IsKernelOnly -eq $true) {
+            $kMask   = $selItem.SubItems[6].Text
+            $kAdvice = $selItem.SubItems[7].Text
+            $lblDeviceDetails.ForeColor = [System.Drawing.Color]::FromArgb(255, 135, 195, 225)
+            $lblDeviceDetails.Text = "SELECTED : $($dev.RawDeviceName)  |  Driver: $($dev.DriverTag)  |  Inherited IRQ: $kMask`r`nDETAIL   : $kAdvice"
+            return
+        }
+
+        $instId = ([string]$dev.ActionData.DevicePath) -replace '^HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\', ''
+        if (-not $endpointDetailCache.ContainsKey($instId)) {
+            $endpointDetailCache[$instId] = Get-UltixPciEndpointSummary -InstanceId $instId -DeviceRole ([string]$dev.DeviceRole)
+        }
+        $info = $endpointDetailCache[$instId]
+
+        $hdrLine = "SELECTED : $($dev.RawDeviceName)  |  $instId  |  MSI: $($dev.MsiStatus)  |  IRQ: $($dev.AffinityLabel)"
+        if ($hdrLine.Length -gt 162) { $hdrLine = $hdrLine.Substring(0, 159).TrimEnd() + "..." }
+
+        $lblDeviceDetails.ForeColor = if ($info.IsAlert) {
+            [System.Drawing.Color]::Gold
+        } else {
+            [System.Drawing.Color]::FromArgb(255, 185, 220, 240)
+        }
+        $lblDeviceDetails.Text = "$hdrLine`r`n$($info.Text)"
+    }.GetNewClosure())
 
     # Zero-glare dark engineering palette matching Show-UltixGridModal
     $bgEven   = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
@@ -2525,6 +2889,7 @@ function Show-MsiModal {
         $listView.ListViewItemSorter = $null
         $listView.Items.Clear()
         $pciServiceKeys.Clear()
+        $endpointDetailCache.Clear()
         $auditData = Get-HardwareState_IRQ
 
         # Compute inherited IRQ Mask summary per hardware role (GPU, NIC, USB, Storage, Audio) for KERNEL rows
@@ -2764,9 +3129,9 @@ function Show-MsiModal {
     $dpcTimer.Start()
 
     $btnSelRec.Tag = @{
-        ListView   = $listView
-        ChkOffload = $chkOffloadCore0
-        ComboPrio  = $comboPrio
+        ListView        = $listView
+        ComboTargetCore = $comboTargetCore
+        ComboPrio       = $comboPrio
     }
     $btnSelRec.Add_Click({
         $ctx = $this.Tag
@@ -2784,18 +3149,15 @@ function Show-MsiModal {
             [System.Windows.Forms.MessageBox]::Show("All primary GPU and Network controllers are already offloaded from Core 0.", "WinUltix - MSI & IRQ Enforcer") | Out-Null
             return
         }
-        $ctx.ChkOffload.Checked = $true
+        if ($ctx.ComboTargetCore.SelectedIndex -eq 0 -and $ctx.ComboTargetCore.Items.Count -gt 1) {
+            $ctx.ComboTargetCore.SelectedIndex = 1
+        }
         if ($ctx.ComboPrio.SelectedIndex -eq 0) { $ctx.ComboPrio.SelectedIndex = 1 }
     })
 
-    $getOffloadMaskBytes = ({
-        [int64[]]$masks = Get-UltixPhysicalCoreMasks
-        [uint64]$maskVal = if ($masks.Count -ge 2) {
-            [uint64]$masks[1]
-        } else {
-            12
-        }
-        $fullBytes = [BitConverter]::GetBytes($maskVal)
+    $getCoreMaskBytes = ({
+        param([uint64]$MaskVal)
+        $fullBytes = [BitConverter]::GetBytes($MaskVal)
         $len = 8
         while ($len -gt 1 -and $fullBytes[$len - 1] -eq 0) { $len-- }
         [byte[]]$trimmed = New-Object byte[] $len
@@ -2826,8 +3188,9 @@ function Show-MsiModal {
         $changed = 0
         $bRoot = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
         $prioSelection = [string]$comboPrio.SelectedItem
-        $doOffload     = $chkOffloadCore0.Checked
-        [byte[]]$offloadBytes = if ($doOffload) { &$getOffloadMaskBytes } else { $null }
+        $affIdx = $comboTargetCore.SelectedIndex
+        $affChoice = if ($affIdx -ge 0 -and $affIdx -lt $targetCoreChoices.Count) { $targetCoreChoices[$affIdx] } else { $targetCoreChoices[0] }
+        [byte[]]$offloadBytes = if ($affChoice.Mode -eq "Pin" -and $affChoice.Mask -gt 0) { &$getCoreMaskBytes $affChoice.Mask } else { $null }
         
         foreach ($lvItem in $listView.CheckedItems) {
             $dev = $lvItem.Tag
@@ -2879,12 +3242,15 @@ function Show-MsiModal {
                         Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -Module "Z7_Hardware"
                     }
                     Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-                    if ($doOffload) {
+                    if ($affChoice.Mode -eq "Pin") {
                         Write-GUI "    [*] Enforced/preserved Multi-Queue 'Spread' (DevicePolicy=5) on storage controller: $($dev.RawDeviceName)"
                     }
-                } elseif ($doOffload -and $null -ne $offloadBytes) {
+                } elseif ($affChoice.Mode -eq "Pin" -and $null -ne $offloadBytes) {
                     Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 4 -Type DWord -Module "Z7_Hardware"
                     Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value $offloadBytes -Type Binary -Module "Z7_Hardware"
+                } elseif ($affChoice.Mode -eq "Default") {
+                    Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -Module "Z7_Hardware"
+                    Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
                 }
             }
 
@@ -3015,7 +3381,7 @@ function Show-MsiModal {
     $lblIrqLegend.Padding = New-Object System.Windows.Forms.Padding(8, 4, 4, 2)
     $lblIrqLegend.Anchor = 'Bottom, Left, Right'
 
-    $modal.Controls.AddRange(@($lblDesc, $lblWarning, $lblDpcMonitor, $lblDpcLegend, $lblPrio, $comboPrio, $chkOffloadCore0, $chkShowKernel, $lblSort, $comboSort, $listView, $lblIrqLegend))
+    $modal.Controls.AddRange(@($lblDesc, $lblWarning, $lblDpcMonitor, $lblDpcLegend, $lblPrio, $comboPrio, $lblTargetCore, $comboTargetCore, $chkShowKernel, $lblSort, $comboSort, $listView, $lblDeviceDetails, $lblIrqLegend))
     try {
         [void]$modal.ShowDialog($global:form)
     } finally {
@@ -3880,13 +4246,12 @@ function Get-UsbTopologyMap {
 
     $controllers = [System.Collections.Generic.List[PSCustomObject]]::new()
     $nativeCores = @([WinUltix.CpuTopology]::GetProcessorCores())
-    [int64[]]$coreMasks = if ($nativeCores.Count -gt 0) {
-        @($nativeCores | ForEach-Object { [int64]$_.Mask })
+    [uint64[]]$coreMasksU64 = if ($nativeCores.Count -gt 0) {
+        @($nativeCores | ForEach-Object { [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$_.Mask), 0) })
     } else {
-        @([int64]3, [int64]12)
+        @([uint64]3, [uint64]12)
     }
-    [uint64]$core0Mask = if ($coreMasks.Count -ge 1) { [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$coreMasks[0]), 0) } else { 3 }
-    [uint64]$core1Mask = if ($coreMasks.Count -ge 2) { [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$coreMasks[1]), 0) } else { 12 }
+    [uint64]$core0Mask = if ($coreMasksU64.Count -ge 1) { $coreMasksU64[0] } else { [uint64]3 }
 
     $pciRoot  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
     $enumRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
@@ -3915,6 +4280,12 @@ function Get-UsbTopologyMap {
                         $rawCtrlName = if ($rawDescAttr -match '^@usbxhci\.inf,') { $rawDescAttr } elseif (-not [string]::IsNullOrWhiteSpace($rawFriendly)) { $rawFriendly } else { $rawDescAttr }
                         $ctrlName    = Format-UltixDeviceName -RawName $rawCtrlName
 
+                        $locInfo = [string]$instKey.GetValue("LocationInformation", "")
+                        $bdfTag  = ""
+                        if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$' -or $locInfo -match '(\d+)\D+(\d+)\D+(\d+)\s*$') {
+                            $bdfTag = ("B{0:X2}:{1:X2}.{2}" -f [int]$matches[1], [int]$matches[2], [int]$matches[3])
+                        }
+
                         $parents = @([WinUltix.PnpTree]::GetParentChain($instanceId))
                         $pciBridgeHops = @($parents | Where-Object { $_ -like "PCI\*" }).Count
 
@@ -3942,7 +4313,9 @@ function Get-UsbTopologyMap {
                             try {
                                 $devPol = $affKey.GetValue("DevicePolicy", $null)
                                 $rawMaskObj = $affKey.GetValue("AssignmentSetOverride", $null)
-                                if ($devPol -eq 4 -and $null -ne $rawMaskObj) {
+                                if ($devPol -eq 5) {
+                                    $irqTag = "Spread (All Cores)"
+                                } elseif ($devPol -eq 4 -and $null -ne $rawMaskObj) {
                                     [uint64]$mVal = 0
                                     if ($rawMaskObj -is [byte[]]) {
                                         for ($b = 0; $b -lt [math]::Min(8, $rawMaskObj.Length); $b++) {
@@ -3952,7 +4325,24 @@ function Get-UsbTopologyMap {
                                         $mVal = [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$rawMaskObj), 0)
                                     }
                                     if ($mVal -gt 0) {
-                                        $cHint = if ($mVal -eq $core1Mask) { " (C1 Offloaded)" } elseif (($mVal -band $core0Mask) -ne 0) { " (C0)" } else { "" }
+                                        $cHint = ""
+                                        for ($cIdx = 0; $cIdx -lt $coreMasksU64.Count; $cIdx++) {
+                                            $cm = $coreMasksU64[$cIdx]
+                                            if (($mVal -band $cm) -eq $mVal) {
+                                                $cHint = if ($cIdx -eq 0) { " (C0)" } else { " (C$cIdx Offloaded)" }
+                                                break
+                                            }
+                                        }
+                                        if ([string]::IsNullOrEmpty($cHint)) {
+                                            $hitCores = [System.Collections.Generic.List[string]]::new()
+                                            for ($cIdx = 0; $cIdx -lt $coreMasksU64.Count; $cIdx++) {
+                                                if (($mVal -band $coreMasksU64[$cIdx]) -ne 0) { $hitCores.Add("C$cIdx") }
+                                            }
+                                            if ($hitCores.Count -gt 0) {
+                                                $offSuffix = if (($mVal -band $core0Mask) -eq 0) { " Offloaded" } else { "" }
+                                                $cHint = " ($($hitCores -join '+')$offSuffix)"
+                                            }
+                                        }
                                         $irqTag = "0x$($mVal.ToString('X'))$cHint"
                                     }
                                 }
@@ -4260,6 +4650,7 @@ function Get-UsbTopologyMap {
 
                         $controllers.Add([PSCustomObject]@{
                             ControllerName = $ctrlName
+                            BdfTag         = $bdfTag
                             InstanceId     = $instanceId
                             RoutingBadge   = $routingBadge
                             PortSummary    = $portMapSummary
@@ -4273,6 +4664,7 @@ function Get-UsbTopologyMap {
                     } catch {
                         $controllers.Add([PSCustomObject]@{
                             ControllerName = "PCI\$venName\$instName"
+                            BdfTag         = ""
                             InstanceId     = "PCI\$venName\$instName"
                             RoutingBadge   = "[PROBE WARNING]"
                             PortSummary    = "Controller probe error: $($_.Exception.Message)"
@@ -4296,7 +4688,7 @@ function Get-UsbTopologyMap {
         if ($null -ne $enumRoot) { $enumRoot.Dispose() }
     }
 
-    return @($controllers | Sort-Object PciHops, ControllerName)
+    return @($controllers | Sort-Object PciHops, BdfTag, ControllerName)
 }
 
 function Show-UsbTopologyModal {
@@ -4413,7 +4805,8 @@ function Show-UsbTopologyModal {
                 $idx++
                 $hdrColor = if ($ctrl.RoutingBadge -match "CPU DIRECT") { [System.Drawing.Color]::Cyan } else { [System.Drawing.Color]::LightSkyBlue }
                 & $ctxAppend "================================================================================`r`n" ([System.Drawing.Color]::FromArgb(255, 70, 70, 70))
-                & $ctxAppend "CONTROLLER #$idx : $($ctrl.ControllerName)`r`n" $hdrColor
+                $bdfHeader = if (-not [string]::IsNullOrWhiteSpace($ctrl.BdfTag)) { " [$($ctrl.BdfTag)]" } else { "" }
+                & $ctxAppend "CONTROLLER #$idx$bdfHeader : $($ctrl.ControllerName)`r`n" $hdrColor
                 & $ctxAppend "  PCIe Routing : $($ctrl.RoutingBadge)`r`n" $hdrColor
                 & $ctxAppend "  PCI ID & IRQ : $($ctrl.InstanceId) | MSI: $(if($ctrl.MsiEnabled){'ON'}else{'OFF'}) | IRQ: $($ctrl.IrqAffinity)`r`n" ([System.Drawing.Color]::Silver)
                 & $ctxAppend "  Root Hub Map : $($ctrl.PortSummary)`r`n" ([System.Drawing.Color]::LightSkyBlue)

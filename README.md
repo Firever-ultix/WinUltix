@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/logo.png" alt="WinUltix Logo" width="128" height="128" />
   <h1>WinUltix 3.19</h1>
-  <p><b>A ~800 KB Zero-WMI Windows 11 &amp; 10 Hardware Tuner, Debloater, and System First-Aid Toolkit</b></p>
+  <p><b>A ~850 KB Zero-WMI Windows 11 &amp; 10 Hardware Tuner, Debloater, and System First-Aid Toolkit</b></p>
 </div>
 
 > 🔗 **Part of the Ultix Ecosystem:**
@@ -25,7 +25,7 @@ irm https://raw.githubusercontent.com/Firever-ultix/WinUltix/main/build/WinUltix
 ```
 
 **Prefer a standalone executable?** Download `WinUltix.exe` (`796 KB`) from **[Releases](https://github.com/Firever-ultix/WinUltix/releases)**.
-* **`WinUltix.exe` (v3.19) SHA-256:** `8009DF441BD9D885764FC0BC844744FD83B24FC33C3428A24F991C31EC30C587`
+* **`WinUltix.exe` (v3.19) SHA-256:** `8967207A0B7016B65F66ADBEDC77D4AE5E0CB3B55EF6174B26717A9F27084AA2`
 
 ---
 
