@@ -1507,14 +1507,13 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
 
                                 bool isDedicatedSsPort = ((protocols & 0x04) != 0 && (protocols & 0x02) == 0);
                                 bool isOperatingSsPlus = ((v2Flags & 0x04) != 0) || (speed >= 4);
-                                bool isOperatingSs     = ((v2Flags & 0x01) != 0) || (speed >= 3) || isDedicatedSsPort || (bcdUsb >= 0x0300);
+                                bool isOperatingSs     = ((v2Flags & 0x01) != 0) || (speed >= 3) || (isDedicatedSsPort && speed != 2);
                                 bool isSsCapableDevice = ((v2Flags & 0x02) != 0) || ((v2Flags & 0x08) != 0);
 
                                 string speedStr = "USB";
-                                if (isOperatingSsPlus || (isOperatingSs && bcdUsb >= 0x0320)) {
-                                    speedStr = (bcdUsb >= 0x0320) ? "20 Gbps SS+" : "10 Gbps SS+";
-                                } else if (isOperatingSs && bcdUsb >= 0x0310) {
-                                    speedStr = ((v2Flags & 0x08) != 0 || isDedicatedSsPort) ? "10 Gbps SS+" : "5 Gbps SS";
+                                if (isOperatingSsPlus) {
+                                    // EX_V2 bit 2 confirms >=10 Gbps (SS+); bcdUSB 0x0320 covers both Gen 2x1 (10G) and Gen 2x2 (20G)
+                                    speedStr = (bcdUsb >= 0x0320) ? "10+ Gbps SS+" : "10 Gbps SS+";
                                 } else if (isOperatingSs) {
                                     speedStr = "5 Gbps SS";
                                 } else if (speed == 2) {

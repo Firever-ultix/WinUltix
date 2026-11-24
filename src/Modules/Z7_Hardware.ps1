@@ -4288,17 +4288,23 @@ function Get-UsbTopologyMap {
 
                         $parents = @([WinUltix.PnpTree]::GetParentChain($instanceId))
                         $pciBridgeHops = @($parents | Where-Object { $_ -like "PCI\*" }).Count
+                        $hopLabel = if ($pciBridgeHops -eq 1) { "1 PCIe Hop" } else { "$pciBridgeHops PCIe Hops" }
 
+                        $routeRank = 2
                         $routingBadge = if ($venName -match 'DEV_43[A-F0-9]{2}' -or $ctrlName -match '(?i)Chipset') {
+                            $routeRank = 2
                             if ($pciBridgeHops -ge 3) { "[CHIPSET PCH (Daisy-Chained / $pciBridgeHops Hops)]" }
-                            else { "[CHIPSET PCH ($pciBridgeHops PCIe Hops)]" }
+                            else { "[CHIPSET PCH ($hopLabel)]" }
                         } elseif ($venName -match 'VEN_8086' -and $pciBridgeHops -eq 0 -and $ctrlName -notmatch '(?i)(USB4|Thunderbolt)') {
+                            $routeRank = 1
                             "[INTEL PCH INTEGRATED (DMI Link - 0 Bridge Hops)]"
                         } elseif ($pciBridgeHops -le 1) {
+                            $routeRank = 0
                             $hopTxt = if ($pciBridgeHops -eq 1) { "1 PCIe Hop" } else { "0 Bridge Hops" }
                             "[CPU DIRECT SoC LANES ($hopTxt - Lowest Latency)]"
                         } else {
-                            "[SECONDARY / PCH BRIDGE ($pciBridgeHops PCIe Hops)]"
+                            $routeRank = 2
+                            "[SECONDARY / PCH BRIDGE ($hopLabel)]"
                         }
 
                         $msiOn = $false
@@ -4356,11 +4362,15 @@ function Get-UsbTopologyMap {
                         $hubNames     = [System.Collections.Generic.List[string]]::new()
                         $hasMouse            = $false
                         $hasAudio            = $false
+                        $hasCam              = $false
                         $hasStorage          = $false
                         $hasVr               = $false
                         $hasThrottledStorage = $false
                         $throttledLabel      = ""
                         $mouseLabel          = ""
+                        $mouseIsHighSpeed    = $false
+                        $audioLabel          = ""
+                        $storageLabel        = ""
                         $conflictList        = [System.Collections.Generic.List[string]]::new()
                         $seenEpKeys          = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -4546,6 +4556,7 @@ function Get-UsbTopologyMap {
                             elseif ($isStorage) {
                                 $role = "[STORAGE]"
                                 $hasStorage = $true
+                                if ([string]::IsNullOrEmpty($storageLabel)) { $storageLabel = $bestName }
                                 $conflictList.Add("Storage: $bestName")
                                 if ($phys.LinkSpeed -match '(?i)(High-Speed|Full-Speed|480\s*Mbps|12\s*Mbps|USB\s*2\.0)') {
                                     $hasThrottledStorage = $true
@@ -4553,8 +4564,8 @@ function Get-UsbTopologyMap {
                                 }
                             }
                             elseif ($isVr)          { $role = "[VR / HMD]";    $hasVr      = $true }
-                            elseif ($isAudio)       { $role = "[AUDIO / DAC]"; $hasAudio   = $true; $conflictList.Add("DAC: $bestName") }
-                            elseif ($isCam)         { $role = "[VIDEO / CAM]"; $hasAudio   = $true; $conflictList.Add("Cam: $bestName") }
+                            elseif ($isAudio)       { $role = "[AUDIO / DAC]"; $hasAudio   = $true; if ([string]::IsNullOrEmpty($audioLabel)) { $audioLabel = $bestName }; $conflictList.Add("DAC: $bestName") }
+                            elseif ($isCam)         { $role = "[VIDEO / CAM]"; $hasCam     = $true; $conflictList.Add("Cam: $bestName") }
                             elseif ($hasMou -and $hasKbd) {
                                 if ($isWirelessRx -or $mi00IsMou -or -not $mi00IsKbd) {
                                     $role       = "[MOUSE / HID]"
@@ -4577,6 +4588,10 @@ function Get-UsbTopologyMap {
                             elseif ($phys.Children | Where-Object { $_.Class -eq "HIDClass" -or $_.Service -eq "HidUsb" }) {
                                 $role      = "[HID / INPUT]"
                                 $activeSvc = "HidUsb"
+                            }
+
+                            if ($role -eq "[MOUSE / HID]" -and $phys.LinkSpeed -match '(?i)(480\s*Mbps|High-Speed|SuperSpeed|Gbps)') {
+                                $mouseIsHighSpeed = $true
                             }
 
                             $portBadge = if ($phys.PortNumber -gt 0) {
@@ -4627,15 +4642,30 @@ function Get-UsbTopologyMap {
                             "Root Hub port descriptor unavailable"
                         }
 
+                        $isChipsetOrBridge = ($routeRank -eq 2)
                         $statusAdvice = "Optimal Isolation"
                         $severity     = "Green"
-                        if ($hasMouse -and ($hasAudio -or $hasStorage)) {
+                        if ($hasMouse -and ($hasAudio -or $hasCam -or $hasStorage)) {
                             $confTargets  = ($conflictList | Select-Object -Unique) -join ", "
                             $statusAdvice = "[!] CONTENTION: Mouse ($mouseLabel) shares XHCI bus with $confTargets!"
                             $severity     = "Red"
-                        } elseif (($hasMouse -or $hasVr) -and $routingBadge -match "CHIPSET") {
-                            $statusAdvice = "[*] Notice: Latency-sensitive Mouse/VR is on Chipset PCH instead of CPU Direct lanes"
+                        } elseif ($hasAudio -and $hasStorage) {
+                            $statusAdvice = "[*] Notice: Audio DAC ($audioLabel) shares XHCI bus with Storage ($storageLabel) - move Storage to another controller"
                             $severity     = "Yellow"
+                        } elseif ($hasVr -and $isChipsetOrBridge) {
+                            $statusAdvice = "[*] Notice: VR HMD is on Chipset PCH ($hopLabel) - move to CPU Direct lanes for stable bandwidth"
+                            $severity     = "Yellow"
+                        } elseif ($hasMouse -and $isChipsetOrBridge -and $pciBridgeHops -ge 2) {
+                            $statusAdvice = "[*] Notice: Mouse ($mouseLabel) is on multi-hop Chipset PCH ($hopLabel) - move to CPU Direct lanes"
+                            $severity     = "Yellow"
+                        } elseif ($hasMouse -and $isChipsetOrBridge -and $pciBridgeHops -le 1) {
+                            if ($mouseIsHighSpeed) {
+                                $statusAdvice = "[*] Notice: High-Speed 4K/8KHz-capable Mouse on 1-Hop PCH - CPU Direct lanes preferred"
+                                $severity     = "Yellow"
+                            } else {
+                                $statusAdvice = "Optimal Isolation (1-Hop PCH - Low Latency for 1KHz HID; CPU Direct optional)"
+                                $severity     = "Green"
+                            }
                         } elseif ($hasThrottledStorage) {
                             $statusAdvice = "[*] Notice: USB Storage [$throttledLabel] is running at USB 2.0 speed - move to a SuperSpeed port/cable"
                             $severity     = "Yellow"
@@ -4649,31 +4679,39 @@ function Get-UsbTopologyMap {
                         }
 
                         $controllers.Add([PSCustomObject]@{
-                            ControllerName = $ctrlName
-                            BdfTag         = $bdfTag
-                            InstanceId     = $instanceId
-                            RoutingBadge   = $routingBadge
-                            PortSummary    = $portMapSummary
-                            PciHops        = $pciBridgeHops
-                            MsiEnabled     = $msiOn
-                            IrqAffinity    = $irqTag
-                            Endpoints      = @($endpoints)
-                            Advice         = $statusAdvice
-                            Severity       = $severity
+                            ControllerName     = $ctrlName
+                            BdfTag             = $bdfTag
+                            InstanceId         = $instanceId
+                            RoutingBadge       = $routingBadge
+                            PortSummary        = $portMapSummary
+                            RouteRank          = $routeRank
+                            PciHops            = $pciBridgeHops
+                            MsiEnabled         = $msiOn
+                            IrqAffinity        = $irqTag
+                            Endpoints          = @($endpoints)
+                            Advice             = $statusAdvice
+                            Severity           = $severity
+                            HasAudioStorageMix = ($hasAudio -and $hasStorage -and -not $hasMouse)
+                            AudioLabel         = $audioLabel
+                            StorageLabel       = $storageLabel
                         })
                     } catch {
                         $controllers.Add([PSCustomObject]@{
-                            ControllerName = "PCI\$venName\$instName"
-                            BdfTag         = ""
-                            InstanceId     = "PCI\$venName\$instName"
-                            RoutingBadge   = "[PROBE WARNING]"
-                            PortSummary    = "Controller probe error: $($_.Exception.Message)"
-                            PciHops        = 99
-                            MsiEnabled     = $false
-                            IrqAffinity    = "Unknown"
-                            Endpoints      = @()
-                            Advice         = "[!] Failed to enumerate this USB controller node"
-                            Severity       = "Yellow"
+                            ControllerName     = "PCI\$venName\$instName"
+                            BdfTag             = ""
+                            InstanceId         = "PCI\$venName\$instName"
+                            RoutingBadge       = "[PROBE WARNING]"
+                            PortSummary        = "Controller probe error: $($_.Exception.Message)"
+                            RouteRank          = 99
+                            PciHops            = 99
+                            MsiEnabled         = $false
+                            IrqAffinity        = "Unknown"
+                            Endpoints          = @()
+                            Advice             = "[!] Failed to enumerate this USB controller node"
+                            Severity           = "Yellow"
+                            HasAudioStorageMix = $false
+                            AudioLabel         = ""
+                            StorageLabel       = ""
                         })
                     } finally {
                         $instKey.Dispose()
@@ -4688,7 +4726,16 @@ function Get-UsbTopologyMap {
         if ($null -ne $enumRoot) { $enumRoot.Dispose() }
     }
 
-    return @($controllers | Sort-Object PciHops, BdfTag, ControllerName)
+    $usableCtrlCount = @($controllers | Where-Object { $_.InstanceId -notmatch 'DEV_15B8' }).Count
+    if ($usableCtrlCount -le 2) {
+        foreach ($c in $controllers) {
+            if ($c.HasAudioStorageMix) {
+                $c.Advice = "[*] Shared Bus (2-Ctrl Board): Audio DAC ($($c.AudioLabel)) + Storage ($($c.StorageLabel)) - avoid heavy disk I/O during playback"
+            }
+        }
+    }
+
+    return @($controllers | Sort-Object RouteRank, PciHops, BdfTag, ControllerName)
 }
 
 function Show-UsbTopologyModal {
