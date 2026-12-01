@@ -26,7 +26,7 @@ irm https://raw.githubusercontent.com/Firever-ultix/WinUltix/main/build/WinUltix
 ```
 
 **Prefer a standalone app?** Download `WinUltix.exe` (`995KB`) from **[Releases](https://github.com/Firever-ultix/WinUltix/releases)**.
-* **`WinUltix.exe` (v3.33) SHA-256:** `08F96F2D465D96D03EE6442F75AAA8BA8EAE1783C8DC0B2A8CFC17805882AF0F`
+* **`WinUltix.exe` (v3.33) SHA-256:** `0C958B31AABD469028AABC9A6EFAAA8A9379D938BABB49E69A7A8E1CECAC3752`
 
 ---
 

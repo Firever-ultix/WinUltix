@@ -1799,6 +1799,9 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             [DllImport("user32.dll", SetLastError = true)]
             private static extern bool DeleteMenu(IntPtr hMenu, uint uPosition, uint uFlags);
 
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool DrawMenuBar(IntPtr hWnd);
+
             private delegate bool ConsoleCtrlDelegate(uint ctrlType);
 
             [DllImport("kernel32.dll", SetLastError = true)]
@@ -1819,13 +1822,18 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             private static bool _initialized = false;
             private static bool _isWindowsTerminal = false;
             private static bool _ownedConsole = false;
+            private static bool _closeMenuDisabled = false;
+            private static bool _ctrlHandlerInstalled = false;
+            private static bool _hasSavedInMode = false;
+            private static uint _savedInMode = 0;
             private static readonly object _stateLock = new object();
             private static readonly object _writeLock = new object();
             private static readonly ConsoleCtrlDelegate _ctrlHandler = new ConsoleCtrlDelegate(OnConsoleCtrl);
 
             private static bool OnConsoleCtrl(uint ctrlType) {
-                if (ctrlType == 2) {
-                    SetVisible(false);
+                // CTRL_C_EVENT (0) and CTRL_BREAK_EVENT (1) are cancellable and prevent accidental abort when no text is selected.
+                // CTRL_CLOSE_EVENT (2) cannot be cancelled in Win32; returning true only stalls shutdown up to 5s before forced termination.
+                if (ctrlType == 0 || ctrlType == 1) {
                     return true;
                 }
                 return false;
@@ -1915,11 +1923,14 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                         }
                         if (hWnd != IntPtr.Zero && !_initialized) {
                             SetConsoleTitleW("WinUltix - Live Expert Command & Output Stream");
-                            SetConsoleCtrlHandler(_ctrlHandler, true);
-                            if (_ownedConsole) {
+                            if (!_ctrlHandlerInstalled) {
+                                _ctrlHandlerInstalled = SetConsoleCtrlHandler(_ctrlHandler, true);
+                            }
+                            if (!_isWindowsTerminal) {
                                 IntPtr hMenu = GetSystemMenu(hWnd, false);
-                                if (hMenu != IntPtr.Zero) {
-                                    DeleteMenu(hMenu, SC_CLOSE, MF_BYCOMMAND);
+                                if (hMenu != IntPtr.Zero && DeleteMenu(hMenu, SC_CLOSE, MF_BYCOMMAND)) {
+                                    _closeMenuDisabled = true;
+                                    DrawMenuBar(hWnd);
                                 }
                             }
                             IntPtr hOut = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -1935,6 +1946,10 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                             IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
                             uint inMode;
                             if (hIn != IntPtr.Zero && GetConsoleMode(hIn, out inMode)) {
+                                if (!_ownedConsole && !_hasSavedInMode) {
+                                    _savedInMode = inMode;
+                                    _hasSavedInMode = true;
+                                }
                                 uint cleanIn = (inMode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT)) | ENABLE_EXTENDED_FLAGS;
                                 SetConsoleMode(hIn, cleanIn);
                             }
@@ -1956,11 +1971,31 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             public static void Shutdown() {
                 lock (_stateLock) {
                     _visible = false;
-                    if (_isWindowsTerminal) return;
+                    if (_ctrlHandlerInstalled) {
+                        SetConsoleCtrlHandler(_ctrlHandler, false);
+                        _ctrlHandlerInstalled = false;
+                    }
+                    if (!_ownedConsole && _hasSavedInMode) {
+                        IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
+                        if (hIn != IntPtr.Zero && hIn != new IntPtr(-1)) {
+                            SetConsoleMode(hIn, _savedInMode);
+                        }
+                        _hasSavedInMode = false;
+                    }
+                    if (_isWindowsTerminal) {
+                        _initialized = false;
+                        return;
+                    }
                     IntPtr hWnd = GetConsoleWindow();
                     if (hWnd != IntPtr.Zero) {
+                        if (_closeMenuDisabled && !_ownedConsole) {
+                            GetSystemMenu(hWnd, true);
+                            DrawMenuBar(hWnd);
+                            _closeMenuDisabled = false;
+                        }
                         ShowWindow(hWnd, _ownedConsole ? SW_HIDE : SW_SHOW);
                     }
+                    _initialized = false;
                 }
             }
 

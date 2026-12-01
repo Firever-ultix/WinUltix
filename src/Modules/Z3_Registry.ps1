@@ -14,61 +14,96 @@ function Invoke-RegistryAudit {
     $results  = [System.Collections.Generic.List[PSCustomObject]]::new()
     $keyCache = @{}
 
-    try {
-        foreach ($rule in $Rules) {
-            $isDetected   = $true
-            $currentValue = $null
-            $valueExists  = $false
-            $regPath      = $rule.Path
+    $testRegEntry = {
+        param(
+            [hashtable]$Entry,
+            [hashtable]$Cache
+        )
 
-            if (-not $keyCache.ContainsKey($regPath)) {
-                $keyCache[$regPath] = if (Test-Path -LiteralPath $regPath) {
-                    Get-Item -LiteralPath $regPath -ErrorAction SilentlyContinue
+        $readRegValue = {
+            param([string]$TargetPath, [string]$ValName, [string]$ValType, [hashtable]$KeyMap)
+            if (-not $KeyMap.ContainsKey($TargetPath)) {
+                $KeyMap[$TargetPath] = if (Test-Path -LiteralPath $TargetPath) {
+                    Get-Item -LiteralPath $TargetPath -ErrorAction SilentlyContinue
                 } else {
                     $null
                 }
             }
-
-            $regKey = $keyCache[$regPath]
-            if ($null -ne $regKey) {
-                $lookupName = if ($rule.Name -eq "" -or $rule.Name -eq "(Default)") { "" } else { $rule.Name }
-                $rawVal = $regKey.GetValue($lookupName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                
-                # Distinguishes (value not set) [$null] from an initialized empty string [""]
-                if ($null -ne $rawVal) {
-                    # Convert negative signed Int32 REG_DWORD reads (e.g. -1 for 0xFFFFFFFF) to unsigned UInt32
-                    if ($rule.Type -eq "DWord" -and $rawVal -is [int] -and $rawVal -lt 0) {
-                        $currentValue = [BitConverter]::ToUInt32([BitConverter]::GetBytes($rawVal), 0)
-                    } else {
-                        $currentValue = $rawVal
-                    }
-                    $valueExists = $true
-                }
+            $rk = $KeyMap[$TargetPath]
+            if ($null -eq $rk) {
+                return @{ Key = $null; Exists = $false; Value = $null }
             }
-            
-            if ($rule.Expected -eq "DELETE_KEY") {
-                if ($null -eq $regKey) { $isDetected = $false }
-            } elseif ($rule.Expected -eq "DELETE_VALUE") {
-                if (-not $valueExists) { $isDetected = $false }
-            } elseif ($rule.ContainsKey("ValidValues")) {
-                if ($valueExists -and ($rule.ValidValues -contains $currentValue)) { 
-                    $isDetected = $false 
-                }
-            } elseif ($rule.ContainsKey("MatchRegex")) {
-                if ($valueExists -and ([string]$currentValue -match $rule.MatchRegex)) {
-                    $isDetected = $false
-                }
+            $lookup = if ($ValName -eq "" -or $ValName -eq "(Default)") { "" } else { $ValName }
+            $raw    = $rk.GetValue($lookup, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            # Distinguishes (value not set) [$null] from an initialized empty string [""]
+            if ($null -eq $raw) {
+                return @{ Key = $rk; Exists = $false; Value = $null }
+            }
+            # Convert negative signed Int32 REG_DWORD reads (e.g. -1 for 0xFFFFFFFF) to unsigned UInt32
+            $norm = if ($ValType -eq "DWord" -and $raw -is [int] -and $raw -lt 0) {
+                [BitConverter]::ToUInt32([BitConverter]::GetBytes($raw), 0)
             } else {
-                if ($valueExists -and ([string]$currentValue -eq [string]$rule.Expected)) { 
-                    $isDetected = $false 
-                }
+                $raw
             }
+            return @{ Key = $rk; Exists = $true; Value = $norm }
+        }
 
-            # Fallback check for UCPD-protected keys (e.g., DisableWidgetsBoard on Win11 25H2/26H2)
-            if ($isDetected -and $rule.ContainsKey("AltName") -and $null -ne $regKey) {
-                $altRaw = $regKey.GetValue($rule.AltName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                if ($null -ne $altRaw -and ([string]$altRaw -eq [string]$rule.AltExpected)) {
-                    $isDetected = $false
+        $entryDetected = $true
+        $readRes       = & $readRegValue $Entry.Path $Entry.Name $Entry.Type $Cache
+        $regKey        = $readRes.Key
+        $valueExists   = $readRes.Exists
+        $currentValue  = $readRes.Value
+
+        # HKCR-style merged-view fallback (e.g. HKCU\Software\Classes\... -> HKLM\SOFTWARE\Classes\...)
+        if (-not $valueExists -and $Entry.ContainsKey("FallbackReadPath") -and -not [string]::IsNullOrWhiteSpace($Entry.FallbackReadPath)) {
+            $fbRes = & $readRegValue $Entry.FallbackReadPath $Entry.Name $Entry.Type $Cache
+            if ($fbRes.Exists) {
+                $valueExists  = $true
+                $currentValue = $fbRes.Value
+            }
+        }
+
+        if ($Entry.Expected -eq "DELETE_KEY") {
+            if ($null -eq $regKey) { $entryDetected = $false }
+        } elseif ($Entry.Expected -eq "DELETE_VALUE") {
+            if (-not $valueExists) { $entryDetected = $false }
+        } elseif ($Entry.ContainsKey("IgnoreIfAbsent") -and $Entry.IgnoreIfAbsent -eq $true -and -not $valueExists) {
+            $entryDetected = $false
+        } elseif ($Entry.ContainsKey("ValidValues")) {
+            if ($valueExists -and ($Entry.ValidValues -contains $currentValue)) {
+                $entryDetected = $false
+            }
+        } elseif ($Entry.ContainsKey("MatchRegex")) {
+            if ($valueExists -and ([string]$currentValue -match $Entry.MatchRegex)) {
+                $entryDetected = $false
+            }
+        } else {
+            if ($valueExists -and ([string]$currentValue -eq [string]$Entry.Expected)) {
+                $entryDetected = $false
+            }
+        }
+
+        # Fallback check for UCPD-protected keys (e.g., DisableWidgetsBoard on Win11 25H2/26H2)
+        if ($entryDetected -and $Entry.ContainsKey("AltName") -and $null -ne $regKey) {
+            $altRaw = $regKey.GetValue($Entry.AltName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            if ($null -ne $altRaw -and ([string]$altRaw -eq [string]$Entry.AltExpected)) {
+                $entryDetected = $false
+            }
+        }
+
+        return $entryDetected
+    }
+
+    try {
+        foreach ($rule in $Rules) {
+            $isDetected = (& $testRegEntry $rule $keyCache)
+
+            if (-not $isDetected -and $rule.ContainsKey("CompanionRules") -and $null -ne $rule.CompanionRules) {
+                foreach ($comp in @($rule.CompanionRules)) {
+                    if (& $testRegEntry $comp $keyCache) {
+                        $isDetected = $true
+                        break
+                    }
                 }
             }
 
@@ -97,8 +132,18 @@ function Get-RegState_Taskbar {
         @{ UIDisplayName = "Taskbar: Show Seconds in Clock"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = "ShowSecondsInSystemClock"; Expected = 1; Default = 0; Type = "DWord" }
         @{ UIDisplayName = "Taskbar: Hide Search Box (Saves space)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; Name = "SearchboxTaskbarMode"; Expected = 0; Default = 2; Type = "DWord" }
         @{ UIDisplayName = "Taskbar: Disable Dynamic Search Box"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\SearchSettings"; Name = "IsDynamicSearchBoxEnabled"; Expected = 0; Default = 1; Type = "DWord"; RestartSearch = $true }
-        @{ UIDisplayName = "Taskbar: Hide Task View Button"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer"; Name = "HideTaskViewButton"; Expected = 1; Default = 0; Type = "DWord"; RestartShell = $true }
-        @{ UIDisplayName = "Taskbar: Hide Teams Chat Icon"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Chat"; Name = "ChatIcon"; Expected = 3; Default = 1; Type = "DWord"; RestartShell = $true }
+        @{
+            UIDisplayName  = "Taskbar: Hide Task View Button"
+            Path           = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer"
+            Name           = "HideTaskViewButton"
+            Expected       = 1
+            Default        = 0
+            Type           = "DWord"
+            RestartShell   = $true
+            CompanionRules = @(
+                @{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = "ShowTaskViewButton"; Expected = 0; Default = 1; Type = "DWord" }
+            )
+        }
         @{ UIDisplayName = "Taskbar: Enable 'End Task' on right-click (Dev feature)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings"; Name = "TaskbarEndTask"; Expected = 1; Default = 0; Type = "DWord" }
         @{ UIDisplayName = "Start Menu: Enforce Classic Layout"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = "Start_Layout"; Expected = 1; Default = 0; Type = "DWord" }
         @{ UIDisplayName = "Start Menu: Disable Web Search (Forces local-only, faster search)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer"; Name = "DisableSearchBoxSuggestions"; Expected = 1; Default = 0; Type = "DWord"; RestartSearch = $true }
@@ -132,11 +177,29 @@ function Get-RegState_Explorer {
         @{ UIDisplayName = "Explorer: Run folder windows in a separate process (Stability)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = "SeparateProcess"; Expected = 1; Default = 0; Type = "DWord" }
         @{ UIDisplayName = "Explorer: Expand navigation pane to current folder"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = "NavPaneExpandToCurrentFolder"; Expected = 1; Default = 0; Type = "DWord" }
         @{ UIDisplayName = "Explorer: Hide Cloud Files in Quick Access"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer"; Name = "ShowCloudFilesInQuickAccess"; Expected = 0; Default = 1; Type = "DWord" }
-        @{ UIDisplayName = "Context Menu: Restore Classic Win10 Style"; Path = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"; Name = ""; Expected = ""; Default = "DELETE_KEY"; Type = "String" }
+        @{
+            UIDisplayName        = "Context Menu: Restore Classic Win10 Style"
+            Path                 = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"
+            Name                 = ""
+            Expected             = ""
+            Default              = "DELETE_KEY"
+            Type                 = "String"
+            DeleteParentOnRevert = $true
+            RestartShell         = $true
+            CompanionRules       = @(
+                @{
+                    Path                 = "HKCU:\Software\Classes\CLSID\{51668040-5e31-4023-bbe3-149163bd80f1}\InprocServer32"
+                    Name                 = ""
+                    Expected             = ""
+                    Default              = "DELETE_KEY"
+                    Type                 = "String"
+                    DeleteParentOnRevert = $true
+                }
+            )
+        }
         @{ UIDisplayName = "Desktop: Show 'This PC' Icon on Desktop"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel"; Name = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}"; Expected = 0; Default = 1; Type = "DWord" }
-        @{ UIDisplayName = "Desktop: Show 'This PC' Icon (Classic Start)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\ClassicStartMenu"; Name = "{20D04FE0-3AEA-1069-A2D8-08002B30309D}"; Expected = 0; Default = 1; Type = "DWord" }
-        @{ UIDisplayName = "Nav Pane: Unpin OneDrive (64-bit shell)"; Path = "Registry::HKEY_CLASSES_ROOT\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}"; Name = "System.IsPinnedToNameSpaceTree"; Expected = 0; Default = 1; Type = "DWord" }
-        @{ UIDisplayName = "Nav Pane: Unpin OneDrive (32-bit shell)"; Path = "Registry::HKEY_CLASSES_ROOT\Wow6432Node\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}"; Name = "System.IsPinnedToNameSpaceTree"; Expected = 0; Default = 1; Type = "DWord" }
+        @{ UIDisplayName = "Nav Pane: Unpin OneDrive (64-bit shell)"; Path = "HKCU:\Software\Classes\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}"; FallbackReadPath = "HKLM:\SOFTWARE\Classes\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}"; IgnoreIfAbsent = $true; Name = "System.IsPinnedToNameSpaceTree"; Expected = 0; Default = 1; Type = "DWord"; RestartShell = $true }
+        @{ UIDisplayName = "Nav Pane: Unpin OneDrive (32-bit shell)"; Path = "HKCU:\Software\Classes\WOW6432Node\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}"; FallbackReadPath = "HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}"; IgnoreIfAbsent = $true; Name = "System.IsPinnedToNameSpaceTree"; Expected = 0; Default = 1; Type = "DWord"; RestartShell = $true }
         @{ UIDisplayName = "UI: Reduce Menu Show Delay from 400ms to 50ms"; Path = "HKCU:\Control Panel\Desktop"; Name = "MenuShowDelay"; Expected = "50"; Default = "400"; Type = "String" }
     )
     return Invoke-RegistryAudit -Rules $rules
@@ -215,9 +278,31 @@ function Get-RegState_Gaming {
         @{ UIDisplayName = "Gaming: Disable Xbox GameDVR (Reduces stuttering)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR"; Name = "AllowGameDVR"; Expected = 0; Default = 1; Type = "DWord" }
         @{ UIDisplayName = "Gaming: Disable GameDVR Store Config"; Path = "HKCU:\System\GameConfigStore"; Name = "GameDVR_Enabled"; Expected = 0; Default = 1; Type = "DWord" }
         @{ UIDisplayName = "Gaming: Disable GameDVR Frame Rate Cap (VSync bypass)"; Path = "HKCU:\System\GameConfigStore"; Name = "GameDVR_CapFrameRate"; Expected = 0; Default = 1; Type = "DWord" }
-        @{ UIDisplayName = "Gaming: Optimize FullScreen Exclusive Behavior"; Path = "HKCU:\System\GameConfigStore"; Name = "GameDVR_FSEBehavior"; Expected = 2; Default = 0; Type = "DWord" }
+        @{
+            UIDisplayName  = "Gaming: Optimize FullScreen Exclusive Behavior"
+            Path           = "HKCU:\System\GameConfigStore"
+            Name           = "GameDVR_FSEBehavior"
+            Expected       = 2
+            Default        = 0
+            Type           = "DWord"
+            CompanionRules = @(
+                @{ Path = "HKCU:\System\GameConfigStore"; Name = "GameDVR_FSEBehaviorMode"; Expected = 2; Default = 0; Type = "DWord" }
+                @{ Path = "HKCU:\System\GameConfigStore"; Name = "GameDVR_HonorUserFSEBehaviorMode"; Expected = 1; Default = 0; Type = "DWord" }
+            )
+        }
         @{ UIDisplayName = "Gaming: Enable Hardware Accelerated GPU Scheduling (HAGS)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers"; Name = "HwSchMode"; Expected = 2; Default = 1; ValidValues = @(2); Type = "DWord" }
-        @{ UIDisplayName = "Gaming: Disable Multiplane Overlay (MPO - Fixes VRR/Flicker)"; Path = "HKLM:\SOFTWARE\Microsoft\Windows\Dwm"; Name = "OverlayTestMode"; Expected = 5; Default = "DELETE_VALUE"; Type = "DWord" }
+        @{
+            UIDisplayName  = "Gaming: Disable Multiplane Overlay (MPO - Fixes VRR/Flicker)"
+            Path           = "HKLM:\SOFTWARE\Microsoft\Windows\Dwm"
+            Name           = "OverlayTestMode"
+            Expected       = 5
+            Default        = "DELETE_VALUE"
+            Type           = "DWord"
+            OptIn          = $true
+            CompanionRules = @(
+                @{ Path = "HKLM:\SOFTWARE\Microsoft\Windows\Dwm"; Name = "OverlayMinFPS"; Expected = 0; Default = "DELETE_VALUE"; Type = "DWord" }
+            )
+        }
         @{ UIDisplayName = "Gaming: Enable Windowed Game Optimizations (Flip Model)"; Path = "HKCU:\Software\Microsoft\DirectX\UserGpuPreferences"; Name = "DirectXUserGlobalSettings"; Expected = "SwapEffectUpgradeEnable=1;"; Default = "DELETE_VALUE"; MatchRegex = "SwapEffectUpgradeEnable=1"; Type = "String" }
         @{ UIDisplayName = "Kernel: Disable Paging Executive (Keeps core system in RAM)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"; Name = "DisablePagingExecutive"; Expected = 1; Default = 0; Type = "DWord" }
         @{ UIDisplayName = "MMCSS: System Responsiveness (Allocate 100% CPU to Games)"; Path = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"; Name = "SystemResponsiveness"; Expected = 0; Default = 20; Type = "DWord" }
@@ -642,7 +727,7 @@ function Invoke-ApplyRegistry {
 
         $markRebootIfNeeded = {
             param($RuleObj)
-            if ($RuleObj.Name -in @("PlatformAoAcOverride", "DisableWpbtExecution", "SvcHostSplitThresholdInKB", "HwSchMode", "OverlayTestMode", "DisablePagingExecutive", "EnableVirtualizationBasedSecurity") -or
+            if ($RuleObj.Name -in @("PlatformAoAcOverride", "DisableWpbtExecution", "SvcHostSplitThresholdInKB", "HwSchMode", "OverlayTestMode", "OverlayMinFPS", "DisablePagingExecutive", "EnableVirtualizationBasedSecurity") -or
                 $RuleObj.Path -match 'HypervisorEnforcedCodeIntegrity') {
                 Set-UltixRebootRequired -Reason "Kernel/Boot Reg"
             }
@@ -693,165 +778,178 @@ function Invoke-ApplyRegistry {
             }
 
             $reg = $item.ActionData
-            if ($reg.Path -eq "HKCU:\Control Panel\Mouse") {
-                $touchedMouse = $true
+            $entriesToProcess = [System.Collections.Generic.List[hashtable]]::new()
+            $entriesToProcess.Add($reg)
+            if ($reg.ContainsKey("CompanionRules") -and $null -ne $reg.CompanionRules) {
+                foreach ($comp in @($reg.CompanionRules)) {
+                    $entriesToProcess.Add($comp)
+                }
             }
 
-            $targetValue = if ($Op -eq 'Apply') { $reg.Expected } else { $reg.Default }
-            if ($null -eq $targetValue -and $Op -eq 'Revert') {
-                $errorCount++
-                & $logLine "    [!] Missing 'Default' property in array definition ($($reg.Name)). Skipping."
-                continue
-            }
+            foreach ($entry in $entriesToProcess) {
+                if ($entry.Path -eq "HKCU:\Control Panel\Mouse") {
+                    $touchedMouse = $true
+                }
 
-            $altSynced          = $false
-            $ucpdActiveInKernel = $false
-
-            try {
-                if ($targetValue -eq 'DELETE_KEY') {
-                    if (Test-Path -LiteralPath $reg.Path) {
-                        & $invokeWithAclEscalation $reg.Path {
-                            Remove-UltixRegItem -Path $reg.Path -Module "Z3_Registry"
-                        }
-                        $parentKey = Split-Path -Path $reg.Path -Parent
-                        if ($parentKey -match "\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2\}$" -and (Test-Path -LiteralPath $parentKey)) {
-                            Remove-UltixRegItem -Path $parentKey -IgnoreMissing -Module "Z3_Registry"
-                        }
-                    }
+                $entryLabel  = if ([string]::IsNullOrEmpty($entry.Name)) { $entry.Path } else { $entry.Name }
+                $targetValue = if ($Op -eq 'Apply') { $entry.Expected } else { $entry.Default }
+                if ($null -eq $targetValue -and $Op -eq 'Revert') {
+                    $errorCount++
+                    & $logLine "    [!] Missing 'Default' property in array definition ($entryLabel). Skipping."
                     continue
                 }
 
-                if ($targetValue -eq 'DELETE_VALUE') {
-                    if (Test-Path -LiteralPath $reg.Path) {
-                        if ($reg.Name -eq "DirectXUserGlobalSettings") {
-                            $existingDx = (Get-ItemProperty -LiteralPath $reg.Path -Name $reg.Name -ErrorAction SilentlyContinue).$($reg.Name)
-                            $cleanedDx  = ($existingDx -replace "SwapEffectUpgradeEnable=\d+;?", "").Trim()
-                            if ([string]::IsNullOrWhiteSpace($cleanedDx)) {
-                                Remove-UltixRegItem -Path $reg.Path -Name $reg.Name -IgnoreMissing -Module "Z3_Registry"
+                $altSynced          = $false
+                $ucpdActiveInKernel = $false
+
+                try {
+                    if ($targetValue -eq 'DELETE_KEY') {
+                        if (Test-Path -LiteralPath $entry.Path) {
+                            & $invokeWithAclEscalation $entry.Path {
+                                Remove-UltixRegItem -Path $entry.Path -Module "Z3_Registry"
+                            }
+                        }
+                        if ($entry.DeleteParentOnRevert -eq $true) {
+                            $parentKey = Split-Path -Path $entry.Path -Parent
+                            if ($parentKey -match '\\CLSID\\\{[0-9A-Fa-f-]{36}\}$' -and (Test-Path -LiteralPath $parentKey)) {
+                                Remove-UltixRegItem -Path $parentKey -IgnoreMissing -Module "Z3_Registry"
+                            }
+                        }
+                        continue
+                    }
+
+                    if ($targetValue -eq 'DELETE_VALUE') {
+                        if (Test-Path -LiteralPath $entry.Path) {
+                            if ($entry.Name -eq "DirectXUserGlobalSettings") {
+                                $existingDx = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
+                                $cleanedDx  = ($existingDx -replace "SwapEffectUpgradeEnable=\d+;?", "").Trim()
+                                if ([string]::IsNullOrWhiteSpace($cleanedDx)) {
+                                    Remove-UltixRegItem -Path $entry.Path -Name $entry.Name -IgnoreMissing -Module "Z3_Registry"
+                                } else {
+                                    Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $cleanedDx -Type String -Module "Z3_Registry"
+                                }
                             } else {
-                                Set-UltixRegValue -Path $reg.Path -Name $reg.Name -Value $cleanedDx -Type String -Module "Z3_Registry"
+                                & $invokeWithAclEscalation $entry.Path {
+                                    Remove-UltixRegItem -Path $entry.Path -Name $entry.Name -IgnoreMissing -Module "Z3_Registry"
+                                }
+                                & $markRebootIfNeeded $entry
                             }
-                        } else {
-                            & $invokeWithAclEscalation $reg.Path {
-                                Remove-UltixRegItem -Path $reg.Path -Name $reg.Name -IgnoreMissing -Module "Z3_Registry"
+                        }
+                        continue
+                    }
+
+                    # Preserve custom optimized values (e.g., Z7 Quantum Scheduler presets in Win32PrioritySeparation)
+                    if ($Op -eq 'Apply' -and $entry.ContainsKey("ValidValues") -and (Test-Path -LiteralPath $entry.Path)) {
+                        $curRaw = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
+                        if ($null -ne $curRaw) {
+                            $curNorm = if ($entry.Type -eq "DWord" -and $curRaw -is [int] -and $curRaw -lt 0) {
+                                [BitConverter]::ToUInt32([BitConverter]::GetBytes($curRaw), 0)
+                            } else {
+                                $curRaw
                             }
-                            & $markRebootIfNeeded $reg
+                            if ($entry.ValidValues -contains $curNorm -or $entry.ValidValues -contains $curRaw) {
+                                if ($entry.Name -eq "Win32PrioritySeparation" -and $curNorm -ne $entry.Expected) {
+                                    & $logLine ("    [OK] Preserved active Quantum Scheduler preset (0x{0:X2} / {0} dec)." -f [int]$curNorm)
+                                }
+                                continue
+                            }
                         }
                     }
-                    continue
-                }
 
-                # Preserve custom optimized values (e.g., Z7 Quantum Scheduler presets in Win32PrioritySeparation)
-                if ($Op -eq 'Apply' -and $reg.ContainsKey("ValidValues") -and (Test-Path -LiteralPath $reg.Path)) {
-                    $curRaw = (Get-ItemProperty -LiteralPath $reg.Path -Name $reg.Name -ErrorAction SilentlyContinue).$($reg.Name)
-                    if ($null -ne $curRaw) {
-                        $curNorm = if ($reg.Type -eq "DWord" -and $curRaw -is [int] -and $curRaw -lt 0) {
-                            [BitConverter]::ToUInt32([BitConverter]::GetBytes($curRaw), 0)
-                        } else {
-                            $curRaw
-                        }
-                        if ($reg.ValidValues -contains $curNorm -or $reg.ValidValues -contains $curRaw) {
-                            if ($reg.Name -eq "Win32PrioritySeparation" -and $curNorm -ne $reg.Expected) {
-                                & $logLine ("    [OK] Preserved active Quantum Scheduler preset (0x{0:X2} / {0} dec)." -f [int]$curNorm)
-                            }
-                            continue
-                        }
-                    }
-                }
-
-                # Sync 25H2/26H2 DisableWidgetsBoard policy & proactively disarm UCPD.sys if active
-                if ($reg.ContainsKey("AltName")) {
-                    try {
-                        [void](& $disarmUcpdDriver)
-                    } catch {
-                        $errorCount++
-                        & $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
-                    }
-                    $ucpdActiveInKernel = (& $testUcpdKernelActive)
-
-                    if ($Op -eq 'Apply') {
+                    # Sync 25H2/26H2 DisableWidgetsBoard policy & proactively disarm UCPD.sys if active
+                    if ($entry.ContainsKey("AltName")) {
                         try {
-                            Set-UltixRegValue -Path $reg.Path -Name $reg.AltName -Value $reg.AltExpected -Type DWord -Module "Z3_Registry"
-                            Set-UltixRegValue -Path $reg.Path -Name "DisableWidgetsOnLockScreen" -Value 1 -Type DWord -Module "Z3_Registry"
-                            $altSynced = $true
+                            [void](& $disarmUcpdDriver)
                         } catch {
                             $errorCount++
-                            & $logLine "    [ERROR] Failed to enforce $($reg.AltName) policy: $($_.Exception.Message)"
+                            & $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
+                        }
+                        $ucpdActiveInKernel = (& $testUcpdKernelActive)
+
+                        if ($Op -eq 'Apply') {
+                            try {
+                                Set-UltixRegValue -Path $entry.Path -Name $entry.AltName -Value $entry.AltExpected -Type DWord -Module "Z3_Registry"
+                                Set-UltixRegValue -Path $entry.Path -Name "DisableWidgetsOnLockScreen" -Value 1 -Type DWord -Module "Z3_Registry"
+                                $altSynced = $true
+                            } catch {
+                                $errorCount++
+                                & $logLine "    [ERROR] Failed to enforce $($entry.AltName) policy: $($_.Exception.Message)"
+                            }
+                        } else {
+                            try {
+                                Remove-UltixRegItem -Path $entry.Path -Name $entry.AltName -IgnoreMissing -Module "Z3_Registry"
+                                Remove-UltixRegItem -Path $entry.Path -Name "DisableWidgetsOnLockScreen" -IgnoreMissing -Module "Z3_Registry"
+                                $altSynced = $true
+                            } catch {
+                                $errorCount++
+                                & $logLine "    [ERROR] Failed to revert $($entry.AltName) policy: $($_.Exception.Message)"
+                            }
+                        }
+                    }
+
+                    if ($entry.Name -eq "DirectXUserGlobalSettings" -and $Op -eq 'Apply') {
+                        $existingDx = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
+                        if ([string]::IsNullOrWhiteSpace($existingDx)) {
+                            $newDx = "SwapEffectUpgradeEnable=1;"
+                        } elseif ($existingDx -match "SwapEffectUpgradeEnable=\d+") {
+                            $newDx = $existingDx -replace "SwapEffectUpgradeEnable=\d+", "SwapEffectUpgradeEnable=1"
+                        } else {
+                            $sep   = if ($existingDx.EndsWith(";")) { "" } else { ";" }
+                            $newDx = "$existingDx${sep}SwapEffectUpgradeEnable=1;"
+                        }
+                        Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $newDx -Type String -Module "Z3_Registry"
+                    } elseif ($entry.ContainsKey("AltName") -and $ucpdActiveInKernel) {
+                        # Single-shot attempt without ACL retry while UCPD.sys minifilter is still loaded in kernel memory
+                        $ucpdState = @{ Intercepted = $false }
+                        [void](Invoke-UltixStep -Command "Set-ItemProperty -LiteralPath '$($entry.Path)' -Name '$($entry.Name)' -Value $targetValue -Type $($entry.Type) -Force" -Action {
+                            try {
+                                if (-not (Test-Path -LiteralPath $entry.Path)) {
+                                    New-Item -Path $entry.Path -Force -ErrorAction Stop | Out-Null
+                                }
+                                Set-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type -Force -ErrorAction Stop | Out-Null
+                                "$($entry.Name) = $targetValue ($($entry.Type))"
+                            } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+                                if (-not $altSynced) { throw }
+                                $ucpdState.Intercepted = $true
+                                "Intercepted by active UCPD.sys filter (bypassed via $($entry.AltName); reboot required)"
+                            }
+                        } -Module "Z3_Registry")
+
+                        if ($ucpdState.Intercepted) {
+                            Set-UltixRebootRequired -Reason "UCPD Filter"
+                            if ($Op -eq 'Apply') {
+                                & $logLine "    [+] Bypassed active UCPD.sys filter via $($entry.AltName)=$($entry.AltExpected) (Reboot required to unload UCPD.sys)."
+                            } else {
+                                & $logLine "    [+] Reverted $($entry.AltName) policy; reboot required to unload active UCPD.sys filter and restore $($entry.Name)."
+                            }
+                        } else {
+                            & $markRebootIfNeeded $entry
                         }
                     } else {
+                        & $invokeWithAclEscalation $entry.Path {
+                            Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type -Module "Z3_Registry"
+                        }
+                        & $markRebootIfNeeded $entry
+                    }
+                } catch {
+                    # Fallback UCPD.sys kernel filter guard when ServiceController probe did not detect active driver
+                    if ($entry.ContainsKey("AltName") -and $altSynced) {
                         try {
-                            Remove-UltixRegItem -Path $reg.Path -Name $reg.AltName -IgnoreMissing -Module "Z3_Registry"
-                            Remove-UltixRegItem -Path $reg.Path -Name "DisableWidgetsOnLockScreen" -IgnoreMissing -Module "Z3_Registry"
-                            $altSynced = $true
+                            [void](& $disarmUcpdDriver)
                         } catch {
                             $errorCount++
-                            & $logLine "    [ERROR] Failed to revert $($reg.AltName) policy: $($_.Exception.Message)"
+                            & $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
                         }
-                    }
-                }
-
-                if ($reg.Name -eq "DirectXUserGlobalSettings" -and $Op -eq 'Apply') {
-                    $existingDx = (Get-ItemProperty -LiteralPath $reg.Path -Name $reg.Name -ErrorAction SilentlyContinue).$($reg.Name)
-                    if ([string]::IsNullOrWhiteSpace($existingDx)) {
-                        $newDx = "SwapEffectUpgradeEnable=1;"
-                    } elseif ($existingDx -match "SwapEffectUpgradeEnable=\d+") {
-                        $newDx = $existingDx -replace "SwapEffectUpgradeEnable=\d+", "SwapEffectUpgradeEnable=1"
-                    } else {
-                        $sep   = if ($existingDx.EndsWith(";")) { "" } else { ";" }
-                        $newDx = "$existingDx${sep}SwapEffectUpgradeEnable=1;"
-                    }
-                    Set-UltixRegValue -Path $reg.Path -Name $reg.Name -Value $newDx -Type String -Module "Z3_Registry"
-                } elseif ($reg.ContainsKey("AltName") -and $ucpdActiveInKernel) {
-                    # Single-shot attempt without ACL retry while UCPD.sys minifilter is still loaded in kernel memory
-                    $ucpdState = @{ Intercepted = $false }
-                    [void](Invoke-UltixStep -Command "Set-ItemProperty -LiteralPath '$($reg.Path)' -Name '$($reg.Name)' -Value $targetValue -Type $($reg.Type) -Force" -Action {
-                        try {
-                            if (-not (Test-Path -LiteralPath $reg.Path)) {
-                                New-Item -Path $reg.Path -Force -ErrorAction Stop | Out-Null
-                            }
-                            Set-ItemProperty -LiteralPath $reg.Path -Name $reg.Name -Value $targetValue -Type $reg.Type -Force -ErrorAction Stop | Out-Null
-                            "$($reg.Name) = $targetValue ($($reg.Type))"
-                        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                            if (-not $altSynced) { throw }
-                            $ucpdState.Intercepted = $true
-                            "Intercepted by active UCPD.sys filter (bypassed via $($reg.AltName); reboot required)"
-                        }
-                    } -Module "Z3_Registry")
-
-                    if ($ucpdState.Intercepted) {
                         Set-UltixRebootRequired -Reason "UCPD Filter"
                         if ($Op -eq 'Apply') {
-                            & $logLine "    [+] Bypassed active UCPD.sys filter via $($reg.AltName)=$($reg.AltExpected) (Reboot required to unload UCPD.sys)."
+                            & $logLine "    [+] Bypassed UCPD.sys filter via $($entry.AltName)=$($entry.AltExpected) & disarmed UCPD driver (Reboot required)."
                         } else {
-                            & $logLine "    [+] Reverted $($reg.AltName) policy; reboot required to unload active UCPD.sys filter and restore $($reg.Name)."
+                            & $logLine "    [+] Reverted $($entry.AltName) policy & disarmed UCPD filter (Reboot unlocks $($entry.Name))."
                         }
                     } else {
-                        & $markRebootIfNeeded $reg
-                    }
-                } else {
-                    & $invokeWithAclEscalation $reg.Path {
-                        Set-UltixRegValue -Path $reg.Path -Name $reg.Name -Value $targetValue -Type $reg.Type -Module "Z3_Registry"
-                    }
-                    & $markRebootIfNeeded $reg
-                }
-            } catch {
-                # Fallback UCPD.sys kernel filter guard when ServiceController probe did not detect active driver
-                if ($reg.ContainsKey("AltName") -and $altSynced) {
-                    try {
-                        [void](& $disarmUcpdDriver)
-                    } catch {
                         $errorCount++
-                        & $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
+                        & $logLine "    [ERROR] Failed to modify key ($entryLabel): $($_.Exception.Message)"
                     }
-                    Set-UltixRebootRequired -Reason "UCPD Filter"
-                    if ($Op -eq 'Apply') {
-                        & $logLine "    [+] Bypassed UCPD.sys filter via $($reg.AltName)=$($reg.AltExpected) & disarmed UCPD driver (Reboot required)."
-                    } else {
-                        & $logLine "    [+] Reverted $($reg.AltName) policy & disarmed UCPD filter (Reboot unlocks $($reg.Name))."
-                    }
-                } else {
-                    $errorCount++
-                    & $logLine "    [ERROR] Failed to modify key ($($reg.Name)): $($_.Exception.Message)"
                 }
             }
         }

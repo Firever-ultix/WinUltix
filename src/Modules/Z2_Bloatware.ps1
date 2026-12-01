@@ -298,10 +298,28 @@ function Get-OneDriveState {
 
     foreach ($hive in $loadedHives) {
         foreach ($subKey in $zombieSubKeys) {
-            $fullRegPath = "$($hive.HiveRoot)\Software\Microsoft\OneDrive\$subKey"
+            $fullRegPath   = "$($hive.HiveRoot)\Software\Microsoft\OneDrive\$subKey"
+            $isKeyDetected = (Test-Path -LiteralPath $fullRegPath)
+
+            # Windows Shell / Windows Backup periodically stamps a bare 'LastUpdate' timestamp under OneDrive\Accounts
+            # even after complete uninstallation; only flag Accounts when actual account subkeys or profile values exist.
+            if ($isKeyDetected -and $subKey -eq "Accounts") {
+                $accKey = Get-Item -LiteralPath $fullRegPath -ErrorAction SilentlyContinue
+                if ($null -ne $accKey) {
+                    try {
+                        $realVals = @($accKey.GetValueNames() | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and $_ -ne "LastUpdate" })
+                        if ($accKey.SubKeyCount -eq 0 -and $realVals.Count -eq 0) {
+                            $isKeyDetected = $false
+                        }
+                    } finally {
+                        $accKey.Dispose()
+                    }
+                }
+            }
+
             $results.Add([PSCustomObject]@{
                 UIDisplayName = "Registry ($($hive.UserName)): $subKey"
-                IsDetected    = (Test-Path -LiteralPath $fullRegPath)
+                IsDetected    = $isKeyDetected
                 ActionData    = @{ Type = "Registry"; Path = $fullRegPath }
             })
         }
