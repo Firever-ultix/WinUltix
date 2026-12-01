@@ -81,9 +81,16 @@ function Invoke-ApplyUsbSecurity {
         $fveKey     = "HKLM:\SOFTWARE\Policies\Microsoft\FVE"
         $pwrKey     = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"
 
-        $verb    = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
-        $total   = [math]::Max(1, $Items.Count)
-        $current = 0
+        $logLine = {
+            param([string]$Msg)
+            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
+        }
+
+        $verb           = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
+        $total          = [math]::Max(1, $Items.Count)
+        $current        = 0
+        $errorCount     = 0
+        $succeededCount = 0
 
         # Ensure WriteProtect is processed before TotalBlock during Revert so StorageDevicePolicies reflects the final state
         $orderedItems = if ($Op -eq 'Revert') {
@@ -97,93 +104,119 @@ function Invoke-ApplyUsbSecurity {
             if ($null -ne $UltixSync) {
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> $verb USB Security Layer: $($item.UIDisplayName)")
+            } else {
+                Update-Progress ([int](($current / $total) * 100))
+                Write-GUI " -> $verb USB Security Layer: $($item.UIDisplayName)"
             }
 
-            $layer = $item.ActionData.Layer
+            $layer = [string]$item.ActionData.Layer
 
-            switch ($layer) {
-                "WriteProtect" {
-                    if ($Op -eq 'Apply') {
-                        Set-UltixRegValue -Path $storPolKey -Name "WriteProtect" -Value 1 -Type DWord -Module "Z5_Utilities"
-                        Set-UltixRegValue -Path $remGuidKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
-                        foreach ($wpdKey in $wpdGuids) {
-                            Set-UltixRegValue -Path $wpdKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
-                        }
-                    } else {
-                        Set-UltixRegValue -Path $storPolKey -Name "WriteProtect" -Value 0 -Type DWord -Module "Z5_Utilities"
-                        # Only remove Deny_Write if TotalBlock (Deny_Read) is not currently active
-                        $denyReadActive = (Get-ItemProperty -LiteralPath $remGuidKey -Name "Deny_Read" -ErrorAction SilentlyContinue).Deny_Read
-                        if ($denyReadActive -ne 1) {
-                            Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+            try {
+                switch ($layer) {
+                    "WriteProtect" {
+                        if ($Op -eq 'Apply') {
+                            Set-UltixRegValue -Path $storPolKey -Name "WriteProtect" -Value 1 -Type DWord -Module "Z5_Utilities"
+                            Set-UltixRegValue -Path $remGuidKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
                             foreach ($wpdKey in $wpdGuids) {
-                                if (Test-Path -LiteralPath $wpdKey) {
-                                    Remove-UltixRegItem -Path $wpdKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+                                Set-UltixRegValue -Path $wpdKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
+                            }
+                        } else {
+                            Set-UltixRegValue -Path $storPolKey -Name "WriteProtect" -Value 0 -Type DWord -Module "Z5_Utilities"
+                            # Only remove Deny_Write if TotalBlock (Deny_Read) is not currently active
+                            $denyReadActive = (Get-ItemProperty -LiteralPath $remGuidKey -Name "Deny_Read" -ErrorAction SilentlyContinue).Deny_Read
+                            if ($denyReadActive -ne 1) {
+                                Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+                                foreach ($wpdKey in $wpdGuids) {
+                                    if (Test-Path -LiteralPath $wpdKey) {
+                                        Remove-UltixRegItem -Path $wpdKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                "DenyExecute" {
-                    if ($Op -eq 'Apply') {
-                        Set-UltixRegValue -Path $remGuidKey -Name "Deny_Execute" -Value 1 -Type DWord -Module "Z5_Utilities"
-                    } else {
-                        Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Execute" -IgnoreMissing -Module "Z5_Utilities"
+                    "DenyExecute" {
+                        if ($Op -eq 'Apply') {
+                            Set-UltixRegValue -Path $remGuidKey -Name "Deny_Execute" -Value 1 -Type DWord -Module "Z5_Utilities"
+                        } else {
+                            Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Execute" -IgnoreMissing -Module "Z5_Utilities"
+                        }
                     }
-                }
-                "TotalBlock" {
-                    if ($Op -eq 'Apply') {
-                        Set-ProtectedServiceStart -ServiceName "USBSTOR" -StartValue 4 -Module "Z5_Utilities"
-                        if (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\UASPStor") {
-                            Set-ProtectedServiceStart -ServiceName "UASPStor" -StartValue 4 -Module "Z5_Utilities"
-                        }
-                        Set-UltixRegValue -Path $remGuidKey -Name "Deny_Read" -Value 1 -Type DWord -Module "Z5_Utilities"
-                        Set-UltixRegValue -Path $remGuidKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
-                        foreach ($wpdKey in $wpdGuids) {
-                            Set-UltixRegValue -Path $wpdKey -Name "Deny_Read" -Value 1 -Type DWord -Module "Z5_Utilities"
-                            Set-UltixRegValue -Path $wpdKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
-                        }
-                    } else {
-                        Set-ProtectedServiceStart -ServiceName "USBSTOR" -StartValue 3 -Module "Z5_Utilities"
-                        if (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\UASPStor") {
-                            Set-ProtectedServiceStart -ServiceName "UASPStor" -StartValue 3 -Module "Z5_Utilities"
-                        }
-                        Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Read" -IgnoreMissing -Module "Z5_Utilities"
-                        foreach ($wpdKey in $wpdGuids) {
-                            if (Test-Path -LiteralPath $wpdKey) {
-                                Remove-UltixRegItem -Path $wpdKey -Name "Deny_Read" -IgnoreMissing -Module "Z5_Utilities"
+                    "TotalBlock" {
+                        if ($Op -eq 'Apply') {
+                            Set-ProtectedServiceStart -ServiceName "USBSTOR" -StartValue 4 -Module "Z5_Utilities"
+                            if (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\UASPStor") {
+                                Set-ProtectedServiceStart -ServiceName "UASPStor" -StartValue 4 -Module "Z5_Utilities"
                             }
-                        }
-
-                        # Symmetric check: only delete Deny_Write if Layer 1 (WriteProtect) is 0 or not set
-                        $wpActive = (Get-ItemProperty -LiteralPath $storPolKey -Name "WriteProtect" -ErrorAction SilentlyContinue).WriteProtect
-                        if ($null -eq $wpActive -or $wpActive -eq 0) {
-                            Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+                            Set-UltixRegValue -Path $remGuidKey -Name "Deny_Read" -Value 1 -Type DWord -Module "Z5_Utilities"
+                            Set-UltixRegValue -Path $remGuidKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
+                            foreach ($wpdKey in $wpdGuids) {
+                                Set-UltixRegValue -Path $wpdKey -Name "Deny_Read" -Value 1 -Type DWord -Module "Z5_Utilities"
+                                Set-UltixRegValue -Path $wpdKey -Name "Deny_Write" -Value 1 -Type DWord -Module "Z5_Utilities"
+                            }
+                        } else {
+                            Set-ProtectedServiceStart -ServiceName "USBSTOR" -StartValue 3 -Module "Z5_Utilities"
+                            if (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\UASPStor") {
+                                Set-ProtectedServiceStart -ServiceName "UASPStor" -StartValue 3 -Module "Z5_Utilities"
+                            }
+                            Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Read" -IgnoreMissing -Module "Z5_Utilities"
                             foreach ($wpdKey in $wpdGuids) {
                                 if (Test-Path -LiteralPath $wpdKey) {
-                                    Remove-UltixRegItem -Path $wpdKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+                                    Remove-UltixRegItem -Path $wpdKey -Name "Deny_Read" -IgnoreMissing -Module "Z5_Utilities"
+                                }
+                            }
+
+                            # Symmetric check: only delete Deny_Write if Layer 1 (WriteProtect) is 0 or not set
+                            $wpActive = (Get-ItemProperty -LiteralPath $storPolKey -Name "WriteProtect" -ErrorAction SilentlyContinue).WriteProtect
+                            if ($null -eq $wpActive -or $wpActive -eq 0) {
+                                Remove-UltixRegItem -Path $remGuidKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+                                foreach ($wpdKey in $wpdGuids) {
+                                    if (Test-Path -LiteralPath $wpdKey) {
+                                        Remove-UltixRegItem -Path $wpdKey -Name "Deny_Write" -IgnoreMissing -Module "Z5_Utilities"
+                                    }
                                 }
                             }
                         }
+                        Set-UltixRebootRequired -Reason "USB Guard"
                     }
-                    Set-UltixRebootRequired -Reason "USB Guard"
-                }
-                "LockScreenGuard" {
-                    if ($Op -eq 'Apply') {
-                        Set-UltixRegValue -Path $fveKey -Name "DisableExternalDMAUnderLock" -Value 1 -Type DWord -Module "Z5_Utilities"
-                        Set-UltixRegValue -Path $pwrKey -Name "DisableUsbEnumerationOnLock" -Value 1 -Type DWord -Module "Z5_Utilities"
-                    } else {
-                        Remove-UltixRegItem -Path $fveKey -Name "DisableExternalDMAUnderLock" -IgnoreMissing -Module "Z5_Utilities"
-                        Remove-UltixRegItem -Path $pwrKey -Name "DisableUsbEnumerationOnLock" -IgnoreMissing -Module "Z5_Utilities"
+                    "LockScreenGuard" {
+                        if ($Op -eq 'Apply') {
+                            Set-UltixRegValue -Path $fveKey -Name "DisableExternalDMAUnderLock" -Value 1 -Type DWord -Module "Z5_Utilities"
+                            Set-UltixRegValue -Path $pwrKey -Name "DisableUsbEnumerationOnLock" -Value 1 -Type DWord -Module "Z5_Utilities"
+                        } else {
+                            Remove-UltixRegItem -Path $fveKey -Name "DisableExternalDMAUnderLock" -IgnoreMissing -Module "Z5_Utilities"
+                            Remove-UltixRegItem -Path $pwrKey -Name "DisableUsbEnumerationOnLock" -IgnoreMissing -Module "Z5_Utilities"
+                        }
+                        Set-UltixRebootRequired -Reason "USB Guard"
                     }
-                    Set-UltixRebootRequired -Reason "USB Guard"
+                    default {
+                        throw "Unsupported USB security layer '$layer'."
+                    }
                 }
+                $succeededCount++
+            } catch {
+                $errorCount++
+                & $logLine "    [ERROR] Failed on USB Security Layer '$layer' ($($item.UIDisplayName)): $($_.Exception.Message)"
             }
         }
+
         if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+        return [PSCustomObject]@{
+            UltixUsbResult = $true
+            ErrorCount     = $errorCount
+            SucceededCount = $succeededCount
+            TotalCount     = $orderedItems.Count
+            Operation      = $Op
+        }
     } -OnComplete ({
-        param($nullOut)
+        param($taskOut)
         Update-Progress 0
-        Write-GUI " -> USB Perimeter Security configuration completed ($Operation).`n"
+        $res      = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixUsbResult").Count -gt 0 }) | Select-Object -Last 1
+        $errCount = if ($null -ne $res) { [int]$res.ErrorCount } else { 0 }
+        if ($errCount -gt 0) {
+            Write-GUI " -> [!] USB Perimeter Security configuration finished with $errCount error(s) ($Operation).`n"
+        } else {
+            Write-GUI " -> USB Perimeter Security configuration completed ($Operation).`n"
+        }
     }.GetNewClosure())
 }
 
@@ -204,24 +237,89 @@ function Set-CustomDNS {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($Provider, $EnableDoH, $EnableIPv6) -ScriptBlock {
         param([string]$TargetProvider, [bool]$UseDoH, [bool]$UseIPv6)
 
+        $logLine = {
+            param([string]$Msg)
+            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
+        }
+
+        $normIp = {
+            param([string]$Addr)
+            $parsed = $null
+            if ([System.Net.IPAddress]::TryParse($Addr, [ref]$parsed)) { return $parsed.ToString() }
+            return $Addr.Trim().ToLowerInvariant()
+        }
+
         $dnsCatalog = Get-UltixDnsCatalog
         $isDhcp     = ($TargetProvider -eq "Default (DHCP)")
         $cfg        = if (-not $isDhcp -and $dnsCatalog.Contains($TargetProvider)) { $dnsCatalog[$TargetProvider] } else { $null }
         if (-not $isDhcp -and $null -eq $cfg) {
-            $UltixSync.Logs.Enqueue(" [!] Unknown DNS provider profile '$TargetProvider'. Aborting without changes.")
-            return
+            & $logLine " [ERROR] Unknown DNS provider profile '$TargetProvider'. Aborting without changes."
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+            return [PSCustomObject]@{
+                UltixDnsResult     = $true
+                Aborted            = $true
+                AbortReason        = "Unknown DNS provider '$TargetProvider'"
+                AdapterCount       = 0
+                ConfiguredAdapters = 0
+                ErrorCount         = 1
+                IPv4Errors         = 0
+                IPv6Errors         = 0
+                DoHErrors          = 0
+                CacheErrors        = 0
+                CacheFlushed       = $false
+            }
         }
 
         # Canonical Zero-WMI routed NIC discovery shared with Update-DNSLabel & Export/Import-WinUltixProfile
         $routedAdapters = @(Get-UltixActiveNetworkAdapters)
         if ($routedAdapters.Count -eq 0) {
-            $UltixSync.Logs.Enqueue(" [!] No active network adapters with a default gateway found.")
-            return
+            & $logLine " [ERROR] No active network adapters with a default gateway found. DNS changes aborted."
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+            return [PSCustomObject]@{
+                UltixDnsResult     = $true
+                Aborted            = $true
+                AbortReason        = "No active network adapters detected"
+                AdapterCount       = 0
+                ConfiguredAdapters = 0
+                ErrorCount         = 1
+                IPv4Errors         = 0
+                IPv6Errors         = 0
+                DoHErrors          = 0
+                CacheErrors        = 0
+                CacheFlushed       = $false
+            }
         }
 
         $wellKnownBase = "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DohWellKnownServers"
         $ifSpecBase    = "HKLM:\SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters"
-        $hasDohCmd     = ($null -ne (Get-Command Add-DnsClientDohServerAddress -ErrorAction SilentlyContinue))
+        $hasDohCmd     = (
+            $null -ne (Get-Command Add-DnsClientDohServerAddress -ErrorAction SilentlyContinue) -and
+            $null -ne (Get-Command Set-DnsClientDohServerAddress -ErrorAction SilentlyContinue) -and
+            $null -ne (Get-Command Get-DnsClientDohServerAddress -ErrorAction SilentlyContinue)
+        )
+
+        $totalErrors        = 0
+        $ipv4Errors         = 0
+        $ipv6Errors         = 0
+        $dohErrors          = 0
+        $cacheErrors        = 0
+        $configuredAdapters = 0
+        $cacheFlushed       = $false
+
+        $existingDohSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        if (-not $isDhcp -and $UseDoH -and $hasDohCmd) {
+            try {
+                foreach ($dohEntry in @(Get-DnsClientDohServerAddress -ErrorAction Stop)) {
+                    if (-not [string]::IsNullOrWhiteSpace($dohEntry.ServerAddress)) {
+                        [void]$existingDohSet.Add((& $normIp ([string]$dohEntry.ServerAddress)))
+                    }
+                }
+            } catch {
+                $dohErrors++
+                $totalErrors++
+                & $logLine " [ERROR] Failed to query existing DnsClient DoH server table: $($_.Exception.Message)"
+            }
+        }
 
         $totalNics = $routedAdapters.Count
         $nicIdx    = 0
@@ -232,24 +330,40 @@ function Set-CustomDNS {
                 $UltixSync.Progress = 20 + [int](($nicIdx / $totalNics) * 70)
             }
 
-            $ifIndex = $nicInfo.InterfaceIndex
-            $ifGuid  = $nicInfo.InterfaceGuid
-            $ifName  = $nicInfo.InterfaceName
+            $ifIndex     = $nicInfo.InterfaceIndex
+            $ifGuid      = $nicInfo.InterfaceGuid
+            $ifName      = $nicInfo.InterfaceName
+            $nicErrCount = 0
 
             $dohV4Root = "$ifSpecBase\$ifGuid\DohInterfaceSettings\Doh"
             $dohV6Root = "$ifSpecBase\$ifGuid\DohInterfaceSettings\Doh6"
 
-            Remove-UltixRegItem -Path $dohV4Root -IgnoreMissing -Module "Z5_Utilities"
-            Remove-UltixRegItem -Path $dohV6Root -IgnoreMissing -Module "Z5_Utilities"
+            foreach ($dohRoot in @($dohV4Root, $dohV6Root)) {
+                try {
+                    Remove-UltixRegItem -Path $dohRoot -IgnoreMissing -Module "Z5_Utilities"
+                } catch {
+                    $nicErrCount++
+                    $dohErrors++
+                    & $logLine " [ERROR] [$ifName]: Failed to clear previous DoH interface settings ($dohRoot): $($_.Exception.Message)"
+                }
+            }
 
             if ($isDhcp) {
                 try {
-                    Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses" -Action {
+                    [void](Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses" -Action {
                         Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -ErrorAction Stop
-                    } -SuccessOutput "Reset DNS to DHCP on [$ifName]" -Module "Z5_Utilities"
-                    $UltixSync.Logs.Enqueue(" -> [$ifName]: Reverted IPv4/IPv6 DNS to DHCP and cleared DoH locks.")
+                    } -SuccessOutput "Reset DNS to DHCP on [$ifName]" -Module "Z5_Utilities")
+                    & $logLine " -> [$ifName]: Reverted IPv4/IPv6 DNS to DHCP and cleared DoH locks."
                 } catch {
-                    $UltixSync.Logs.Enqueue(" [!] [$ifName]: Failed to reset DNS: $($_.Exception.Message)")
+                    $nicErrCount++
+                    $ipv4Errors++
+                    & $logLine " [ERROR] [$ifName]: Failed to reset DNS to DHCP: $($_.Exception.Message)"
+                }
+
+                if ($nicErrCount -eq 0) {
+                    $configuredAdapters++
+                } else {
+                    $totalErrors += $nicErrCount
                 }
                 continue
             }
@@ -262,34 +376,42 @@ function Set-CustomDNS {
             # Flush live NSI IPv6 static DNS before applying IPv4-only targets so Dnscache drops old IPv6 resolvers immediately
             if ((-not $UseIPv6 -or $v6List.Count -eq 0) -and -not [string]::IsNullOrWhiteSpace($nicInfo.StaticNameServerV6)) {
                 try {
-                    Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses" -Action {
+                    [void](Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses" -Action {
                         Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -ErrorAction Stop
-                    } -SuccessOutput "Cleared live static IPv6 DNS in NSI on [$ifName]" -Module "Z5_Utilities"
-                } catch { }
+                    } -SuccessOutput "Cleared live static IPv6 DNS in NSI on [$ifName]" -Module "Z5_Utilities")
+                } catch {
+                    $nicErrCount++
+                    $ipv6Errors++
+                    & $logLine " [ERROR] [$ifName]: Failed to clear live static IPv6 DNS in NSI: $($_.Exception.Message)"
+                }
             }
 
             try {
-                Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses @($v4Literal)" -Action {
+                [void](Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses @($v4Literal)" -Action {
                     Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses $v4List -ErrorAction Stop
-                } -SuccessOutput "Enforced IPv4 DNS ($($v4List -join ', ')) on [$ifName]" -Module "Z5_Utilities"
+                } -SuccessOutput "Enforced IPv4 DNS ($($v4List -join ', ')) on [$ifName]" -Module "Z5_Utilities")
                 foreach ($ip4 in $v4List) { $allServers.Add($ip4) }
             } catch {
-                $UltixSync.Logs.Enqueue(" [!] [$ifName]: Error setting IPv4 DNS servers: $($_.Exception.Message)")
+                $nicErrCount++
+                $ipv4Errors++
+                & $logLine " [ERROR] [$ifName]: Failed to set IPv4 DNS servers: $($_.Exception.Message)"
             }
 
             if ($UseIPv6 -and $v6List.Count -gt 0) {
                 $v6Literal = ($v6List | ForEach-Object { "'$_'" }) -join ","
                 try {
-                    Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses @($v6Literal)" -Action {
+                    [void](Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses @($v6Literal)" -Action {
                         Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ServerAddresses $v6List -ErrorAction Stop
-                    } -SuccessOutput "Enforced IPv6 DNS ($($v6List -join ', ')) on [$ifName]" -Module "Z5_Utilities"
+                    } -SuccessOutput "Enforced IPv6 DNS ($($v6List -join ', ')) on [$ifName]" -Module "Z5_Utilities")
                     foreach ($ip6 in $v6List) { $allServers.Add($ip6) }
                 } catch {
-                    $UltixSync.Logs.Enqueue(" [!] [$ifName]: IPv6 stack unbound or unavailable ($($_.Exception.Message)).")
+                    $nicErrCount++
+                    $ipv6Errors++
+                    & $logLine " [ERROR] [$ifName]: Failed to set IPv6 DNS servers (IPv6 stack unbound or unavailable): $($_.Exception.Message)"
                 }
             } else {
                 if ($UseIPv6 -and $v6List.Count -eq 0) {
-                    $UltixSync.Logs.Enqueue(" [!] [$ifName]: '$TargetProvider' is IPv4-only (no native IPv6 DNS). Cleared static IPv6 override to prevent filter bypass.")
+                    & $logLine " [*] [$ifName]: '$TargetProvider' is IPv4-only (no native IPv6 DNS). Cleared static IPv6 override to prevent filter bypass."
                 }
                 # Fallback: ensure Tcpip6 static NameServer registry value is empty if NSI reset did not reach an unbound IPv6 stack
                 $tcp6IfKey = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$ifGuid"
@@ -298,52 +420,155 @@ function Set-CustomDNS {
                     if (-not [string]::IsNullOrWhiteSpace($curV6Ns)) {
                         try {
                             Set-UltixRegValue -Path $tcp6IfKey -Name "NameServer" -Value "" -Type String -Module "Z5_Utilities"
-                        } catch { }
+                        } catch {
+                            $nicErrCount++
+                            $ipv6Errors++
+                            & $logLine " [ERROR] [$ifName]: Failed to clear Tcpip6 static NameServer registry fallback: $($_.Exception.Message)"
+                        }
                     }
                 }
             }
 
             if ($allServers.Count -gt 0) {
-                $UltixSync.Logs.Enqueue(" -> [$ifName]: Enforced servers: $($allServers -join ', ')")
+                & $logLine " -> [$ifName]: Enforced servers: $($allServers -join ', ')"
             }
 
             if ($UseDoH) {
-                foreach ($ip in $allServers) {
-                    $wkKey = "$wellKnownBase\$ip"
-                    try {
-                        Set-UltixRegValue -Path $wkKey -Name "Template" -Value $cfg.Template -Type String -Module "Z5_Utilities"
-                    } catch { }
+                if ($allServers.Count -eq 0) {
+                    $nicErrCount++
+                    $dohErrors++
+                    & $logLine " [ERROR] [$ifName]: Skipped DoH activation because no DNS servers were enforced on this adapter."
+                } else {
+                    $nicDohErrors    = 0
+                    $dohAppliedCount = 0
 
-                    if ($hasDohCmd) {
+                    foreach ($ip in $allServers) {
+                        $ipDohFailed = $false
+                        $normTarget  = & $normIp $ip
+
+                        if ($hasDohCmd) {
+                            $isExistingDoh = $existingDohSet.Contains($normTarget)
+                            $dohCmdText    = if ($isExistingDoh) {
+                                "Set-DnsClientDohServerAddress -ServerAddress '$ip' -DohTemplate '$($cfg.Template)' -AllowFallbackToUdp `$true -AutoUpgrade `$true"
+                            } else {
+                                "Add-DnsClientDohServerAddress -ServerAddress '$ip' -DohTemplate '$($cfg.Template)' -AllowFallbackToUdp `$true -AutoUpgrade `$true"
+                            }
+                            try {
+                                [void](Invoke-UltixStep -Command $dohCmdText -Action {
+                                    if ($isExistingDoh) {
+                                        [void](Set-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate $cfg.Template -AllowFallbackToUdp $true -AutoUpgrade $true -ErrorAction Stop)
+                                        "Updated DoH template for $ip"
+                                    } else {
+                                        [void](Add-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate $cfg.Template -AllowFallbackToUdp $true -AutoUpgrade $true -ErrorAction Stop)
+                                        "Added DoH template for $ip"
+                                    }
+                                } -SuccessOutput "Configured DoH template for $ip" -Module "Z5_Utilities")
+                                [void]$existingDohSet.Add($normTarget)
+                            } catch {
+                                $ipDohFailed = $true
+                                $nicDohErrors++
+                                $nicErrCount++
+                                $dohErrors++
+                                & $logLine " [ERROR] [$ifName]: Failed to register DoH template via DnsClient cmdlet for ${ip}: $($_.Exception.Message)"
+                            }
+                        }
+
+                        $wkKey = "$wellKnownBase\$ip"
                         try {
-                            Invoke-UltixStep -Command "Add-DnsClientDohServerAddress -ServerAddress '$ip' -DohTemplate '$($cfg.Template)' -AllowFallbackToUdp `$true -AutoUpgrade `$true" -Action {
-                                Add-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate $cfg.Template -AllowFallbackToUdp $true -AutoUpgrade $true -ErrorAction SilentlyContinue
-                                Set-DnsClientDohServerAddress -ServerAddress $ip -DohTemplate $cfg.Template -AllowFallbackToUdp $true -AutoUpgrade $true -ErrorAction SilentlyContinue
-                            } -SuccessOutput "Configured DoH template for $ip" -Module "Z5_Utilities"
-                        } catch { }
+                            Set-UltixRegValue -Path $wkKey -Name "Template" -Value $cfg.Template -Type String -Module "Z5_Utilities"
+                        } catch {
+                            $ipDohFailed = $true
+                            $nicDohErrors++
+                            $nicErrCount++
+                            $dohErrors++
+                            & $logLine " [ERROR] [$ifName]: Failed to write DohWellKnownServers template for ${ip}: $($_.Exception.Message)"
+                        }
+
+                        $isV6         = ($ip -match ":")
+                        $targetDohKey = if ($isV6) { "$dohV6Root\$ip" } else { "$dohV4Root\$ip" }
+                        try {
+                            Set-UltixRegValue -Path $targetDohKey -Name "DohFlags" -Value ([uint64]1) -Type QWord -Module "Z5_Utilities"
+                        } catch {
+                            $ipDohFailed = $true
+                            $nicDohErrors++
+                            $nicErrCount++
+                            $dohErrors++
+                            & $logLine " [ERROR] [$ifName]: Failed to enforce DohFlags for ${ip}: $($_.Exception.Message)"
+                        }
+
+                        if (-not $ipDohFailed) {
+                            $dohAppliedCount++
+                        }
                     }
 
-                    $isV6 = ($ip -match ":")
-                    $targetDohKey = if ($isV6) { "$dohV6Root\$ip" } else { "$dohV4Root\$ip" }
-                    try {
-                        Set-UltixRegValue -Path $targetDohKey -Name "DohFlags" -Value ([uint64]1) -Type QWord -Module "Z5_Utilities"
-                    } catch { }
+                    if ($nicDohErrors -eq 0 -and $dohAppliedCount -eq $allServers.Count) {
+                        if ($hasDohCmd) {
+                            & $logLine "    [+] Native DoH encryption activated ($($cfg.Template))."
+                        } else {
+                            & $logLine "    [*] [$ifName]: Native DoH cmdlets unavailable on this Windows build (Win11+ required); wrote DoH registry policies only."
+                        }
+                    } else {
+                        & $logLine "    [!] Native DoH activation incomplete on [$ifName] ($dohAppliedCount/$($allServers.Count) server(s) configured; $nicDohErrors error(s))."
+                    }
                 }
-                $UltixSync.Logs.Enqueue("    [+] Native DoH encryption activated ($($cfg.Template)).")
+            }
+
+            if ($nicErrCount -eq 0 -and $allServers.Count -gt 0) {
+                $configuredAdapters++
+            } else {
+                $totalErrors += $nicErrCount
             }
         }
 
         try {
-            Invoke-UltixStep -Command "Clear-DnsClientCache" -Action {
-                Clear-DnsClientCache -ErrorAction SilentlyContinue
-            } -SuccessOutput "Flushed DNS resolver cache" -Module "Z5_Utilities"
-        } catch { }
+            [void](Invoke-UltixStep -Command "Clear-DnsClientCache" -Action {
+                Clear-DnsClientCache -ErrorAction Stop
+            } -SuccessOutput "Flushed DNS resolver cache" -Module "Z5_Utilities")
+            $cacheFlushed = $true
+        } catch {
+            $cacheErrors++
+            $totalErrors++
+            & $logLine " [ERROR] Failed to flush DNS resolver cache: $($_.Exception.Message)"
+        }
+
         if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+        return [PSCustomObject]@{
+            UltixDnsResult     = $true
+            Aborted            = $false
+            AbortReason        = ""
+            AdapterCount       = $totalNics
+            ConfiguredAdapters = $configuredAdapters
+            ErrorCount         = $totalErrors
+            IPv4Errors         = $ipv4Errors
+            IPv6Errors         = $ipv6Errors
+            DoHErrors          = $dohErrors
+            CacheErrors        = $cacheErrors
+            CacheFlushed       = $cacheFlushed
+        }
     } -OnComplete ({
-        param($nullOut)
+        param($taskOut)
         Update-Progress 0
         Update-DNSLabel
-        Write-GUI " -> DNS configuration completed and resolver cache flushed.`n"
+        $res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixDnsResult").Count -gt 0 }) | Select-Object -Last 1
+        if ($null -eq $res) {
+            Write-GUI " -> [!] DNS configuration finished with an unknown result state.`n"
+            return
+        }
+        if ($res.Aborted) {
+            Write-GUI " -> [!] DNS configuration aborted: $($res.AbortReason).`n"
+            return
+        }
+        if ($res.ErrorCount -gt 0) {
+            $layerParts = [System.Collections.Generic.List[string]]::new()
+            if ($res.IPv4Errors -gt 0)  { $layerParts.Add("IPv4: $($res.IPv4Errors)") }
+            if ($res.IPv6Errors -gt 0)  { $layerParts.Add("IPv6: $($res.IPv6Errors)") }
+            if ($res.DoHErrors -gt 0)   { $layerParts.Add("DoH: $($res.DoHErrors)") }
+            if ($res.CacheErrors -gt 0) { $layerParts.Add("Cache: $($res.CacheErrors)") }
+            $breakdown = if ($layerParts.Count -gt 0) { " [$($layerParts -join ', ')]" } else { "" }
+            Write-GUI " -> [!] DNS configuration finished with $($res.ErrorCount) error(s) across $($res.AdapterCount) adapter(s)$breakdown.`n"
+        } else {
+            Write-GUI " -> DNS configuration completed across $($res.ConfiguredAdapters)/$($res.AdapterCount) adapter(s) and resolver cache flushed.`n"
+        }
     }.GetNewClosure())
 }
 
@@ -463,7 +688,7 @@ function Initialize-Z5UI {
             Invoke-UltixAuditFlow -ScannerFunction "Get-UsbSecurityState" -AuditLabel "USB Perimeter Security" -ControlsToDisable $allTabButtons.ToArray() -AuditOnly -AuditPrefix "Unlocked"
         }.GetNewClosure())
 
-    # 4. Dual-Layer Execution Blocks (SRP + IFEO Kernel Lock) — Aligned to X = 345 for [?]
+    # 4. Dual-Layer Execution Blocks (SRP + IFEO Kernel Lock) - Aligned to X = 345 for [?]
     $btnRegSRP = New-UltixButton -Parent $tabSec -X 15 -Y 170 -Width 235 -Height 40 -RGB @(135, 50, 50) `
         -Text "Execution Blocks (SRP + IFEO)" `
         -Description "DUAL-LAYER KERNEL LOCK: Combines Software Restriction Policies (Safer API) with Image File Execution Options (IFEO) to permanently block telemetry or custom .exe files." `
@@ -525,6 +750,8 @@ function Initialize-Z5UI {
                     Set-UltixRegValue -Path $regKey -Name $valLabel -Value $fullPath -Type String -Module "Z5_Utilities"
                     Write-GUI " -> Added custom SRP+IFEO target: $valLabel ($fullPath)`n"
                 }
+            } catch {
+                Write-GUI " -> [ERROR] Failed to register custom SRP+IFEO target: $($_.Exception.Message)`n"
             } finally {
                 $dlg.Dispose()
             }
@@ -540,15 +767,19 @@ function Initialize-Z5UI {
                 return
             }
 
-            # Read custom SRP entries before removing tracking key so Revert has full path & GUID metadata
+            # Keep HKLM:\SOFTWARE\WinUltix\SRP intact until Invoke-ApplySRP completes Revert with 0 errors
             $customItems = @(Get-RegState_SRP | Where-Object { $_.ActionData.IsCustom -eq $true })
-            Remove-UltixRegItem -Path $regKey -IgnoreMissing -Module "Z5_Utilities"
 
             if ($customItems.Count -gt 0) {
-                Write-GUI " -> Purging custom SRP+IFEO tracking list and reverting $($customItems.Count) custom rule(s)..."
-                Invoke-ApplySRP -SelectedItems $customItems -Operation "Revert" -ControlsToDisable $allTabButtons.ToArray()
+                Write-GUI " -> Reverting $($customItems.Count) custom SRP+IFEO rule(s) before purging custom roster..."
+                Invoke-ApplySRP -SelectedItems $customItems -Operation "Revert" -ControlsToDisable $allTabButtons.ToArray() -ClearCustomRosterOnSuccess
             } else {
-                Write-GUI " -> Custom SRP+IFEO tracking database purged.`n"
+                try {
+                    Remove-UltixRegItem -Path $regKey -IgnoreMissing -Module "Z5_Utilities"
+                    Write-GUI " -> Empty custom SRP+IFEO tracking database purged.`n"
+                } catch {
+                    Write-GUI " -> [ERROR] Failed to purge empty custom SRP+IFEO tracking key: $($_.Exception.Message)`n"
+                }
             }
         }.GetNewClosure())
 
@@ -567,6 +798,19 @@ function Initialize-Z5UI {
     # 5. Hardened DNS, Parental Control & Native DoH Enforcer (IPv4 + IPv6)
     $dnsCatalogRef = Get-UltixDnsCatalog
     $dnsUiState    = @{ LastPreview = "" }
+
+    $z5LocalFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
+    $dnsComboFont = New-Object System.Drawing.Font("Segoe UI", 9.5)
+    $dnsBadgeFont = New-Object System.Drawing.Font("Consolas", 8.5, [System.Drawing.FontStyle]::Bold)
+    $dnsCheckFont = New-Object System.Drawing.Font("Segoe UI", 9.0)
+    $dnsLabelFont = New-Object System.Drawing.Font("Consolas", 8.75, [System.Drawing.FontStyle]::Bold)
+    $z5LocalFonts.AddRange([System.Drawing.Font[]]@($dnsComboFont, $dnsBadgeFont, $dnsCheckFont, $dnsLabelFont))
+
+    $tabSec.Add_Disposed({
+        foreach ($f in $z5LocalFonts) {
+            if ($null -ne $f) { $f.Dispose() }
+        }
+    }.GetNewClosure())
 
     $lblDNS = New-Object System.Windows.Forms.Label
     $lblDNS.Text = "Hardened DNS, Parental Control & Native DoH"
@@ -589,11 +833,9 @@ function Initialize-Z5UI {
     $comboDNS.MaxDropDownItems = $dnsCatalogRef.Count
     $comboDNS.DropDownHeight = [math]::Min(410, ($dnsCatalogRef.Count * 22) + 8)
     $comboDNS.DropDownWidth = 480
-    $comboDNS.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+    $comboDNS.Font = $dnsComboFont
     $comboDNS.Items.AddRange([object[]]@($dnsCatalogRef.Keys))
     $comboDNS.SelectedIndex = 0
-
-    $dnsBadgeFont = New-Object System.Drawing.Font("Consolas", 8.5, [System.Drawing.FontStyle]::Bold)
 
     $comboDNS.Add_DrawItem({
         param($src, $e)
@@ -668,15 +910,11 @@ function Initialize-Z5UI {
         }
     }.GetNewClosure())
 
-    $comboDNS.Add_Disposed({
-        if ($null -ne $dnsBadgeFont) { $dnsBadgeFont.Dispose() }
-    }.GetNewClosure())
-
     $chkDoH = New-Object System.Windows.Forms.CheckBox
     $chkDoH.Text = "Enforce Native DNS-over-HTTPS (DoH)"
     $chkDoH.Location = New-Object System.Drawing.Point(15, 280)
     $chkDoH.Size = New-Object System.Drawing.Size(235, 22)
-    $chkDoH.Font = New-Object System.Drawing.Font("Segoe UI", 9.0)
+    $chkDoH.Font = $dnsCheckFont
     $chkDoH.ForeColor = [System.Drawing.Color]::LightGray
     $chkDoH.Checked = $true
 
@@ -684,7 +922,7 @@ function Initialize-Z5UI {
     $chkIPv6.Text = "Configure IPv6 DNS"
     $chkIPv6.Location = New-Object System.Drawing.Point(255, 280)
     $chkIPv6.Size = New-Object System.Drawing.Size(135, 22)
-    $chkIPv6.Font = New-Object System.Drawing.Font("Segoe UI", 9.0)
+    $chkIPv6.Font = $dnsCheckFont
     $chkIPv6.ForeColor = [System.Drawing.Color]::LightGray
     $chkIPv6.Checked = $false
 
@@ -733,7 +971,7 @@ function Initialize-Z5UI {
     $global:lblCurrentDNS.UseMnemonic = $false
     $global:lblCurrentDNS.Location = New-Object System.Drawing.Point(15, 305)
     $global:lblCurrentDNS.Size = New-Object System.Drawing.Size(370, 34)
-    $global:lblCurrentDNS.Font = New-Object System.Drawing.Font("Consolas", 8.75, [System.Drawing.FontStyle]::Bold)
+    $global:lblCurrentDNS.Font = $dnsLabelFont
     $global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
     $global:lblCurrentDNS.Add_MouseEnter({
         if (-not [string]::IsNullOrWhiteSpace($this.AccessibleDescription)) {

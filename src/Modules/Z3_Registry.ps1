@@ -256,15 +256,18 @@ function Get-RegState_SRP {
     $customKey = "HKLM:\SOFTWARE\WinUltix\SRP"
     if (Test-Path -LiteralPath $customKey) {
         $customEntries = Get-Item -LiteralPath $customKey -ErrorAction SilentlyContinue
-        if ($customEntries) {
-            foreach ($prop in $customEntries.Property) {
-                $customPath = $customEntries.GetValue($prop, $null)
-                if (-not [string]::IsNullOrWhiteSpace($customPath)) {
-                    $exeLeaf = [System.IO.Path]::GetFileName($customPath)
-                    $targets += @{ UIDisplayName = "SRP+IFEO Lock (Custom): $prop"; TargetPath = $customPath; ExeName = $exeLeaf; IsCustom = $true }
+        if ($null -ne $customEntries) {
+            try {
+                foreach ($prop in $customEntries.Property) {
+                    $customPath = $customEntries.GetValue($prop, $null)
+                    if (-not [string]::IsNullOrWhiteSpace($customPath)) {
+                        $exeLeaf = [System.IO.Path]::GetFileName($customPath)
+                        $targets += @{ UIDisplayName = "SRP+IFEO Lock (Custom): $prop"; TargetPath = $customPath; ExeName = $exeLeaf; IsCustom = $true }
+                    }
                 }
+            } finally {
+                $customEntries.Dispose()
             }
-            $customEntries.Dispose()
         }
     }
 
@@ -316,9 +319,10 @@ function Invoke-ApplySRP {
     param(
         [Parameter(Mandatory=$true)][array]$SelectedItems,
         [ValidateSet('Apply', 'Revert')][string]$Operation = 'Apply',
-        [System.Windows.Forms.Control[]]$ControlsToDisable = @()
+        [System.Windows.Forms.Control[]]$ControlsToDisable = @(),
+        [switch]$ClearCustomRosterOnSuccess
     )
-    
+
     if ($SelectedItems.Count -eq 0) {
         Write-GUI " -> No execution locks selected."
         return
@@ -326,17 +330,25 @@ function Invoke-ApplySRP {
 
     Update-Progress 5
 
-    Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $Operation) -ScriptBlock {
-        param([array]$Items, [string]$Op)
+    Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $Operation, $ClearCustomRosterOnSuccess.IsPresent) -ScriptBlock {
+        param([array]$Items, [string]$Op, [bool]$ClearCustomRoster)
 
-        $total   = $Items.Count
-        $current = 0
+        $total               = $Items.Count
+        $current             = 0
+        $errorCount          = 0
+        $gpUpdateFailed      = $false
+        $customRosterCleared = $false
 
         $srpRoot  = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
         $srpPaths = "$srpRoot\0\Paths"
         $ifeoBase = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
         $nullStub = "$env:SystemRoot\System32\systray.exe"
-        
+
+        $logLine = {
+            param([string]$Msg)
+            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
+        }
+
         if ($Op -eq 'Apply') {
             $srpSettings = [ordered]@{
                 "AuthenticodeEnabled" = 0
@@ -347,13 +359,18 @@ function Invoke-ApplySRP {
             foreach ($kvp in $srpSettings.GetEnumerator()) {
                 Set-UltixRegValue -Path $srpRoot -Name $kvp.Key -Value $kvp.Value -Type DWord -Module "Z3_Registry"
             }
-            
+
             $exeTypes = [string[]]@("BAT","CMD","COM","EXE","HTA","LNK","MSI","OCX","PIF","REG","SCR","VBS","WSF")
             Set-UltixRegValue -Path $srpRoot -Name "ExecutableTypes" -Value $exeTypes -Type MultiString -Module "Z3_Registry"
-            
-            if (-not (Test-Path -LiteralPath "$srpRoot\0"))      { New-Item -Path "$srpRoot\0" -Force | Out-Null }
-            if (-not (Test-Path -LiteralPath "$srpRoot\262144")) { New-Item -Path "$srpRoot\262144" -Force | Out-Null }
-            if (-not (Test-Path -LiteralPath $srpPaths))         { New-Item -Path $srpPaths -Force | Out-Null }
+
+            foreach ($srpContainer in @("$srpRoot\0", "$srpRoot\262144", $srpPaths)) {
+                if (-not (Test-Path -LiteralPath $srpContainer)) {
+                    [void](Invoke-UltixStep -Command "New-Item -Path '$srpContainer' -Force" -Action {
+                        New-Item -Path $srpContainer -Force -ErrorAction Stop | Out-Null
+                        "Created registry container: $srpContainer"
+                    } -Module "Z3_Registry")
+                }
+            }
         }
 
         $actionVerb    = if ($Op -eq 'Apply') { "Enforcing" } else { "Removing" }
@@ -364,21 +381,31 @@ function Invoke-ApplySRP {
             if ($null -ne $UltixSync) {
                 $UltixSync.Progress = [int](($current / $total) * 75)
                 $UltixSync.Logs.Enqueue(" -> $($actionVerb): $($item.UIDisplayName)")
+            } else {
+                Update-Progress ([int](($current / $total) * 75))
+                Write-GUI " -> $($actionVerb): $($item.UIDisplayName)"
             }
-            
+
             $target       = $item.ActionData
             $guid         = Get-DeterministicSrpGuid -InputString $target.TargetPath
             $ruleKey      = "$srpPaths\$guid"
             $ifeoKey      = "$ifeoBase\$($target.ExeName)"
             $filterSubKey = "$ifeoKey\$guid"
-            
+
             try {
                 if ($Op -eq 'Apply') {
                     if (Test-Path -LiteralPath $srpPaths) {
-                        foreach ($subKey in (Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)) {
-                            $existingData = (Get-ItemProperty -LiteralPath $subKey.PSPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
-                            if ($existingData -eq $target.TargetPath -and $subKey.PSChildName -ne $guid) {
-                                Remove-UltixRegItem -Path $subKey.PSPath -IgnoreMissing -Module "Z3_Registry"
+                        foreach ($subKey in @(Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)) {
+                            $subPath      = $subKey.PSPath
+                            $subChild     = $subKey.PSChildName
+                            $existingData = $null
+                            try {
+                                $existingData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
+                            } finally {
+                                if ($null -ne $subKey -and $subKey -is [System.IDisposable]) { $subKey.Dispose() }
+                            }
+                            if ($existingData -eq $target.TargetPath -and $subChild -ne $guid) {
+                                Remove-UltixRegItem -Path $subPath -IgnoreMissing -Module "Z3_Registry"
                             }
                         }
                     }
@@ -400,19 +427,32 @@ function Invoke-ApplySRP {
                         Set-UltixRegValue -Path $ifeoKey -Name "Debugger" -Value $nullStub -Type String -Module "Z3_Registry"
                         Set-UltixRegValue -Path $ifeoKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z3_Registry"
                     }
-                    
+
                     $procName = [System.IO.Path]::GetFileNameWithoutExtension($target.ExeName)
-                    $killedProcs = Stop-UltixProcess -Name $procName -Module "Z3_Registry"
-                    if ($killedProcs -gt 0 -and $null -ne $UltixSync) {
-                        $UltixSync.Logs.Enqueue("    [OK] Flushed active process ($procName) from memory.")
+                    $killRes  = Stop-UltixProcess -Name $procName -Module "Z3_Registry" -PassThru
+                    if ($killRes.Killed -gt 0) {
+                        & $logLine "    [OK] Flushed active process ($procName) from memory."
+                    }
+                    if ($killRes.Failed -gt 0) {
+                        & $logLine "    [!] Active process ($procName) could not be terminated ($($killRes.Failed) denied); lock will apply on next launch."
                     }
                     $policyChanged = $true
                 } else {
+                    $itemRemoved = $false
+
                     if (Test-Path -LiteralPath $srpPaths) {
-                        foreach ($subKey in (Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)) {
-                            $itemData = (Get-ItemProperty -LiteralPath $subKey.PSPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
-                            if ($subKey.PSChildName -eq $guid -or $itemData -eq $target.TargetPath) {
-                                Remove-UltixRegItem -Path $subKey.PSPath -Module "Z3_Registry"
+                        foreach ($subKey in @(Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)) {
+                            $subPath  = $subKey.PSPath
+                            $subChild = $subKey.PSChildName
+                            $itemData = $null
+                            try {
+                                $itemData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
+                            } finally {
+                                if ($null -ne $subKey -and $subKey -is [System.IDisposable]) { $subKey.Dispose() }
+                            }
+                            if ($subChild -eq $guid -or $itemData -eq $target.TargetPath) {
+                                Remove-UltixRegItem -Path $subPath -Module "Z3_Registry"
+                                $itemRemoved   = $true
                                 $policyChanged = $true
                             }
                         }
@@ -421,6 +461,7 @@ function Invoke-ApplySRP {
                     if (Test-Path -LiteralPath $ifeoKey) {
                         if (Test-Path -LiteralPath $filterSubKey) {
                             Remove-UltixRegItem -Path $filterSubKey -IgnoreMissing -Module "Z3_Registry"
+                            $itemRemoved   = $true
                             $policyChanged = $true
                         }
 
@@ -431,7 +472,12 @@ function Invoke-ApplySRP {
                                 Remove-UltixRegItem -Path $ifeoKey -Name "Debugger" -IgnoreMissing -Module "Z3_Registry"
                             }
                             $remainingSubKeys = @(Get-ChildItem -LiteralPath $ifeoKey -ErrorAction SilentlyContinue)
-                            if ($remainingSubKeys.Count -eq 0) {
+                            $remSubCount = $remainingSubKeys.Count
+                            foreach ($rk in $remainingSubKeys) {
+                                if ($null -ne $rk -and $rk -is [System.IDisposable]) { $rk.Dispose() }
+                            }
+
+                            if ($remSubCount -eq 0) {
                                 Remove-UltixRegItem -Path $ifeoKey -Name "UseFilter" -IgnoreMissing -Module "Z3_Registry"
                                 Remove-UltixRegItem -Path $ifeoKey -Name "WinUltixManaged" -IgnoreMissing -Module "Z3_Registry"
                             }
@@ -441,50 +487,105 @@ function Invoke-ApplySRP {
                             if ($null -ne $ifeoItem) {
                                 try { $remainingProps = @($ifeoItem.Property) } finally { $ifeoItem.Dispose() }
                             }
-                            if ($remainingSubKeys.Count -eq 0 -and $remainingProps.Count -eq 0) {
+                            if ($remSubCount -eq 0 -and $remainingProps.Count -eq 0) {
                                 Remove-UltixRegItem -Path $ifeoKey -IgnoreMissing -Module "Z3_Registry"
                             }
+                            $itemRemoved   = $true
                             $policyChanged = $true
                         }
                     }
-                    if ($null -ne $UltixSync) {
-                        $UltixSync.Logs.Enqueue("    [OK] SRP & IFEO restriction rules purged from registry.")
+
+                    if ($itemRemoved) {
+                        & $logLine "    [OK] SRP & IFEO restriction rules purged from registry."
+                    } else {
+                        & $logLine "    [*] No active SRP/IFEO lock found for this target (No-op)."
                     }
                 }
             } catch {
-                if ($null -ne $UltixSync) {
-                    $UltixSync.Logs.Enqueue("    [!] Failed to modify execution lock: $($_.Exception.Message)")
-                }
+                $errorCount++
+                & $logLine "    [ERROR] Failed to modify execution lock ($($item.UIDisplayName)): $($_.Exception.Message)"
             }
         }
 
         if ($Op -eq 'Revert' -and (Test-Path -LiteralPath $srpPaths)) {
             $remainingSrp = @(Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)
-            if ($remainingSrp.Count -eq 0) {
-                Remove-UltixRegItem -Path $srpRoot -IgnoreMissing -Module "Z3_Registry"
+            $remSrpCount  = $remainingSrp.Count
+            foreach ($rs in $remainingSrp) {
+                if ($null -ne $rs -and $rs -is [System.IDisposable]) { $rs.Dispose() }
+            }
+            if ($remSrpCount -eq 0) {
+                try {
+                    Remove-UltixRegItem -Path $srpRoot -IgnoreMissing -Module "Z3_Registry"
+                } catch {
+                    $errorCount++
+                    & $logLine "    [ERROR] Failed to remove empty Safer root key: $($_.Exception.Message)"
+                }
+            }
+        }
+
+        if ($Op -eq 'Revert' -and $ClearCustomRoster) {
+            if ($errorCount -eq 0) {
+                $customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
+                if (Test-Path -LiteralPath $customSrpKey) {
+                    try {
+                        Remove-UltixRegItem -Path $customSrpKey -IgnoreMissing -Module "Z3_Registry"
+                        $customRosterCleared = $true
+                    } catch {
+                        $errorCount++
+                        & $logLine "    [ERROR] Failed to purge custom SRP roster ($customSrpKey): $($_.Exception.Message)"
+                    }
+                }
+            } else {
+                & $logLine "    [!] Retained custom SRP roster (HKLM:\SOFTWARE\WinUltix\SRP) because $errorCount revert error(s) occurred."
             }
         }
 
         $exitCode = $null
         if ($policyChanged) {
-            if ($null -ne $UltixSync) {
-                $UltixSync.Logs.Enqueue(" -> Refreshing Safer API policy tokens (gpupdate.exe /force in background)...")
-                $UltixSync.Progress = 85
+            & $logLine " -> Refreshing Safer API policy tokens (gpupdate.exe /force in background)..."
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 85 }
+            try {
+                $exitCode = Invoke-UltixExe -FilePath "gpupdate.exe" -Arguments @("/force") -Module "Z3_Registry"
+                if ($exitCode -ne 0) {
+                    $gpUpdateFailed = $true
+                    $errorCount++
+                    & $logLine "    [ERROR] gpupdate.exe /force failed (ExitCode: $exitCode). Safer API tokens may require sign-out or reboot."
+                }
+            } catch {
+                $gpUpdateFailed = $true
+                $errorCount++
+                & $logLine "    [ERROR] Failed to execute gpupdate.exe /force: $($_.Exception.Message)"
             }
-            $exitCode = Invoke-UltixExe -FilePath "gpupdate.exe" -Arguments @("/force") -Module "Z3_Registry"
         }
 
         if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
         return [PSCustomObject]@{
-            PolicyChanged = $policyChanged
-            ExitCode      = $exitCode
-            Operation     = $Op
+            UltixSrpResult      = $true
+            PolicyChanged       = $policyChanged
+            ExitCode            = $exitCode
+            GpUpdateFailed      = $gpUpdateFailed
+            ErrorCount          = $errorCount
+            CustomRosterCleared = $customRosterCleared
+            Operation           = $Op
         }
     } -OnComplete ({
-        param($res)
+        param($taskOut)
         Update-Progress 0
-        if ($null -ne $res -and $res.PolicyChanged) {
-            Write-GUI "    [OK] Kernel IFEO and AuthZ policy tokens updated (ExitCode: $($res.ExitCode)).`n"
+        $res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixSrpResult").Count -gt 0 }) | Select-Object -Last 1
+        if ($null -ne $res) {
+            if ($res.PolicyChanged -and -not $res.GpUpdateFailed -and $res.ExitCode -eq 0) {
+                Write-GUI "    [OK] Kernel IFEO and AuthZ policy tokens updated (ExitCode: $($res.ExitCode))."
+            }
+            if ($res.CustomRosterCleared) {
+                Write-GUI "    [OK] Custom SRP+IFEO tracking roster (HKLM:\SOFTWARE\WinUltix\SRP) purged."
+            }
+            if ($res.ErrorCount -gt 0) {
+                Write-GUI " -> [!] Execution lock operation finished with $($res.ErrorCount) error(s) ($Operation).`n"
+            } elseif ($res.PolicyChanged) {
+                Write-GUI " -> Execution lock operation completed ($Operation).`n"
+            } else {
+                Write-GUI " -> Execution lock operation completed ($Operation - no active locks changed).`n"
+            }
         } else {
             Write-GUI " -> Execution lock operation completed ($Operation).`n"
         }
@@ -515,6 +616,7 @@ function Invoke-ApplyRegistry {
 
         $total        = $Items.Count
         $current      = 0
+        $errorCount   = 0
         $touchedMouse = $false
         $actionVerb   = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
 
@@ -546,6 +648,40 @@ function Invoke-ApplyRegistry {
             }
         }
 
+        $disarmUcpdDriver = {
+            $ucpdRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\UCPD"
+            if (Test-Path -LiteralPath $ucpdRegPath) {
+                $ucpdStart = (Get-ItemProperty -LiteralPath $ucpdRegPath -Name "Start" -ErrorAction SilentlyContinue).Start
+                if ($null -ne $ucpdStart -and [int]$ucpdStart -ne 4) {
+                    Set-ProtectedServiceStart -ServiceName "UCPD" -StartValue 4 -Module "Z3_Registry"
+                    [void](Invoke-UltixStep -Command "Disable-ScheduledTask -TaskPath '\Microsoft\Windows\AppxDeploymentClient\' -TaskName 'UCPD velocity'" -Action {
+                        $ucpdTask = Get-ScheduledTask -TaskPath "\Microsoft\Windows\AppxDeploymentClient\" -TaskName "UCPD velocity" -ErrorAction SilentlyContinue
+                        if ($null -eq $ucpdTask) {
+                            "Task not present (No-op)"
+                        } else {
+                            Disable-ScheduledTask -InputObject $ucpdTask -ErrorAction Stop | Out-Null
+                            "Disarmed UCPD velocity task"
+                        }
+                    } -Module "Z3_Registry")
+                    Set-UltixRebootRequired -Reason "UCPD Filter"
+                    return $true
+                }
+            }
+            return $false
+        }
+
+        $testUcpdKernelActive = {
+            $sc = $null
+            try {
+                $sc = New-Object System.ServiceProcess.ServiceController("UCPD")
+                return ($sc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
+            } catch {
+                return $false
+            } finally {
+                if ($null -ne $sc) { $sc.Dispose() }
+            }
+        }
+
         foreach ($item in $Items) {
             $current++
             if ($null -ne $UltixSync) {
@@ -563,9 +699,13 @@ function Invoke-ApplyRegistry {
 
             $targetValue = if ($Op -eq 'Apply') { $reg.Expected } else { $reg.Default }
             if ($null -eq $targetValue -and $Op -eq 'Revert') {
-                & $logLine "    [!] Missing 'Default' property in array definition. Skipping."
+                $errorCount++
+                & $logLine "    [!] Missing 'Default' property in array definition ($($reg.Name)). Skipping."
                 continue
             }
+
+            $altSynced          = $false
+            $ucpdActiveInKernel = $false
 
             try {
                 if ($targetValue -eq 'DELETE_KEY') {
@@ -620,27 +760,33 @@ function Invoke-ApplyRegistry {
                 }
 
                 # Sync 25H2/26H2 DisableWidgetsBoard policy & proactively disarm UCPD.sys if active
-                $altSynced = $false
                 if ($reg.ContainsKey("AltName")) {
-                    $ucpdRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\UCPD"
-                    $ucpdStart   = (Get-ItemProperty -LiteralPath $ucpdRegPath -Name "Start" -ErrorAction SilentlyContinue).Start
-                    if ($null -ne $ucpdStart -and [int]$ucpdStart -ne 4) {
-                        Set-ProtectedServiceStart -ServiceName "UCPD" -StartValue 4 -Module "Z3_Registry"
-                        Invoke-UltixStep -Command "Disable-ScheduledTask -TaskPath '\Microsoft\Windows\AppxDeploymentClient\' -TaskName 'UCPD velocity'" -Action {
-                            Disable-ScheduledTask -TaskPath "\Microsoft\Windows\AppxDeploymentClient\" -TaskName "UCPD velocity" -ErrorAction SilentlyContinue | Out-Null
-                        } -SuccessOutput "Disarmed UCPD velocity task" -Module "Z3_Registry"
-                        Set-UltixRebootRequired -Reason "UCPD Filter"
+                    try {
+                        [void](& $disarmUcpdDriver)
+                    } catch {
+                        $errorCount++
+                        & $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
                     }
+                    $ucpdActiveInKernel = (& $testUcpdKernelActive)
+
                     if ($Op -eq 'Apply') {
                         try {
                             Set-UltixRegValue -Path $reg.Path -Name $reg.AltName -Value $reg.AltExpected -Type DWord -Module "Z3_Registry"
                             Set-UltixRegValue -Path $reg.Path -Name "DisableWidgetsOnLockScreen" -Value 1 -Type DWord -Module "Z3_Registry"
                             $altSynced = $true
-                        } catch { }
+                        } catch {
+                            $errorCount++
+                            & $logLine "    [ERROR] Failed to enforce $($reg.AltName) policy: $($_.Exception.Message)"
+                        }
                     } else {
-                        Remove-UltixRegItem -Path $reg.Path -Name $reg.AltName -IgnoreMissing -Module "Z3_Registry"
-                        Remove-UltixRegItem -Path $reg.Path -Name "DisableWidgetsOnLockScreen" -IgnoreMissing -Module "Z3_Registry"
-                        $altSynced = $true
+                        try {
+                            Remove-UltixRegItem -Path $reg.Path -Name $reg.AltName -IgnoreMissing -Module "Z3_Registry"
+                            Remove-UltixRegItem -Path $reg.Path -Name "DisableWidgetsOnLockScreen" -IgnoreMissing -Module "Z3_Registry"
+                            $altSynced = $true
+                        } catch {
+                            $errorCount++
+                            & $logLine "    [ERROR] Failed to revert $($reg.AltName) policy: $($_.Exception.Message)"
+                        }
                     }
                 }
 
@@ -655,6 +801,33 @@ function Invoke-ApplyRegistry {
                         $newDx = "$existingDx${sep}SwapEffectUpgradeEnable=1;"
                     }
                     Set-UltixRegValue -Path $reg.Path -Name $reg.Name -Value $newDx -Type String -Module "Z3_Registry"
+                } elseif ($reg.ContainsKey("AltName") -and $ucpdActiveInKernel) {
+                    # Single-shot attempt without ACL retry while UCPD.sys minifilter is still loaded in kernel memory
+                    $ucpdState = @{ Intercepted = $false }
+                    [void](Invoke-UltixStep -Command "Set-ItemProperty -LiteralPath '$($reg.Path)' -Name '$($reg.Name)' -Value $targetValue -Type $($reg.Type) -Force" -Action {
+                        try {
+                            if (-not (Test-Path -LiteralPath $reg.Path)) {
+                                New-Item -Path $reg.Path -Force -ErrorAction Stop | Out-Null
+                            }
+                            Set-ItemProperty -LiteralPath $reg.Path -Name $reg.Name -Value $targetValue -Type $reg.Type -Force -ErrorAction Stop | Out-Null
+                            "$($reg.Name) = $targetValue ($($reg.Type))"
+                        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+                            if (-not $altSynced) { throw }
+                            $ucpdState.Intercepted = $true
+                            "Intercepted by active UCPD.sys filter (bypassed via $($reg.AltName); reboot required)"
+                        }
+                    } -Module "Z3_Registry")
+
+                    if ($ucpdState.Intercepted) {
+                        Set-UltixRebootRequired -Reason "UCPD Filter"
+                        if ($Op -eq 'Apply') {
+                            & $logLine "    [+] Bypassed active UCPD.sys filter via $($reg.AltName)=$($reg.AltExpected) (Reboot required to unload UCPD.sys)."
+                        } else {
+                            & $logLine "    [+] Reverted $($reg.AltName) policy; reboot required to unload active UCPD.sys filter and restore $($reg.Name)."
+                        }
+                    } else {
+                        & $markRebootIfNeeded $reg
+                    }
                 } else {
                     & $invokeWithAclEscalation $reg.Path {
                         Set-UltixRegValue -Path $reg.Path -Name $reg.Name -Value $targetValue -Type $reg.Type -Module "Z3_Registry"
@@ -662,35 +835,23 @@ function Invoke-ApplyRegistry {
                     & $markRebootIfNeeded $reg
                 }
             } catch {
-                # Symmetric UCPD.sys kernel filter bypass for both Apply and Revert on Windows 11 24H2/25H2/26H2
-                if ($reg.ContainsKey("AltName")) {
+                # Fallback UCPD.sys kernel filter guard when ServiceController probe did not detect active driver
+                if ($reg.ContainsKey("AltName") -and $altSynced) {
                     try {
-                        if (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\UCPD") {
-                            Set-ProtectedServiceStart -ServiceName "UCPD" -StartValue 4 -Module "Z3_Registry"
-                            Invoke-UltixStep -Command "Disable-ScheduledTask -TaskPath '\Microsoft\Windows\AppxDeploymentClient\' -TaskName 'UCPD velocity'" -Action {
-                                Disable-ScheduledTask -TaskPath "\Microsoft\Windows\AppxDeploymentClient\" -TaskName "UCPD velocity" -ErrorAction SilentlyContinue | Out-Null
-                            } -SuccessOutput "Disarmed UCPD velocity task" -Module "Z3_Registry"
-                        }
-
-                        if ($Op -eq 'Apply') {
-                            if (-not $altSynced) {
-                                Set-UltixRegValue -Path $reg.Path -Name $reg.AltName -Value $reg.AltExpected -Type DWord -Module "Z3_Registry"
-                                Set-UltixRegValue -Path $reg.Path -Name "DisableWidgetsOnLockScreen" -Value 1 -Type DWord -Module "Z3_Registry"
-                            }
-                            & $logLine "    [+] Bypassed UCPD.sys filter via $($reg.AltName)=1 & disarmed UCPD driver."
-                        } else {
-                            if (-not $altSynced) {
-                                Remove-UltixRegItem -Path $reg.Path -Name $reg.AltName -IgnoreMissing -Module "Z3_Registry"
-                                Remove-UltixRegItem -Path $reg.Path -Name "DisableWidgetsOnLockScreen" -IgnoreMissing -Module "Z3_Registry"
-                            }
-                            & $logLine "    [+] Reverted $($reg.AltName) policy & disarmed UCPD filter (Reboot unlocks $($reg.Name))."
-                            Set-UltixRebootRequired -Reason "UCPD Filter"
-                        }
+                        [void](& $disarmUcpdDriver)
                     } catch {
-                        & $logLine "    [!] Failed to modify key (Permissions/Lock): $($reg.Name)"
+                        $errorCount++
+                        & $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
+                    }
+                    Set-UltixRebootRequired -Reason "UCPD Filter"
+                    if ($Op -eq 'Apply') {
+                        & $logLine "    [+] Bypassed UCPD.sys filter via $($reg.AltName)=$($reg.AltExpected) & disarmed UCPD driver (Reboot required)."
+                    } else {
+                        & $logLine "    [+] Reverted $($reg.AltName) policy & disarmed UCPD filter (Reboot unlocks $($reg.Name))."
                     }
                 } else {
-                    & $logLine "    [!] Failed to modify key (Permissions/Lock): $($reg.Name)"
+                    $errorCount++
+                    & $logLine "    [ERROR] Failed to modify key ($($reg.Name)): $($_.Exception.Message)"
                 }
             }
         }
@@ -702,23 +863,37 @@ function Invoke-ApplyRegistry {
                 $t1 = if ($null -ne $mProps -and $mProps.MouseThreshold1 -match '^\d+$') { [int]$mProps.MouseThreshold1 } else { 0 }
                 $t2 = if ($null -ne $mProps -and $mProps.MouseThreshold2 -match '^\d+$') { [int]$mProps.MouseThreshold2 } else { 0 }
                 $sp = if ($null -ne $mProps -and $mProps.MouseSpeed -match '^\d+$')      { [int]$mProps.MouseSpeed }      else { 0 }
-                Invoke-UltixStep -Command "[WinUltix.NativeMethods]::ApplyLiveMouseParams($t1, $t2, $sp)" -Action {
+                [void](Invoke-UltixStep -Command "[WinUltix.NativeMethods]::ApplyLiveMouseParams($t1, $t2, $sp)" -Action {
                     if (-not [WinUltix.NativeMethods]::ApplyLiveMouseParams($t1, $t2, $sp)) {
                         throw "user32!SystemParametersInfoW(SPI_SETMOUSE) returned false"
                     }
                     "Live-reloaded win32kfull.sys pointer curve ($t1/$t2/$sp)"
-                } -Module "Z3_Registry"
+                } -Module "Z3_Registry")
                 & $logLine "    [OK] Live-reloaded win32kfull.sys pointer acceleration table (SPI_SETMOUSE: $t1/$t2/$sp)."
             } catch {
+                $errorCount++
                 & $logLine "    [!] Live SPI_SETMOUSE reload failed (changes will apply on next logon): $($_.Exception.Message)"
             }
         }
+
+        return [PSCustomObject]@{
+            UltixRegResult = $true
+            ErrorCount     = $errorCount
+            ProcessedCount = $current
+            Operation      = $Op
+        }
     } -OnComplete ({
-        param($nullOut)
+        param($taskOut)
         Update-Progress 0
-        Write-GUI " -> $CategoryName registry modifications completed ($Operation)."
+        $resObj   = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixRegResult").Count -gt 0 }) | Select-Object -Last 1
+        $errCount = if ($null -ne $resObj) { [int]$resObj.ErrorCount } else { 0 }
+        if ($errCount -gt 0) {
+            Write-GUI " -> [!] $CategoryName registry modifications finished with $errCount error(s) ($Operation)."
+        } else {
+            Write-GUI " -> $CategoryName registry modifications completed ($Operation)."
+        }
         if ($doShellRefresh) {
-            Update-ShellEnvironment -ModifiedItems $SelectedItems
+            Update-ShellEnvironment -ModifiedItems $SelectedItems -Module "Z3_Registry"
         }
         if ($null -eq $UltixSync) {
             Write-GUI ""
@@ -834,61 +1009,94 @@ function Clear-StartMenu {
         Update-Progress 15
 
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
+            $logLine = {
+                param([string]$Msg)
+                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
+            }
+
+            $ensureExplorerRunning = {
+                $expProcs    = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
+                $hasExplorer = ($expProcs.Count -gt 0)
+                foreach ($ep in $expProcs) {
+                    if ($null -ne $ep) { $ep.Dispose() }
+                }
+                if (-not $hasExplorer) {
+                    [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
+                        Start-Process -FilePath "explorer.exe" -ErrorAction Stop
+                    } -SuccessOutput "Explorer shell restarted" -Module "Z3_Registry")
+                }
+            }
+
             $pkgDir = Get-ChildItem -Path "$env:LOCALAPPDATA\Packages" -Filter "Microsoft.Windows.StartMenuExperienceHost_*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($null -eq $pkgDir) {
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] StartMenuExperienceHost package directory not found.") }
-                return
+                & $logLine "    [ERROR] StartMenuExperienceHost package directory not found. Aborting revert."
+                return [PSCustomObject]@{ UltixStartMenuResult = $true; ErrorCount = 1; Operation = "Revert" }
             }
 
             $startStatePath = Join-Path -Path $pkgDir.FullName -ChildPath "LocalState"
             $origBin        = Join-Path $startStatePath "start2.bin"
             $bakBin         = "$env:LOCALAPPDATA\WinUltix\start2_backup.bin"
+            $errorCount     = 0
 
-            $UltixSync.Progress = 40
-            Invoke-UltixStep -Command "Stop-UltixProcess -Name 'StartMenuExperienceHost','ShellExperienceHost','explorer'" -Action {
-                if (Get-Command -Name Stop-UltixProcess -ErrorAction SilentlyContinue) {
-                    [void](Stop-UltixProcess -Name @("StartMenuExperienceHost", "ShellExperienceHost", "explorer"))
+            try {
+                if ($null -ne $UltixSync) { $UltixSync.Progress = 40 }
+                [void](Stop-UltixProcess -Name @("StartMenuExperienceHost", "ShellExperienceHost", "explorer") -Module "Z3_Registry")
+                Start-Sleep -Milliseconds 350
+
+                if (Test-Path -LiteralPath $bakBin) {
+                    [void](Invoke-UltixStep -Command "Copy-Item -LiteralPath '$bakBin' -Destination '$origBin' -Force" -Action {
+                        Copy-Item -LiteralPath $bakBin -Destination $origBin -Force -ErrorAction Stop
+                    } -SuccessOutput "Restored original start2.bin database" -Module "Z3_Registry")
+                    & $logLine "    [OK] Restored original start2.bin from $bakBin."
                 } else {
-                    Stop-Process -Name "StartMenuExperienceHost", "ShellExperienceHost", "explorer" -Force -ErrorAction SilentlyContinue
+                    & $logLine "    [*] No start2_backup.bin found in %LOCALAPPDATA%\WinUltix; reverting registry view flags only."
                 }
-            } -SuccessOutput "Stopped shell host processes" -Module "Z3_Registry"
-            Start-Sleep -Milliseconds 350
 
-            if (Test-Path -LiteralPath $bakBin) {
-                Invoke-UltixStep -Command "Copy-Item -LiteralPath '$bakBin' -Destination '$origBin' -Force" -Action {
-                    Copy-Item -LiteralPath $bakBin -Destination $origBin -Force -ErrorAction Stop
-                } -SuccessOutput "Restored original start2.bin database" -Module "Z3_Registry"
-                $UltixSync.Logs.Enqueue("    [OK] Restored original start2.bin from $bakBin.")
-            } else {
-                $UltixSync.Logs.Enqueue("    [*] No start2_backup.bin found in %LOCALAPPDATA%\WinUltix; reverting registry view flags only.")
+                Remove-UltixRegItem -Path "HKCU:\Software\WinUltix" -Name "StartMenuClearedSize" -IgnoreMissing -Module "Z3_Registry"
+                Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start" -Name "AllAppsViewMode" -Value 0 -Type DWord -Module "Z3_Registry"
+                Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start" -Name "ShowRecentList" -IgnoreMissing -Module "Z3_Registry"
+                Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start" -Name "ShowFrequentList" -IgnoreMissing -Module "Z3_Registry"
+                Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_TrackDocs" -Value 1 -Type DWord -Module "Z3_Registry"
+                Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_TrackProgs" -Value 1 -Type DWord -Module "Z3_Registry"
+                Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_IrisRecommendations" -IgnoreMissing -Module "Z3_Registry"
+                Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_AccountNotifications" -IgnoreMissing -Module "Z3_Registry"
+                Set-UltixRegValue -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" -Name "HideRecommendedSection" -Value 0 -Type DWord -Module "Z3_Registry"
+                Set-UltixRegValue -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" -Name "NoRecentDocsHistory" -Value 0 -Type DWord -Module "Z3_Registry"
+
+                $defaultJsonPath = "$env:SystemDrive\Users\Default\AppData\Local\Microsoft\Windows\Shell\LayoutModification.json"
+                if (Test-Path -LiteralPath $defaultJsonPath) {
+                    [void](Invoke-UltixStep -Command "Remove-Item -LiteralPath '$defaultJsonPath' -Force" -Action {
+                        Remove-Item -LiteralPath $defaultJsonPath -Force -ErrorAction Stop
+                    } -SuccessOutput "Removed Default User LayoutModification.json" -Module "Z3_Registry")
+                }
+            } catch {
+                $errorCount++
+                & $logLine "    [ERROR] Start Menu revert failed: $($_.Exception.Message)"
+            } finally {
+                try {
+                    & $ensureExplorerRunning
+                } catch {
+                    $errorCount++
+                    & $logLine "    [ERROR] Failed to restart explorer.exe: $($_.Exception.Message)"
+                }
+                if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
             }
 
-            Remove-UltixRegItem -Path "HKCU:\Software\WinUltix" -Name "StartMenuClearedSize" -IgnoreMissing -Module "Z3_Registry"
-            Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start" -Name "AllAppsViewMode" -Value 0 -Type DWord -Module "Z3_Registry"
-            Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start" -Name "ShowRecentList" -IgnoreMissing -Module "Z3_Registry"
-            Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start" -Name "ShowFrequentList" -IgnoreMissing -Module "Z3_Registry"
-            Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_TrackDocs" -Value 1 -Type DWord -Module "Z3_Registry"
-            Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_TrackProgs" -Value 1 -Type DWord -Module "Z3_Registry"
-            Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_IrisRecommendations" -IgnoreMissing -Module "Z3_Registry"
-            Remove-UltixRegItem -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Start_AccountNotifications" -IgnoreMissing -Module "Z3_Registry"
-            Set-UltixRegValue -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" -Name "HideRecommendedSection" -Value 0 -Type DWord -Module "Z3_Registry"
-            Set-UltixRegValue -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" -Name "NoRecentDocsHistory" -Value 0 -Type DWord -Module "Z3_Registry"
-
-            $defaultJsonPath = "$env:SystemDrive\Users\Default\AppData\Local\Microsoft\Windows\Shell\LayoutModification.json"
-            if (Test-Path -LiteralPath $defaultJsonPath) {
-                Invoke-UltixStep -Command "Remove-Item -LiteralPath '$defaultJsonPath' -Force" -Action {
-                    Remove-Item -LiteralPath $defaultJsonPath -Force -ErrorAction SilentlyContinue
-                } -SuccessOutput "Removed Default User LayoutModification.json" -Module "Z3_Registry"
+            return [PSCustomObject]@{
+                UltixStartMenuResult = $true
+                ErrorCount           = $errorCount
+                Operation            = "Revert"
             }
-
-            if (-not (Get-Process -Name "explorer" -ErrorAction SilentlyContinue)) {
-                Start-Process "explorer.exe"
-            }
-            $UltixSync.Progress = 100
         } -OnComplete ({
-            param($nullOut)
+            param($taskOut)
             Update-Progress 0
-            Write-GUI " -> Start Menu layout and view settings restored.`n"
+            $res      = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixStartMenuResult").Count -gt 0 }) | Select-Object -Last 1
+            $errCount = if ($null -ne $res) { [int]$res.ErrorCount } else { 0 }
+            if ($errCount -gt 0) {
+                Write-GUI " -> [!] Start Menu revert finished with $errCount error(s).`n"
+            } else {
+                Write-GUI " -> Start Menu layout and view settings restored.`n"
+            }
         }.GetNewClosure())
         return
     }
@@ -897,11 +1105,33 @@ function Clear-StartMenu {
     Update-Progress 5
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
+        $logLine = {
+            param([string]$Msg)
+            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
+        }
+
+        $ensureExplorerRunning = {
+            param([int]$PostStartDelayMs = 0)
+            $expProcs    = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
+            $hasExplorer = ($expProcs.Count -gt 0)
+            foreach ($ep in $expProcs) {
+                if ($null -ne $ep) { $ep.Dispose() }
+            }
+            if (-not $hasExplorer) {
+                [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
+                    Start-Process -FilePath "explorer.exe" -ErrorAction Stop
+                } -SuccessOutput "Explorer shell started" -Module "Z3_Registry")
+                if ($PostStartDelayMs -gt 0) {
+                    Start-Sleep -Milliseconds $PostStartDelayMs
+                }
+            }
+        }
+
         $pkgDir = Get-ChildItem -Path "$env:LOCALAPPDATA\Packages" -Filter "Microsoft.Windows.StartMenuExperienceHost_*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
-        
+
         if ($null -eq $pkgDir) {
-            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] StartMenuExperienceHost package directory not found. Aborting.") }
-            return
+            & $logLine "    [ERROR] StartMenuExperienceHost package directory not found. Aborting."
+            return [PSCustomObject]@{ UltixStartMenuResult = $true; ErrorCount = 1; Operation = "Apply" }
         }
 
         $startStatePath   = Join-Path -Path $pkgDir.FullName -ChildPath "LocalState"
@@ -915,14 +1145,13 @@ function Clear-StartMenu {
         # Minimal 3-icon layout: Microsoft Edge, Windows Settings, File Explorer
         $cleanPinsJson = '{"pinnedList":[{"desktopAppId":"MSEdge"},{"packagedAppId":"windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"},{"desktopAppId":"Microsoft.Windows.Explorer"}]}'
 
-        $createdEnrollment = $false
+        $hadEnrollmentBefore = $true
+        $errorCount          = 0
 
         try {
             # Stage 1: ContentDeliveryManager lockdown + Disable Recent Files & Force Classic List View
-            if ($null -ne $UltixSync) {
-                $UltixSync.Progress = 15
-                $UltixSync.Logs.Enqueue(" -> [1/7] Disabling ContentDeliveryManager, Recent Files & forcing Classic Alphabetical List...")
-            }
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 15 }
+            & $logLine " -> [1/7] Disabling ContentDeliveryManager, Recent Files & forcing Classic Alphabetical List..."
             $cdmPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
             if (Test-Path -LiteralPath $cdmPath) {
                 foreach ($cdmName in @("OemPreInstalledAppsEnabled", "PreInstalledAppsEnabled", "PreInstalledAppsEverEnabled", "SilentInstalledAppsEnabled", "ContentDeliveryAllowed", "SubscribedContentEnabled")) {
@@ -947,54 +1176,54 @@ function Clear-StartMenu {
             # Purge Recent JumpList AutomaticDestinations & Recent shortcuts
             $recentDir = "$env:APPDATA\Microsoft\Windows\Recent"
             if (Test-Path -LiteralPath $recentDir) {
-                Invoke-UltixStep -Command "Remove-Item -Path '$recentDir\*','$recentDir\AutomaticDestinations\*' -Force" -Action {
+                [void](Invoke-UltixStep -Command "Remove-Item -Path '$recentDir\*','$recentDir\AutomaticDestinations\*' -Force" -Action {
                     Get-ChildItem -LiteralPath $recentDir -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
                     if (Test-Path -LiteralPath "$recentDir\AutomaticDestinations") {
                         Get-ChildItem -LiteralPath "$recentDir\AutomaticDestinations" -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
                     }
-                } -SuccessOutput "Cleared Recent items & JumpList destinations" -Module "Z3_Registry"
+                } -SuccessOutput "Cleared Recent items & JumpList destinations" -Module "Z3_Registry")
             }
 
             # Stage 2: Temporary MDM Provider Registration
-            if ($null -ne $UltixSync) {
-                $UltixSync.Progress = 30
-                $UltixSync.Logs.Enqueue(" -> [2/7] Injecting temporary MDM PolicyManager provider context...")
-            }
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 30 }
+            & $logLine " -> [2/7] Injecting temporary MDM PolicyManager provider context..."
             $hadEnrollmentBefore = (Test-Path -LiteralPath $enrollmentPath)
-            Invoke-UltixStep -Command "New-Item -Path '$enrollmentPath','$providerPath' -Force" -Action {
+            [void](Invoke-UltixStep -Command "New-Item -Path '$enrollmentPath','$providerPath' -Force" -Action {
                 if (-not (Test-Path -LiteralPath $enrollmentPath)) {
                     New-Item -Path $enrollmentPath -Force -ErrorAction Stop | Out-Null
                 }
-                Set-ItemProperty -LiteralPath $enrollmentPath -Name "EnrollmentState" -Value 1 -Type DWord -Force
-                Set-ItemProperty -LiteralPath $enrollmentPath -Name "EnrollmentType" -Value 6 -Type DWord -Force
-                Set-ItemProperty -LiteralPath $enrollmentPath -Name "IsFederated" -Value 0 -Type DWord -Force
-                Set-ItemProperty -LiteralPath $enrollmentPath -Name "ProviderID" -Value "MS DM Server" -Type String -Force
+                Set-ItemProperty -LiteralPath $enrollmentPath -Name "EnrollmentState" -Value 1 -Type DWord -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath $enrollmentPath -Name "EnrollmentType" -Value 6 -Type DWord -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath $enrollmentPath -Name "IsFederated" -Value 0 -Type DWord -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath $enrollmentPath -Name "ProviderID" -Value "MS DM Server" -Type String -Force -ErrorAction Stop
 
                 if (-not (Test-Path -LiteralPath $providerPath)) {
                     New-Item -Path $providerPath -Force -ErrorAction Stop | Out-Null
                 }
-                Set-ItemProperty -LiteralPath $providerPath -Name "ConfigureStartPins" -Value $cleanPinsJson -Type String -Force
-                Set-ItemProperty -LiteralPath $providerPath -Name "ConfigureStartPins_LastWrite" -Value 1 -Type DWord -Force
+                Set-ItemProperty -LiteralPath $providerPath -Name "ConfigureStartPins" -Value $cleanPinsJson -Type String -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath $providerPath -Name "ConfigureStartPins_LastWrite" -Value 1 -Type DWord -Force -ErrorAction Stop
                 "Provisioned temporary MDM node ($provGuid)"
-            } -Module "Z3_Registry"
-            $createdEnrollment = (-not $hadEnrollmentBefore) -and (Test-Path -LiteralPath $enrollmentPath)
+            } -Module "Z3_Registry")
 
             Set-UltixRegValue -Path $policyDevicePath -Name "ConfigureStartPins" -Value $cleanPinsJson -Type String -Module "Z3_Registry"
             Set-UltixRegValue -Path $policyDevicePath -Name "ConfigureStartPins_ProviderSet" -Value 1 -Type DWord -Module "Z3_Registry"
             Set-UltixRegValue -Path $policyDevicePath -Name "ConfigureStartPins_WinningProvider" -Value $provGuid -Type String -Module "Z3_Registry"
 
             # Stage 3: Purge CloudStore caches & lock AllAppsViewMode = 2 (Classic Alphabetical List)
-            if ($null -ne $UltixSync) {
-                $UltixSync.Progress = 45
-                $UltixSync.Logs.Enqueue(" -> [3/7] Purging CloudStore tile grid and enforcing AllAppsViewMode=2 (List View)...")
-            }
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 45 }
+            & $logLine " -> [3/7] Purging CloudStore tile grid and enforcing AllAppsViewMode=2 (List View)..."
             $cloudStoreRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
             if (Test-Path -LiteralPath $cloudStoreRoot) {
-                Invoke-UltixStep -Command "Get-ChildItem '$cloudStoreRoot' | Where-Object { `$_.PSChildName -match 'start\.tilegrid|unifiedtile|start\.allapps|start\.properties' } | Remove-Item -Recurse -Force" -Action {
-                    Get-ChildItem -LiteralPath $cloudStoreRoot -ErrorAction SilentlyContinue | Where-Object {
-                        $_.PSChildName -match "start\.tilegrid|unifiedtile|start\.allapps|start\.properties"
-                    } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-                } -SuccessOutput "Purged CloudStore Start tile grid caches" -Module "Z3_Registry"
+                [void](Invoke-UltixStep -Command "Get-ChildItem '$cloudStoreRoot' | Where-Object { `$_.PSChildName -match 'start\.tilegrid|unifiedtile|start\.allapps|start\.properties' } | Remove-Item -Recurse -Force" -Action {
+                    foreach ($csKey in @(Get-ChildItem -LiteralPath $cloudStoreRoot -ErrorAction SilentlyContinue)) {
+                        $csPath  = $csKey.PSPath
+                        $csChild = $csKey.PSChildName
+                        if ($csKey -is [System.IDisposable]) { $csKey.Dispose() }
+                        if ($csChild -match "start\.tilegrid|unifiedtile|start\.allapps|start\.properties") {
+                            Remove-Item -LiteralPath $csPath -Recurse -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                } -SuccessOutput "Purged CloudStore Start tile grid caches" -Module "Z3_Registry")
             }
 
             $startRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start"
@@ -1004,38 +1233,32 @@ function Clear-StartMenu {
             Set-UltixRegValue -Path $startRegPath -Name "ShowRecentList" -Value 0 -Type DWord -Module "Z3_Registry"
             Set-UltixRegValue -Path $startRegPath -Name "ShowFrequentList" -Value 0 -Type DWord -Module "Z3_Registry"
 
-            # Stage 4: Backup original start2.bin once (skip if already cleaned), then stop shell processes and wipe start*.bin
+            # Stage 4: Backup original start2.bin once (skip if already cleaned)
             $origBin   = Join-Path $startStatePath "start2.bin"
             $bakDir    = "$env:LOCALAPPDATA\WinUltix"
             $bakBin    = "$bakDir\start2_backup.bin"
             $prevClean = (Get-ItemProperty -Path "HKCU:\Software\WinUltix" -Name "StartMenuClearedSize" -ErrorAction SilentlyContinue).StartMenuClearedSize
             $isAlreadyClean = ($null -ne $prevClean -and (Test-Path -LiteralPath $origBin) -and [math]::Abs((Get-Item -LiteralPath $origBin -Force).Length - $prevClean) -le 512)
             if ((Test-Path -LiteralPath $origBin) -and -not (Test-Path -LiteralPath $bakBin) -and -not $isAlreadyClean) {
-                Invoke-UltixStep -Command "Copy-Item -LiteralPath '$origBin' -Destination '$bakBin' -Force" -Action {
-                    if (-not (Test-Path -LiteralPath $bakDir)) { New-Item -Path $bakDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null }
-                    Copy-Item -LiteralPath $origBin -Destination $bakBin -Force -ErrorAction SilentlyContinue
-                } -SuccessOutput "Backed up original start2.bin" -Module "Z3_Registry"
+                try {
+                    [void](Invoke-UltixStep -Command "Copy-Item -LiteralPath '$origBin' -Destination '$bakBin' -Force" -Action {
+                        if (-not (Test-Path -LiteralPath $bakDir)) { New-Item -Path $bakDir -ItemType Directory -Force -ErrorAction Stop | Out-Null }
+                        Copy-Item -LiteralPath $origBin -Destination $bakBin -Force -ErrorAction Stop
+                    } -SuccessOutput "Backed up original start2.bin" -Module "Z3_Registry")
+                } catch {
+                    & $logLine "    [!] Failed to archive original start2_backup.bin: $($_.Exception.Message)"
+                }
             }
 
             # Stage 5: Stop shell processes and wipe start*.bin (with attribute reset & locked-handle evacuation)
-            if ($null -ne $UltixSync) {
-                $UltixSync.Progress = 60
-                $UltixSync.Logs.Enqueue(" -> [4/7] Recycling Explorer & wiping locked start2.bin database...")
-            }
-            $stopShellHosts = {
-                param([string[]]$Names)
-                if (Get-Command -Name Stop-UltixProcess -ErrorAction SilentlyContinue) {
-                    [void](Stop-UltixProcess -Name $Names)
-                } else {
-                    Stop-Process -Name $Names -Force -ErrorAction SilentlyContinue
-                }
-            }
-            Invoke-UltixStep -Command "Stop-UltixProcess -Name 'StartMenuExperienceHost','ShellExperienceHost','explorer'; Remove-Item -Path '$startStatePath\start*.bin*' -Force" -Action {
-                & $stopShellHosts @("StartMenuExperienceHost", "ShellExperienceHost", "explorer")
-                Start-Sleep -Milliseconds 300
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 60 }
+            & $logLine " -> [4/7] Recycling Explorer & wiping locked start2.bin database..."
+            [void](Stop-UltixProcess -Name @("StartMenuExperienceHost", "ShellExperienceHost", "explorer") -Module "Z3_Registry")
+            Start-Sleep -Milliseconds 300
 
+            [void](Invoke-UltixStep -Command "Remove-Item -Path '$startStatePath\start*.bin*' -Force" -Action {
                 for ($attempt = 1; $attempt -le 6; $attempt++) {
-                    & $stopShellHosts @("StartMenuExperienceHost")
+                    [void](Stop-UltixProcess -Name @("StartMenuExperienceHost"))
                     Get-ChildItem -Path $startStatePath -Filter "start*.bin*" -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
                         $binFull = $_.FullName
                         try {
@@ -1049,20 +1272,19 @@ function Clear-StartMenu {
                     if (-not (Test-Path -LiteralPath (Join-Path $startStatePath "start2.bin"))) { break }
                     Start-Sleep -Milliseconds 60
                 }
-            } -SuccessOutput "Wiped locked start2.bin database" -Module "Z3_Registry"
+                if (Test-Path -LiteralPath (Join-Path $startStatePath "start2.bin")) {
+                    throw "Unable to remove locked start2.bin after 6 attempts"
+                }
+                "Wiped locked start2.bin database"
+            } -Module "Z3_Registry")
 
-            if (-not (Get-Process -Name "explorer" -ErrorAction SilentlyContinue)) {
-                Start-Process "explorer.exe"
-                Start-Sleep -Milliseconds 800
-            }
+            & $ensureExplorerRunning 800
 
             # Stage 6: Trigger native compilation via Core_Helpers [WinUltix.AppActivator] COM interop
-            if ($null -ne $UltixSync) {
-                $UltixSync.Progress = 75
-                $UltixSync.Logs.Enqueue(" -> [5/7] Invoking COM IApplicationActivationManager to compile clean start2.bin...")
-            }
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 75 }
+            & $logLine " -> [5/7] Invoking COM IApplicationActivationManager to compile clean start2.bin..."
             try {
-                Invoke-UltixStep -Command "(New-Object WinUltix.AppActivator).ActivateApplication('Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy!App', `$null, 0, [ref]`$activatedPid)" -Action {
+                [void](Invoke-UltixStep -Command "(New-Object WinUltix.AppActivator).ActivateApplication('Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy!App', `$null, 0, [ref]`$activatedPid)" -Action {
                     $appActivator = $null
                     try {
                         $appActivator = New-Object WinUltix.AppActivator
@@ -1074,8 +1296,10 @@ function Clear-StartMenu {
                             [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($appActivator)
                         }
                     }
-                } -Module "Z3_Registry"
-            } catch { }
+                } -Module "Z3_Registry")
+            } catch {
+                & $logLine "    [!] COM AppActivator failed (StartMenuExperienceHost activation): $($_.Exception.Message)"
+            }
 
             $compiledBinPath = Join-Path $startStatePath "start2.bin"
             $elapsed = 0
@@ -1091,75 +1315,121 @@ function Clear-StartMenu {
                 }
             }
 
+            $newBinSize = 0
             if (Test-Path -LiteralPath $compiledBinPath) {
-                $newBinSize = [int](Get-Item -LiteralPath $compiledBinPath -Force).Length
-                if ($newBinSize -gt 1024) {
-                    Set-UltixRegValue -Path "HKCU:\Software\WinUltix" -Name "StartMenuClearedSize" -Value $newBinSize -Type DWord -Module "Z3_Registry"
-                }
+                $finalBinInfo = Get-Item -LiteralPath $compiledBinPath -Force -ErrorAction SilentlyContinue
+                if ($null -ne $finalBinInfo) { $newBinSize = [int]$finalBinInfo.Length }
             }
 
-            if ($null -ne $UltixSync) {
-                $UltixSync.Logs.Enqueue("    [OK] Native start2.bin compiled (3-Icon + Classic Alphabetical List + No Recent Files).")
+            if ($newBinSize -gt 1024) {
+                Set-UltixRegValue -Path "HKCU:\Software\WinUltix" -Name "StartMenuClearedSize" -Value $newBinSize -Type DWord -Module "Z3_Registry"
+                & $logLine "    [OK] Native start2.bin compiled ($newBinSize B - 3-Icon + Classic Alphabetical List + No Recent Files)."
+            } else {
+                $errorCount++
+                $sizeDiag = if (Test-Path -LiteralPath $compiledBinPath) { "$newBinSize B (expected > 1024 B)" } else { "file not generated within 4500 ms" }
+                & $logLine "    [ERROR] Native start2.bin compilation validation failed: $sizeDiag."
             }
         } catch {
-            if ($null -ne $UltixSync) {
-                $UltixSync.Logs.Enqueue("    [!] Error during Start Menu native compilation: $($_.Exception.Message)")
-            }
+            $errorCount++
+            & $logLine "    [ERROR] Start Menu native compilation failed: $($_.Exception.Message)"
         } finally {
-            # Stage 7: Deterministic MDM cleanup so pins remain unlocked
-            if ($null -ne $UltixSync) {
-                $UltixSync.Progress = 90
-                $UltixSync.Logs.Enqueue(" -> [6/7] Stripping temporary MDM PolicyManager locks...")
-            }
+            # Stage 7: Deterministic MDM cleanup so pins remain unlocked (no silent drops)
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 90 }
+            & $logLine " -> [6/7] Stripping temporary MDM PolicyManager locks..."
             foreach ($polPath in @($policyDevicePath, $policyLegacyPath, $policyUserPath, "HKCU:\Software\Microsoft\PolicyManager\current\user\Start")) {
                 if (Test-Path -LiteralPath $polPath) {
-                    Remove-ItemProperty -LiteralPath $polPath -Name "ConfigureStartPins" -Force -ErrorAction SilentlyContinue
-                    Remove-ItemProperty -LiteralPath $polPath -Name "ConfigureStartPins_ProviderSet" -Force -ErrorAction SilentlyContinue
-                    Remove-ItemProperty -LiteralPath $polPath -Name "ConfigureStartPins_WinningProvider" -Force -ErrorAction SilentlyContinue
+                    foreach ($polProp in @("ConfigureStartPins", "ConfigureStartPins_ProviderSet", "ConfigureStartPins_WinningProvider")) {
+                        try {
+                            Remove-UltixRegItem -Path $polPath -Name $polProp -IgnoreMissing -Module "Z3_Registry"
+                        } catch {
+                            $errorCount++
+                            & $logLine "    [ERROR] Failed to remove MDM lock ($polPath\$polProp): $($_.Exception.Message)"
+                        }
+                    }
                 }
             }
-            if (Test-Path -LiteralPath "HKLM:\SOFTWARE\Microsoft\PolicyManager\Providers\$provGuid") {
-                Remove-Item -LiteralPath "HKLM:\SOFTWARE\Microsoft\PolicyManager\Providers\$provGuid" -Recurse -Force -ErrorAction SilentlyContinue
+
+            $providerRootKey = "HKLM:\SOFTWARE\Microsoft\PolicyManager\Providers\$provGuid"
+            if (Test-Path -LiteralPath $providerRootKey) {
+                try {
+                    Remove-UltixRegItem -Path $providerRootKey -IgnoreMissing -Module "Z3_Registry"
+                } catch {
+                    $errorCount++
+                    & $logLine "    [ERROR] Failed to remove MDM provider key ($providerRootKey): $($_.Exception.Message)"
+                }
             }
-            if ($createdEnrollment -and (Test-Path -LiteralPath $enrollmentPath)) {
-                Remove-Item -LiteralPath $enrollmentPath -Recurse -Force -ErrorAction SilentlyContinue
+
+            if (-not $hadEnrollmentBefore -and (Test-Path -LiteralPath $enrollmentPath)) {
+                try {
+                    Remove-UltixRegItem -Path $enrollmentPath -IgnoreMissing -Module "Z3_Registry"
+                } catch {
+                    $errorCount++
+                    & $logLine "    [ERROR] Failed to remove temporary MDM enrollment key ($enrollmentPath): $($_.Exception.Message)"
+                }
             }
-            if (Get-Command -Name Stop-UltixProcess -ErrorAction SilentlyContinue) {
-                [void](Stop-UltixProcess -Name @("StartMenuExperienceHost"))
-            } else {
-                Stop-Process -Name "StartMenuExperienceHost" -Force -ErrorAction SilentlyContinue
+
+            try {
+                [void](Stop-UltixProcess -Name @("StartMenuExperienceHost") -Module "Z3_Registry")
+            } catch {
+                & $logLine "    [!] Failed to recycle StartMenuExperienceHost: $($_.Exception.Message)"
             }
-            if (-not (Get-Process -Name "explorer" -ErrorAction SilentlyContinue)) {
-                Start-Process "explorer.exe"
+
+            try {
+                & $ensureExplorerRunning 0
+            } catch {
+                $errorCount++
+                & $logLine "    [ERROR] Failed to restart explorer.exe: $($_.Exception.Message)"
             }
         }
 
-        # Stage 8: Default User provisioning
-        if ($null -ne $UltixSync) {
-            $UltixSync.Progress = 100
-            $UltixSync.Logs.Enqueue(" -> [7/7] Provisioning Default User profile LayoutModification.json...")
-        }
+        # Stage 8: Default User provisioning via unified wrapper
+        if ($null -ne $UltixSync) { $UltixSync.Progress = 95 }
+        & $logLine " -> [7/7] Provisioning Default User profile LayoutModification.json..."
         $defaultShellPath = "$env:SystemDrive\Users\Default\AppData\Local\Microsoft\Windows\Shell"
-        if (-not (Test-Path -LiteralPath $defaultShellPath)) {
-            New-Item -Path $defaultShellPath -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null
+        $defaultJsonPath  = Join-Path -Path $defaultShellPath -ChildPath "LayoutModification.json"
+        try {
+            [void](Invoke-UltixStep -Command "Set-Content -LiteralPath '$defaultJsonPath' -Encoding UTF8 -Force" -Action {
+                if (-not (Test-Path -LiteralPath $defaultShellPath)) {
+                    New-Item -Path $defaultShellPath -ItemType Directory -Force -ErrorAction Stop | Out-Null
+                }
+                Set-Content -LiteralPath $defaultJsonPath -Value $cleanPinsJson -Encoding UTF8 -Force -ErrorAction Stop
+
+                $defaultPkgPath = "$env:SystemDrive\Users\Default\AppData\Local\Packages"
+                if (Test-Path -LiteralPath $defaultPkgPath) {
+                    foreach ($defPkg in @(Get-ChildItem -LiteralPath $defaultPkgPath -Filter "Microsoft.Windows.StartMenuExperienceHost_*" -Directory -ErrorAction SilentlyContinue)) {
+                        $defState = Join-Path -Path $defPkg.FullName -ChildPath "LocalState"
+                        if (Test-Path -LiteralPath $defState) {
+                            foreach ($defBin in @(Get-ChildItem -LiteralPath $defState -Filter "start*.bin*" -File -Force -ErrorAction SilentlyContinue)) {
+                                Remove-Item -LiteralPath $defBin.FullName -Force -ErrorAction Stop
+                            }
+                        }
+                    }
+                }
+                "Provisioned Default User LayoutModification.json"
+            } -Module "Z3_Registry")
+            & $logLine "    [OK] Default User LayoutModification.json provisioned."
+        } catch {
+            $errorCount++
+            & $logLine "    [ERROR] Default User LayoutModification.json provisioning failed: $($_.Exception.Message)"
         }
 
-        $defaultJsonPath = Join-Path -Path $defaultShellPath -ChildPath "LayoutModification.json"
-        Set-Content -LiteralPath $defaultJsonPath -Value $cleanPinsJson -Encoding UTF8 -Force -ErrorAction SilentlyContinue
-
-        $defaultPkgPath = "$env:SystemDrive\Users\Default\AppData\Local\Packages"
-        if (Test-Path -LiteralPath $defaultPkgPath) {
-            Get-ChildItem -Path $defaultPkgPath -Filter "Microsoft.Windows.StartMenuExperienceHost_*" -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                Get-ChildItem -Path (Join-Path $_.FullName "LocalState") -Filter "start*.bin*" -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-            }
-        }
-        if ($null -ne $UltixSync) {
-            $UltixSync.Logs.Enqueue("    [OK] Default User LayoutModification.json provisioned.")
+        if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+        return [PSCustomObject]@{
+            UltixStartMenuResult = $true
+            ErrorCount           = $errorCount
+            Operation            = "Apply"
         }
     } -OnComplete ({
-        param($nullOut)
+        param($taskOut)
         Update-Progress 0
-        Write-GUI ""
+        $res      = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixStartMenuResult").Count -gt 0 }) | Select-Object -Last 1
+        $errCount = if ($null -ne $res) { [int]$res.ErrorCount } else { 0 }
+        if ($errCount -gt 0) {
+            Write-GUI " -> [!] Start Menu reset finished with $errCount error(s)."
+        }
+        if ($null -eq $UltixSync) {
+            Write-GUI ""
+        }
     }.GetNewClosure())
 }
 
@@ -1248,57 +1518,102 @@ function Invoke-ApplyPowerDisplay {
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $Operation) -ScriptBlock {
         param([array]$Items, [string]$Op)
-        $total   = $Items.Count
-        $current = 0
-        $verb    = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
+        $total      = $Items.Count
+        $current    = 0
+        $errorCount = 0
+        $verb       = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
+
+        $logLine = {
+            param([string]$Msg)
+            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
+        }
 
         foreach ($item in $Items) {
             $current++
             if ($null -ne $UltixSync) {
                 $UltixSync.Progress = [int](($current / $total) * 90)
                 $UltixSync.Logs.Enqueue(" -> $($verb): $($item.UIDisplayName)")
+            } else {
+                Update-Progress ([int](($current / $total) * 90))
+                Write-GUI " -> $($verb): $($item.UIDisplayName)"
             }
 
             $d = $item.ActionData
             try {
                 if ($d.Type -eq "Hiber") {
                     $hiberArg = if ($Op -eq 'Apply') { "off" } else { "on" }
-                    [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/hibernate", $hiberArg) -Module "Z3_Registry")
+                    $ecHiber  = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/hibernate", $hiberArg) -Module "Z3_Registry"
+                    if ($ecHiber -ne 0) {
+                        $errorCount++
+                        & $logLine "    [ERROR] powercfg /hibernate $hiberArg failed (ExitCode: $ecHiber)."
+                    }
                 } elseif ($d.Type -eq "PowerCfg") {
                     $acVal = if ($Op -eq 'Apply') { $d.OptAC } else { $d.DefAC }
                     $dcVal = if ($Op -eq 'Apply') { $d.OptDC } else { $d.DefDC }
-                    [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$acVal") -Module "Z3_Registry")
-                    [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$dcVal") -Module "Z3_Registry")
+                    $ecAc  = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$acVal") -Module "Z3_Registry"
+                    $ecDc  = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$dcVal") -Module "Z3_Registry"
+                    if ($ecAc -ne 0 -or $ecDc -ne 0) {
+                        $errorCount++
+                        & $logLine "    [ERROR] powercfg update failed for $($item.UIDisplayName) (AC ExitCode: $ecAc, DC ExitCode: $ecDc; GUID may be unsupported on S0/firmware)."
+                    }
                 } elseif ($d.Type -eq "CABC") {
-                    $gfxKey = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers"
+                    $gfxKey      = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers"
                     $hasCabcGuid = ($null -ne (Get-UltixPowerAcIndex -SubGroupGuid $d.Sub -SettingGuid $d.Guid -IncludeHidden))
                     if ($Op -eq 'Apply') {
                         if ($hasCabcGuid) {
-                            [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.OptAC)") -Module "Z3_Registry")
-                            [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.OptDC)") -Module "Z3_Registry")
+                            $ecAc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.OptAC)") -Module "Z3_Registry"
+                            $ecDc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.OptDC)") -Module "Z3_Registry"
+                            if ($ecAc -ne 0 -or $ecDc -ne 0) {
+                                $errorCount++
+                                & $logLine "    [ERROR] powercfg CABC update failed (AC ExitCode: $ecAc, DC ExitCode: $ecDc)."
+                            }
                         }
                         Set-UltixRegValue -Path $gfxKey -Name "DisableCABC" -Value 1 -Type DWord -Module "Z3_Registry"
                     } else {
                         if ($hasCabcGuid) {
-                            [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.DefAC)") -Module "Z3_Registry")
-                            [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.DefDC)") -Module "Z3_Registry")
+                            $ecAc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.DefAC)") -Module "Z3_Registry"
+                            $ecDc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.DefDC)") -Module "Z3_Registry"
+                            if ($ecAc -ne 0 -or $ecDc -ne 0) {
+                                $errorCount++
+                                & $logLine "    [ERROR] powercfg CABC revert failed (AC ExitCode: $ecAc, DC ExitCode: $ecDc)."
+                            }
                         }
                         Remove-UltixRegItem -Path $gfxKey -Name "DisableCABC" -IgnoreMissing -Module "Z3_Registry"
                     }
                 }
             } catch {
-                if ($null -ne $UltixSync) {
-                    $UltixSync.Logs.Enqueue("    [!] Failed on $($item.UIDisplayName): $($_.Exception.Message)")
-                }
+                $errorCount++
+                & $logLine "    [ERROR] Failed on $($item.UIDisplayName): $($_.Exception.Message)"
             }
         }
 
-        [void](Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setactive", "SCHEME_CURRENT") -Module "Z3_Registry")
+        try {
+            $ecActive = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setactive", "SCHEME_CURRENT") -Module "Z3_Registry"
+            if ($ecActive -ne 0) {
+                $errorCount++
+                & $logLine "    [ERROR] powercfg /setactive SCHEME_CURRENT failed (ExitCode: $ecActive)."
+            }
+        } catch {
+            $errorCount++
+            & $logLine "    [ERROR] Failed to activate power scheme (SCHEME_CURRENT): $($_.Exception.Message)"
+        }
+
         if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+        return [PSCustomObject]@{
+            UltixPowerResult = $true
+            ErrorCount       = $errorCount
+            Operation        = $Op
+        }
     } -OnComplete ({
-        param($nullOut)
+        param($taskOut)
         Update-Progress 0
-        Write-GUI " -> Power & Display subsystem configuration completed ($Operation).`n"
+        $resObj   = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixPowerResult").Count -gt 0 }) | Select-Object -Last 1
+        $errCount = if ($null -ne $resObj) { [int]$resObj.ErrorCount } else { 0 }
+        if ($errCount -gt 0) {
+            Write-GUI " -> [!] Power & Display subsystem configuration finished with $errCount error(s) ($Operation).`n"
+        } else {
+            Write-GUI " -> Power & Display subsystem configuration completed ($Operation).`n"
+        }
     }.GetNewClosure())
 }
 

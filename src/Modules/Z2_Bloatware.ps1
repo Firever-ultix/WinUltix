@@ -2,15 +2,143 @@
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # Z2_BLOATWARE.PS1 - BLOATWARE & APPS MODULE
-# Z2_Bloatware: Multi-profile OneDrive amputation, 64-target UWP Bloatware & Windows Recall/Copilot AI removal, FOD Preset, Appx Framework Garbage Collector, CBS Stubs, and 4 manual package/feature inspector grids.
+# Z2_Bloatware: Multi-profile OneDrive amputation, 68-target UWP Bloatware & Windows Recall/Copilot AI removal, 20-target FOD Preset, Appx Framework Garbage Collector, CBS Stubs, and 4 manual package/feature inspector grids.
 # ==========================================
 
 # ------------------------------------------
 # Z2: SHARED PROTECTED APPX WHITELIST (AUTO-HYDRATED INTO RUNSPACES)
 # ------------------------------------------
 function Get-UltixProtectedAppxRegex {
-    # Ironclad whitelist: Core Shell/OS UI (Win10 & Win11 24H2/25H2/26H2), Defender/SecHealth, GamingServices/Xbox/Store/WinGet Identity & Source Index, Shared Runtimes, and Hardware Media Codecs
-    return "PeopleExperienceHost|Microsoft\.GamingServices|XboxGameCallableUI|XboxIdentityProvider|Microsoft\.XboxGameOverlay|ShellExperienceHost|StartMenuExperienceHost|immersivecontrolpanel|SecHealthUI|WindowsDefender|WindowsStore|StorePurchaseApp|DesktopAppInstaller|Microsoft\.Winget\.|Microsoft\.WindowsPackageManager|WindowsCalculator|WindowsNotepad|Paint|WindowsTerminal|ScreenSketch|MicrosoftEdge\.Stable|Microsoft\.VCLibs|Microsoft\.NET|Microsoft\.UI\.Xaml|Microsoft\.WinJS|Microsoft\.Services\.Store|Microsoft\.WindowsAppRuntime|Microsoft\.WindowsAppSDK|Microsoft\.Graphics\.Canvas|Microsoft\.DirectX|Microsoft\.AIFabric|Microsoft\.Windows\.AugLoop|MicrosoftWindows\.Client\.(?!WebExperience)|Windows\.CBSPreview|Windows\.PrintDialog|Microsoft\.AsyncTextService|Microsoft\.AccountsControl|Microsoft\.CredDialogHost|Microsoft\.ECApp|Microsoft\.LockApp|Microsoft\.BioEnrollment|ApplicationCompatibilityEnhancements|HEIFImageExtension|HEVCVideoExtension|VP9VideoExtensions|WebMediaExtensions|WebpImageExtension|RawImageExtension|AV1VideoExtension|AVCEncoderVideoExtension|MPEG2VideoExtension"
+    # Ironclad anchored whitelist: Core Shell/OS UI (Win10 & Win11 24H2/25H2/26H2), WAM Auth, Defender/SecHealth,
+    # GamingServices/Xbox/Store/WinGet Identity & Source Index, Shared WinUI/AppSDK Runtimes, and Hardware Media Codecs.
+    # Vendor DCH panels (NVIDIA/AMD/Intel/Realtek/HP/Waves) are intentionally omitted here so manual grids can still clean stale hardware drivers.
+    $protectedPatterns = @(
+        # Core Shell, Explorer, Search & OS UI (24H2 / 25H2 / 26H2)
+        'Microsoft\.Windows\.ShellExperienceHost$'
+        'Microsoft\.Windows\.StartMenuExperienceHost$'
+        'Microsoft\.Windows\.PeopleExperienceHost$'
+        'Microsoft\.Windows\.Search$'
+        'Microsoft\.Windows\.CloudExperienceHost$'
+        'Microsoft\.Windows\.AssignedAccessLockApp$'
+        'Microsoft\.Windows\.CapturePicker$'
+        'Microsoft\.Windows\.XGpuEjectDialog$'
+        'Microsoft\.Windows\.PinningConfirmationDialog$'
+        'Microsoft\.Windows\.OOBENetworkCaptivePortal$'
+        'Microsoft\.Windows\.OOBENetworkConnectionFlow$'
+        'Microsoft\.Windows\.Apprep\.ChxApp$'
+        'Microsoft\.Windows\.AugLoop'
+        'MicrosoftWindows\.Client\.(?!WebExperience(?:$|\.))'
+        'MicrosoftWindows\.UndockedDevKit$'
+        'windows\.immersivecontrolpanel$'
+        'Windows\.CBSPreview$'
+        'Windows\.PrintDialog$'
+        'Microsoft\.LanguageExperiencePack'
+
+        # Authentication (WAM / MSA / Entra ID), Security & Lock Screen
+        'Microsoft\.AAD\.BrokerPlugin$'
+        'Microsoft\.AccountsControl$'
+        'Microsoft\.AsyncTextService$'
+        'Microsoft\.BioEnrollment$'
+        'Microsoft\.CredDialogHost$'
+        'Microsoft\.ECApp$'
+        'Microsoft\.LockApp$'
+        'Microsoft\.Win32WebViewHost$'
+        'Microsoft\.(?:Windows\.)?SecHealthUI$'
+        'Microsoft\.WindowsDefender'
+
+        # Microsoft Store & WinGet Package Manager
+        'Microsoft\.WindowsStore$'
+        'Microsoft\.StorePurchaseApp$'
+        'Microsoft\.DesktopAppInstaller$'
+        'Microsoft\.Winget\.'
+        'Microsoft\.WindowsPackageManager'
+        'Microsoft\.Services\.Store\.'
+
+        # Gaming Core Runtime & Graphics Mapping Layers (XboxGameOverlay != XboxGamingOverlay)
+        'Microsoft\.GamingServices$'
+        'Microsoft\.XboxGameCallableUI$'
+        'Microsoft\.XboxIdentityProvider$'
+        'Microsoft\.XboxGameOverlay$'
+        'Microsoft\.DirectX'
+        'Microsoft\.D3DMappingLayers$'
+
+        # Shared Frameworks, WinUI 3 & Windows App SDK (incl. DDLM / Singleton / CBS)
+        'Microsoft\.VCLibs\.'
+        'Microsoft\.NET\.'
+        'Microsoft\.UI\.Xaml'
+        'Microsoft\.WinJS\.'
+        'Microsoft\.Win(?:dows)?\.?AppRuntime'
+        'Microsoft\.WindowsAppSDK'
+        'Microsoft\.Graphics\.Canvas'
+        'Microsoft\.AIFabric'
+        'Microsoft\.ApplicationCompatibilityEnhancements$'
+
+        # Core Inbox Utilities (exact anchors prevent hiding Paint 3D / 3rd-party tools)
+        'Microsoft\.WindowsCalculator$'
+        'Microsoft\.WindowsNotepad$'
+        'Microsoft\.Paint$'
+        'Microsoft\.WindowsTerminal(?:Preview)?$'
+        'Microsoft\.ScreenSketch$'
+        'Microsoft\.MicrosoftEdge\.Stable$'
+
+        # Hardware & WIC Media Codecs (incl. JPEG-XL for Win11 24H2+)
+        'Microsoft\.(?:HEIFImageExtension|HEVCVideoExtension|VP9VideoExtensions|WebMediaExtensions|WebpImageExtension|RawImageExtension|AV1VideoExtension|AVCEncoderVideoExtension|MPEG2VideoExtension|JPEG-XLImageExtension)'
+    )
+
+    return '^(?i)(?:' + ($protectedPatterns -join '|') + ')'
+}
+
+function Resolve-UltixPackageFamilyName {
+    param([AllowEmptyString()][string]$PackageName)
+    if ([string]::IsNullOrWhiteSpace($PackageName)) { return "" }
+    $pkgParts = $PackageName -split '_'
+    if ($pkgParts.Count -ge 5 -and -not [string]::IsNullOrWhiteSpace($pkgParts[0]) -and -not [string]::IsNullOrWhiteSpace($pkgParts[-1])) {
+        $baseName = ($pkgParts[0..($pkgParts.Count - 5)] -join '_')
+        return "${baseName}_$($pkgParts[-1])"
+    }
+    return ""
+}
+
+function Set-UltixAppxDeprovisionedLock {
+    param(
+        [Parameter(Mandatory=$true)][string]$PackageFamilyName,
+        [string]$Module = "Z2_Bloatware"
+    )
+    if ([string]::IsNullOrWhiteSpace($PackageFamilyName)) { return $false }
+
+    $deprovRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned"
+    $deprovPath = "$deprovRoot\$PackageFamilyName"
+    if (Test-Path -LiteralPath $deprovPath) { return $true }
+
+    Write-UltixExpertCommand -CommandText "New-Item -Path '$deprovPath' -Force" -Module $Module
+    try {
+        New-Item -Path $deprovPath -Force -ErrorAction Stop | Out-Null
+        Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $PackageFamilyName" -ExitCode 0 -Module $Module
+        return $true
+    } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+        try {
+            if (Test-Path -LiteralPath $deprovRoot) {
+                Grant-UltixRegistryKeyAccess -RegistryPath $deprovRoot
+            } else {
+                Grant-UltixRegistryKeyAccess -RegistryPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore"
+            }
+            New-Item -Path $deprovPath -Force -ErrorAction Stop | Out-Null
+            Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $PackageFamilyName (ACL Escalated)" -ExitCode 0 -Module $Module
+            return $true
+        } catch {
+            Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+            if ($null -ne $UltixSync) {
+                $UltixSync.Logs.Enqueue("    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)")
+            }
+            return $false
+        }
+    } catch {
+        Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+        if ($null -ne $UltixSync) {
+            $UltixSync.Logs.Enqueue("    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)")
+        }
+        return $false
+    }
 }
 
 function Get-UltixInboxNicFodStatus {
@@ -247,15 +375,31 @@ function Get-OneDriveState {
 }
 
 function Get-CapabilitiesState {
-    Unlock-UltixTrustedInstaller
+    Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
     if ($null -ne $UltixSync) { $UltixSync.Progress = 15 }
-    $capsWildcards = @(
-        "*Print.Fax.Scan*", "*App.StepsRecorder*", "*Media.WindowsMediaPlayer*",
-        "*MathRecognizer*", "*App.Support.QuickAssist*", "*Microsoft.Windows.WordPad*",
-        "*Hello.Face*", "*OneCoreUAP.OneSync*", "*Browser.InternetExplorer*",
-        "*Microsoft.Wallpapers.Extended*", "*Print.Management.Console*",
-        "*Language.Handwriting*", "*Language.Speech*", "*XPS.Viewer*",
-        "*Ethernet.Client*", "*Wifi.Client*"
+
+    # Structured FOD catalog (Win10 & Win11 24H2/25H2/26H2) with explicit OptIn safety flags
+    $capsCatalog = @(
+        @{ Label = "FOD: Print.Fax.Scan (Windows Fax & Scan)";                       Pattern = "Print.Fax.Scan~*";                        OptIn = $false }
+        @{ Label = "FOD: App.StepsRecorder (Legacy PSR - Deprecated)";               Pattern = "App.StepsRecorder~*";                     OptIn = $false }
+        @{ Label = "FOD: Media.WindowsMediaPlayer (Legacy WMP32)";                   Pattern = "Media.WindowsMediaPlayer~*";              OptIn = $false }
+        @{ Label = "FOD: MathRecognizer (Math Input Panel)";                         Pattern = "MathRecognizer~*";                        OptIn = $false }
+        @{ Label = "FOD: App.Support.QuickAssist (Legacy FOD)";                      Pattern = "App.Support.QuickAssist~*";               OptIn = $false }
+        @{ Label = "FOD: Microsoft.Windows.WordPad (Win10 / 23H2 Legacy)";           Pattern = "Microsoft.Windows.WordPad~*";             OptIn = $false }
+        @{ Label = "FOD: OneCoreUAP.OneSync (Legacy UWP Mail/Calendar Sync)";        Pattern = "OneCoreUAP.OneSync~*";                    OptIn = $false }
+        @{ Label = "FOD: Microsoft.Wallpapers.Extended (Extra Theme Content)";       Pattern = "Microsoft.Wallpapers.Extended~*";         OptIn = $false }
+        @{ Label = "FOD: XPS.Viewer (Legacy Document Viewer)";                       Pattern = "XPS.Viewer~*";                            OptIn = $false }
+        @{ Label = "FOD: App.WirelessDisplay.Connect (Miracast Receiver)";           Pattern = "App.WirelessDisplay.Connect~*";           OptIn = $true  }
+        @{ Label = "FOD: Browser.InternetExplorer (Edge IE Mode Engine)";            Pattern = "Browser.InternetExplorer~*";              OptIn = $true  }
+        @{ Label = "FOD: Print.Management.Console (printmanagement.msc)";            Pattern = "Print.Management.Console~*";              OptIn = $true  }
+        @{ Label = "FOD: Microsoft.Windows.PowerShell.ISE (Legacy PS 5.1 Editor)";   Pattern = "Microsoft.Windows.PowerShell.ISE~*";      OptIn = $true  }
+        @{ Label = "FOD: WMIC (Legacy WMI CLI - Removed Post-Aug 2026)";             Pattern = "WMIC~*";                                  OptIn = $true  }
+        @{ Label = "FOD: Hello.Face (Windows Hello Facial Recognition)";             Pattern = "Hello.Face.*";                            OptIn = $true  }
+        @{ Label = "FOD: Language.Handwriting (Pen / Ink Recognition)";              Pattern = "Language.Handwriting~*";                  OptIn = $true  }
+        @{ Label = "FOD: Language.Speech (Offline Voice Recognition)";               Pattern = "Language.Speech~*";                       OptIn = $true  }
+        @{ Label = "FOD: Language.TextToSpeech (Offline TTS / Narrator Voices)";     Pattern = "Language.TextToSpeech~*";                 OptIn = $true  }
+        @{ Label = "FOD: Ethernet.Client";                                           Pattern = "Microsoft.Windows.Ethernet.Client.*";     OptIn = $true; NicGuard = "Eth"  }
+        @{ Label = "FOD: Wifi.Client";                                               Pattern = "Microsoft.Windows.Wifi.Client.*";         OptIn = $true; NicGuard = "Wifi" }
     )
 
     $nicFodStatus  = Get-UltixInboxNicFodStatus
@@ -263,30 +407,29 @@ function Get-CapabilitiesState {
     if ($null -ne $UltixSync) { $UltixSync.Progress = 65 }
 
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
-    $total   = $capsWildcards.Count
+    $total   = $capsCatalog.Count
     $idx     = 0
 
-    foreach ($capName in $capsWildcards) {
+    foreach ($entry in $capsCatalog) {
         $idx++
         if ($null -ne $UltixSync) {
             $UltixSync.Progress = 65 + [int](($idx / $total) * 35)
         }
-        $found      = @($installedCaps | Where-Object { $_.Name -like $capName })
-        $isDetected = ($found.Count -gt 0)
-        $cleanName  = $capName.Replace("*", "")
-        $dispLabel  = "FOD: $cleanName"
-        $isOptIn    = ($cleanName -match '^(?i)(Hello\.Face|Language\.|Ethernet\.Client|Wifi\.Client)')
 
-        if ($cleanName -eq "Ethernet.Client") {
-            if ($nicFodStatus.InboxEthActive) {
+        $found      = @($installedCaps | Where-Object { $_.Name -like $entry.Pattern })
+        $isDetected = ($found.Count -gt 0)
+        $dispLabel  = $entry.Label
+
+        if ($entry.NicGuard -eq "Eth") {
+            if ($isDetected -and $nicFodStatus.InboxEthActive) {
                 $isDetected = $false
                 $found      = @()
                 $dispLabel  = "FOD: Ethernet.Client [LOCKED - Active NIC is using MS Inbox Driver; install OEM driver first]"
             } else {
                 $dispLabel  = "FOD: Ethernet.Client (MS Inbox LAN Drivers - Safe: OEM driver active, install OEM driver first if changing NIC)"
             }
-        } elseif ($cleanName -eq "Wifi.Client") {
-            if ($nicFodStatus.InboxWifiActive) {
+        } elseif ($entry.NicGuard -eq "Wifi") {
+            if ($isDetected -and $nicFodStatus.InboxWifiActive) {
                 $isDetected = $false
                 $found      = @()
                 $dispLabel  = "FOD: Wifi.Client [LOCKED - Active Wi-Fi is using MS Inbox Driver; install OEM driver first]"
@@ -298,7 +441,7 @@ function Get-CapabilitiesState {
         $results.Add([PSCustomObject]@{
             UIDisplayName = $dispLabel
             IsDetected    = $isDetected
-            OptIn         = $isOptIn
+            OptIn         = [bool]$entry.OptIn
             ActionData    = $found
         })
     }
@@ -396,49 +539,50 @@ function Get-BloatwareState {
     # Ordered, non-overlapping definitions matching Windows 11 24H2/25H2/26H2 packages
     $appCatalog = @(
         @{ Label = "Windows Recall & AI Snapshots (24H2/25H2/26H2)"; Pattern = "*Recall*|*AIDataAnalysis*"; IsRecall = $true }
-        @{ Label = "Windows Copilot & AI Assistant";              Pattern = "*Copilot*" }
-        @{ Label = "Microsoft Bing Search (BingSearch)";          Pattern = "*BingSearch*" }
-        @{ Label = "Microsoft News (BingNews)";                   Pattern = "*BingNews*" }
-        @{ Label = "Microsoft Weather (BingWeather)";             Pattern = "*BingWeather*" }
+        @{ Label = "Windows Copilot & AI Assistant";              Pattern = "Microsoft.Copilot*|Microsoft.Windows.Ai.Copilot*|Microsoft.Windows.Copilot*" }
+        @{ Label = "Microsoft Bing Search (BingSearch)";          Pattern = "Microsoft.BingSearch*" }
+        @{ Label = "Microsoft News (BingNews)";                   Pattern = "Microsoft.BingNews*" }
+        @{ Label = "Microsoft Weather (BingWeather)";             Pattern = "Microsoft.BingWeather*" }
         @{ Label = "Microsoft Finance / Sports / Food (Bing)";    Pattern = "Microsoft.BingFinance|Microsoft.BingSports|Microsoft.BingFoodAndDrink|Microsoft.BingTravel|Microsoft.BingHealthAndFitness|Microsoft.BingTranslator" }
-        @{ Label = "Microsoft To Do (Todos)";                     Pattern = "*Todos*" }
-        @{ Label = "Microsoft Sticky Notes (StickyNotes)";        Pattern = "*StickyNotes*" }
-        @{ Label = "Microsoft Teams Personal / Work (MSTeams)";   Pattern = "*MSTeams*|*MicrosoftTeams*" }
-        @{ Label = "New Outlook for Windows (OutlookForWindows)"; Pattern = "*OutlookForWindows*" }
-        @{ Label = "Mail & Calendar (CommunicationsApps)";        Pattern = "*windowscommunicationsapps*" }
-        @{ Label = "Microsoft 365 / Office Hub";                  Pattern = "*MicrosoftOfficeHub*" }
-        @{ Label = "Microsoft OneNote (UWP)";                     Pattern = "*OneNote*" }
-        @{ Label = "Microsoft Family Safety";                     Pattern = "*MicrosoftFamily*|*ParentalControls*" }
-        @{ Label = "Microsoft Clipchamp Video Editor";            Pattern = "*Clipchamp*" }
-        @{ Label = "Windows Dev Home (DevHome)";                  Pattern = "*DevHome*" }
-        @{ Label = "Power Automate Desktop";                      Pattern = "*PowerAutomateDesktop*" }
-        @{ Label = "Microsoft Edge Game Assist";                  Pattern = "*Edge.GameAssist*" }
-        @{ Label = "Windows Widgets (Client.WebExperience)";      Pattern = "*Client.WebExperience*" }
-        @{ Label = "Widgets Platform Runtime";                    Pattern = "*WidgetsPlatformRuntime*" }
-        @{ Label = "Cross Device Experience Host";                Pattern = "*CrossDevice*" }
-        @{ Label = "Phone Link (YourPhone)";                      Pattern = "*YourPhone*" }
-        @{ Label = "Quick Assist (Remote Help)";                  Pattern = "*QuickAssist*" }
-        @{ Label = "Windows Feedback Hub";                        Pattern = "*FeedbackHub*" }
-        @{ Label = "Get Help (Contact Support)";                  Pattern = "*GetHelp*" }
-        @{ Label = "Windows Tips (GetStarted)";                   Pattern = "*Getstarted*" }
-        @{ Label = "Windows Maps";                                Pattern = "*WindowsMaps*" }
-        @{ Label = "Windows Alarms & Clock";                      Pattern = "*WindowsAlarms*" }
-        @{ Label = "Windows Voice Recorder (SoundRecorder)";      Pattern = "*SoundRecorder*" }
-        @{ Label = "Windows Camera";                              Pattern = "*WindowsCamera*"; OptIn = $true }
-        @{ Label = "Windows Photos";                              Pattern = "*Windows.Photos*"; OptIn = $true }
-        @{ Label = "Media Player / Groove Music (ZuneMusic)";     Pattern = "*ZuneMusic*" }
-        @{ Label = "Movies & TV (ZuneVideo)";                     Pattern = "*ZuneVideo*" }
-        @{ Label = "Microsoft Solitaire Collection";              Pattern = "*SolitaireCollection*" }
-        @{ Label = "Xbox App (GamingApp)";                        Pattern = "*GamingApp*|*XboxApp*"; OptIn = $true }
-        @{ Label = "Xbox Game Bar (XboxGamingOverlay)";           Pattern = "*XboxGamingOverlay*"; OptIn = $true }
-        @{ Label = "Xbox Speech To Text Overlay";                 Pattern = "*XboxSpeechToTextOverlay*"; OptIn = $true }
-        @{ Label = "Xbox TCUI (Live In-Game Experience)";         Pattern = "*Xbox.TCUI*"; OptIn = $true }
-        @{ Label = "Microsoft People";                            Pattern = "*Microsoft.People*" }
-        @{ Label = "Skype UWP";                                   Pattern = "*SkypeApp*" }
-        @{ Label = "Cortana";                                     Pattern = "*Cortana*" }
-        @{ Label = "Mixed Reality Portal";                        Pattern = "*MixedReality*" }
-        @{ Label = "3D Builder & 3D Viewer";                      Pattern = "*3DBuilder*|*3DViewer*" }
-        @{ Label = "OneDrive UWP Sync Client";                    Pattern = "*OneDriveSync*" }
+        @{ Label = "Microsoft To Do (Todos)";                     Pattern = "Microsoft.Todos" }
+        @{ Label = "Microsoft Sticky Notes (StickyNotes)";        Pattern = "Microsoft.MicrosoftStickyNotes" }
+        @{ Label = "Microsoft Teams Personal / Work (MSTeams)";   Pattern = "MSTeams|MicrosoftTeams" }
+        @{ Label = "New Outlook for Windows (OutlookForWindows)"; Pattern = "Microsoft.OutlookForWindows" }
+        @{ Label = "Mail & Calendar (CommunicationsApps)";        Pattern = "microsoft.windowscommunicationsapps" }
+        @{ Label = "Microsoft 365 / Copilot Hub (OfficeHub)";     Pattern = "Microsoft.MicrosoftOfficeHub" }
+        @{ Label = "Microsoft OneNote (Legacy UWP)";              Pattern = "Microsoft.Office.OneNote" }
+        @{ Label = "Microsoft Family Safety";                     Pattern = "MicrosoftCorporationII.MicrosoftFamily|Microsoft.ParentalControls*" }
+        @{ Label = "Microsoft Clipchamp Video Editor";            Pattern = "Clipchamp.Clipchamp" }
+        @{ Label = "Windows Dev Home (DevHome)";                  Pattern = "Microsoft.Windows.DevHome*|Microsoft.DevHome*" }
+        @{ Label = "Power Automate Desktop";                      Pattern = "Microsoft.PowerAutomateDesktop" }
+        @{ Label = "Microsoft Edge Game Assist";                  Pattern = "Microsoft.Edge.GameAssist" }
+        @{ Label = "Windows Widgets (Client.WebExperience)";      Pattern = "MicrosoftWindows.Client.WebExperience" }
+        @{ Label = "Widgets Platform Runtime";                    Pattern = "Microsoft.WidgetsPlatformRuntime" }
+        @{ Label = "Start Experiences App (24H2/25H2 Feed)";      Pattern = "Microsoft.StartExperiencesApp*" }
+        @{ Label = "Cross Device Experience Host";                Pattern = "MicrosoftWindows.CrossDevice|Microsoft.CrossDevice*" }
+        @{ Label = "Phone Link (YourPhone)";                      Pattern = "Microsoft.YourPhone" }
+        @{ Label = "Quick Assist (Remote Help)";                  Pattern = "MicrosoftCorporationII.QuickAssist" }
+        @{ Label = "Windows Feedback Hub";                        Pattern = "Microsoft.WindowsFeedbackHub" }
+        @{ Label = "Get Help (Contact Support)";                  Pattern = "Microsoft.GetHelp" }
+        @{ Label = "Windows Tips (GetStarted)";                   Pattern = "Microsoft.Getstarted" }
+        @{ Label = "Windows Maps";                                Pattern = "Microsoft.WindowsMaps" }
+        @{ Label = "Windows Alarms & Clock";                      Pattern = "Microsoft.WindowsAlarms" }
+        @{ Label = "Windows Voice Recorder (SoundRecorder)";      Pattern = "Microsoft.WindowsSoundRecorder" }
+        @{ Label = "Windows Camera";                              Pattern = "Microsoft.WindowsCamera"; OptIn = $true }
+        @{ Label = "Windows Photos";                              Pattern = "Microsoft.Windows.Photos"; OptIn = $true }
+        @{ Label = "Media Player / Groove Music (ZuneMusic)";     Pattern = "Microsoft.ZuneMusic" }
+        @{ Label = "Movies & TV (ZuneVideo)";                     Pattern = "Microsoft.ZuneVideo" }
+        @{ Label = "Microsoft Solitaire Collection";              Pattern = "Microsoft.MicrosoftSolitaireCollection" }
+        @{ Label = "Xbox App (GamingApp)";                        Pattern = "Microsoft.GamingApp|Microsoft.XboxApp"; OptIn = $true }
+        @{ Label = "Xbox Game Bar (XboxGamingOverlay)";           Pattern = "Microsoft.XboxGamingOverlay"; OptIn = $true }
+        @{ Label = "Xbox Speech To Text Overlay";                 Pattern = "Microsoft.XboxSpeechToTextOverlay"; OptIn = $true }
+        @{ Label = "Xbox TCUI (Live In-Game Experience)";         Pattern = "Microsoft.Xbox.TCUI"; OptIn = $true }
+        @{ Label = "Microsoft People";                            Pattern = "Microsoft.People" }
+        @{ Label = "Skype UWP";                                   Pattern = "Microsoft.SkypeApp" }
+        @{ Label = "Cortana (Legacy & Store)";                    Pattern = "Microsoft.549981C3F5F10*|Microsoft.Windows.Cortana*" }
+        @{ Label = "Mixed Reality Portal";                        Pattern = "Microsoft.MixedReality.Portal" }
+        @{ Label = "3D Builder & 3D Viewer";                      Pattern = "Microsoft.3DBuilder|Microsoft.Microsoft3DViewer" }
+        @{ Label = "OneDrive UWP Sync Client";                    Pattern = "Microsoft.OneDriveSync" }
 
         # Third-Party Casual Games (Granular)
         @{ Label = "King: Candy Crush Saga";                      Pattern = "*CandyCrush*" }
@@ -447,24 +591,27 @@ function Get-BloatwareState {
         @{ Label = "Gameloft: March of Empires";                  Pattern = "*MarchofEmpires*" }
         @{ Label = "Playrix: Homescapes";                         Pattern = "*Homescapes*" }
         @{ Label = "Playrix: Township";                           Pattern = "*Township*" }
-        @{ Label = "Disney Interactive (Magic Kingdoms / Games)"; Pattern = "*Disney*" }
+        @{ Label = "Gameloft: Disney Magic Kingdoms";             Pattern = "A278AB0D.DisneyMagicKingdoms*" }
 
-        # Third-Party Social & Streaming Media (Granular)
-        @{ Label = "TikTok";                                      Pattern = "*TikTok*" }
-        @{ Label = "Meta: Instagram";                             Pattern = "*Instagram*" }
-        @{ Label = "Meta: Facebook";                              Pattern = "*Facebook*" }
-        @{ Label = "Twitter / X";                                 Pattern = "*Twitter*" }
-        @{ Label = "LinkedIn";                                    Pattern = "*LinkedIn*" }
-        @{ Label = "Netflix";                                     Pattern = "*Netflix*" }
-        @{ Label = "Spotify Music";                               Pattern = "*Spotify*" }
-        @{ Label = "Amazon (Prime Video / Shopping)";             Pattern = "*Amazon*" }
+        # Third-Party Social & Streaming Media (Granular - Publisher-Anchored)
+        @{ Label = "TikTok";                                      Pattern = "BytedancePte.Ltd.TikTok*" }
+        @{ Label = "Meta: Instagram";                             Pattern = "Facebook.Instagram*" }
+        @{ Label = "Meta: Facebook";                              Pattern = "Facebook.Facebook*" }
+        @{ Label = "Twitter / X";                                 Pattern = "9E2F88E3.Twitter*" }
+        @{ Label = "LinkedIn";                                    Pattern = "7EE7776C.LinkedInforWindows*|Microsoft.LinkedIn*" }
+        @{ Label = "Disney+ Streaming";                           Pattern = "Disney.37853FC22B2CE*" }
+        @{ Label = "Netflix";                                     Pattern = "4DF9E0F8.Netflix*" }
+        @{ Label = "Spotify Music";                               Pattern = "SpotifyAB.SpotifyMusic*" }
+        @{ Label = "Amazon (Prime Video / Shopping / Appstore)";  Pattern = "AmazonVideo.PrimeVideo*|Amazon.com.Amazon*|AmazonMobileLLC.AmazonAppstore*|AmazonMobileLLC.AmazonMusic*" }
 
         # OEM Software & Trialware Suites (Granular)
-        @{ Label = "McAfee Security Suite";                       Pattern = "*McAfee*" }
-        @{ Label = "Norton Security Suite";                       Pattern = "*Norton*" }
-        @{ Label = "Lenovo OEM Bloatware & Vantage Stubs";        Pattern = "*Lenovo*" }
-        @{ Label = "Dell SupportAssist & OEM Stubs";              Pattern = "*Dell*" }
-        @{ Label = "HP Support Assistant & OEM Stubs";            Pattern = "AD2F1837.*|*HPInc*|*Hewlett-Packard*|*HPSupportAssistant*|*HPJumpStarts*|*HPSystemInformation*" }
+        @{ Label = "McAfee Security (Store Companion / Stub)";    Pattern = "5A894077.McAfee*|McAfeeWPSSubscription*|McAfee.*" }
+        @{ Label = "Norton Security (Store Companion / Stub)";    Pattern = "SymantecCorporation.Norton*|NortonLifeLock.*|Norton.*" }
+        @{ Label = "Lenovo OEM Bloatware & Onboarding Stubs";     Pattern = "E0469640.LenovoSmartCommunication*|*LenovoID*|*LenovoWelcome*|*LenovoFirstRunExperience*|*LenovoNow*|*LenovoAppExplorer*" }
+        @{ Label = "Lenovo Vantage (Consumer - Battery/Thermal)"; Pattern = "E046963F.LenovoCompanion*"; OptIn = $true }
+        @{ Label = "Dell SupportAssist & OEM Promo Stubs";        Pattern = "DellInc.PartnerPromo*|DellInc.DellCustomerConnect*|DellInc.DellDigitalDelivery*|DellInc.DellSupportAssistforPCs*|Dell.SupportAssistforPCs*|DellInc.DellProductRegistration*|DellInc.DellCinemaGuide*|DellInc.DellHelpSupport*|ScreenovateTechnologies.DellMobileConnect*" }
+        @{ Label = "My Dell Hub (Consumer - Battery/Audio)";      Pattern = "DellInc.MyDell*"; OptIn = $true }
+        @{ Label = "HP Support Assistant & OEM Stubs";            Pattern = "*HPSupportAssistant*|*HPJumpStarts*|*HPSystemInformation*|AD2F1837.HPPrivacySettings*|AD2F1837.HPQuickDrop*|AD2F1837.HPWelcome*|AD2F1837.HPDocumentation*|AD2F1837.HPDesktopSupportUtilities*|AD2F1837.HPPCHardwareDiagnosticsWindows*|AD2F1837.HPEasyClean*|AD2F1837.HPWorkWell*|AD2F1837.HPInc.EnergyStar*|AD2F1837.HPRegistration*|AD2F1837.HPConnected*|AD2F1837.HPNotifications*" }
     )
 
     $protectedRegex = Get-UltixProtectedAppxRegex
@@ -590,17 +737,37 @@ function Get-BloatwareState {
 }
 
 function Get-CapabilityStubState {
-    Unlock-UltixTrustedInstaller
+    Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
     if ($null -ne $UltixSync) { $UltixSync.Progress = 20 }
-    $cbsStubs = @(Get-WindowsPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.PackageName -match "(?i)stub" -and $_.PackageState -eq "Installed" })
+
+    $nicFodStatus = Get-UltixInboxNicFodStatus
+    # Never expose servicing/core OS/security/runtime/metadata packages even if their name contains "Stub"
+    $protectedCbsStubRegex = '(?i)(FodMetadata|DirectX|Sense|Defender|Kernel|LA57|ShellComponents|UserExperience-Desktop|Client-Desktop|CoreSystem|NetFx|LanguageFeatures-Basic|LanguagePack|WinRE|Servicing|Rollup|Foundation|Edition|Package_for_|HyperV|Containers|VBSCRIPT)'
+    # Verified legacy/deprecated FOD stub families safe to pre-check; any other stub stays OptIn for manual review
+    $safeKnownStubRegex    = '(?i)(WordPad|StepsRecorder|QuickAssist|Fax|MediaPlayer|MathRecognizer|OneSync|XPS|InternetExplorer|Wallpapers|Hello-Face|PowerShell-ISE|WMIC)'
+
+    $cbsStubs = @(Get-WindowsPackage -Online -ErrorAction SilentlyContinue | Where-Object {
+        $_.PackageState -eq "Installed" -and
+        $_.PackageName -match "(?i)stub" -and
+        $_.ReleaseType -in @("OnDemand Pack", "Feature Pack") -and
+        $_.PackageName -notmatch $protectedCbsStubRegex
+    })
     if ($null -ne $UltixSync) { $UltixSync.Progress = 80 }
 
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
     foreach ($stub in $cbsStubs) {
-        $cleanName = ($stub.PackageName -split '~')[0]
+        if ($nicFodStatus.InboxEthActive  -and $stub.PackageName -match '(?i)Ethernet')      { continue }
+        if ($nicFodStatus.InboxWifiActive -and $stub.PackageName -match '(?i)Wifi|WLAN')     { continue }
+
+        $cleanName   = ($stub.PackageName -split '~')[0]
+        $relType     = if (-not [string]::IsNullOrWhiteSpace($stub.ReleaseType)) { [string]$stub.ReleaseType } else { "CBS" }
+        $isKnownSafe = ($cleanName -match $safeKnownStubRegex)
+        $dispSuffix  = if ($isKnownSafe) { "" } else { " (Unverified - review before purge)" }
+
         $results.Add([PSCustomObject]@{
-            UIDisplayName = "CBS Stub: $cleanName"
+            UIDisplayName = "CBS Stub [$relType]: $cleanName$dispSuffix"
             IsDetected    = $true
+            OptIn         = (-not $isKnownSafe)
             ActionData    = $stub.PackageName
         })
     }
@@ -628,9 +795,9 @@ function Invoke-RemoveOneDrive {
 
         function Remove-UltixOneDriveDirectory {
             param([string]$TargetDir)
-            if ([string]::IsNullOrWhiteSpace($TargetDir) -or -not (Test-Path -LiteralPath $TargetDir)) { return }
+            if ([string]::IsNullOrWhiteSpace($TargetDir) -or -not (Test-Path -LiteralPath $TargetDir)) { return $true }
 
-            Grant-UltixDirectoryAdminAccess -TargetPath $TargetDir
+            Grant-UltixDirectoryAdminAccess -TargetPath $TargetDir -Module "Z2_Bloatware"
 
             # Evacuate memory-mapped shell extensions & binaries (e.g., FileSyncShell64.dll locked by explorer.exe)
             $binFiles = @(Get-ChildItem -LiteralPath $TargetDir -Include "*.dll", "*.exe" -Recurse -File -Force -ErrorAction SilentlyContinue)
@@ -652,17 +819,39 @@ function Invoke-RemoveOneDrive {
             }
             Write-UltixExpertCommand -CommandText "Remove-Item -LiteralPath '$TargetDir' -Recurse -Force" -Module "Z2_Bloatware"
             Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
-            Write-UltixExpertResult -OutputText "Removed OneDrive directory: $TargetDir" -ExitCode 0 -Module "Z2_Bloatware"
 
-            if (Test-Path -LiteralPath $TargetDir) {
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [*] Releasing Shell Extension lock via Explorer refresh...") }
-                [void](Stop-UltixProcess -Name @("explorer") -Module "Z2_Bloatware")
-                Start-Sleep -Milliseconds 600
-                Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
-                if (-not (Get-Process -Name "explorer" -ErrorAction SilentlyContinue)) {
-                    Start-Process "explorer.exe"
-                }
+            if (-not (Test-Path -LiteralPath $TargetDir)) {
+                Write-UltixExpertResult -OutputText "Removed OneDrive directory: $TargetDir" -ExitCode 0 -Module "Z2_Bloatware"
+                return $true
             }
+
+            Write-UltixExpertResult -OutputText "Directory still locked: $TargetDir -> refreshing Explorer" -ExitCode 1 -Module "Z2_Bloatware"
+            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [*] Releasing Shell Extension lock via Explorer refresh...") }
+            [void](Stop-UltixProcess -Name @("explorer") -Module "Z2_Bloatware")
+            Start-Sleep -Milliseconds 600
+
+            Write-UltixExpertCommand -CommandText "Remove-Item -LiteralPath '$TargetDir' -Recurse -Force" -Module "Z2_Bloatware"
+            Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
+            $removedAfterRetry = (-not (Test-Path -LiteralPath $TargetDir))
+            if ($removedAfterRetry) {
+                Write-UltixExpertResult -OutputText "Removed OneDrive directory: $TargetDir" -ExitCode 0 -Module "Z2_Bloatware"
+            } else {
+                Write-UltixExpertResult -OutputText "Directory still present (locked): $TargetDir" -ExitCode 1 -Module "Z2_Bloatware"
+            }
+
+            $expProcs = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
+            if ($expProcs.Count -eq 0) {
+                try {
+                    [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
+                        Start-Process -FilePath "explorer.exe" -ErrorAction Stop
+                    } -SuccessOutput "Explorer shell restarted" -Module "Z2_Bloatware")
+                } catch {
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to restart explorer.exe: $($_.Exception.Message)") }
+                }
+            } else {
+                foreach ($ep in $expProcs) { if ($null -ne $ep) { $ep.Dispose() } }
+            }
+            return $removedAfterRetry
         }
 
         # Pre-kill all OneDrive and companion processes holding file/registry handles
@@ -689,12 +878,26 @@ function Invoke-RemoveOneDrive {
             try {
                 if ($data.Type -eq "Core") {
                     # 1. Unregister all OneDrive scheduled tasks so they cannot respawn OneDriveSetup/Updater
-                    Write-UltixExpertCommand -CommandText "Get-ScheduledTask -TaskName '*OneDrive*' | Unregister-ScheduledTask -Confirm:`$false" -Module "Z2_Bloatware"
-                    Get-ScheduledTask -TaskName "*OneDrive*" -ErrorAction SilentlyContinue | ForEach-Object {
-                        Stop-ScheduledTask -InputObject $_ -ErrorAction SilentlyContinue | Out-Null
-                        Unregister-ScheduledTask -InputObject $_ -Confirm:$false -ErrorAction SilentlyContinue
+                    $odTasksFound = @(Get-ScheduledTask -TaskName "*OneDrive*" -ErrorAction SilentlyContinue)
+                    if ($odTasksFound.Count -gt 0) {
+                        Write-UltixExpertCommand -CommandText "Get-ScheduledTask -TaskName '*OneDrive*' | Unregister-ScheduledTask -Confirm:`$false" -Module "Z2_Bloatware"
+                        $unregOk   = 0
+                        $unregFail = 0
+                        foreach ($odTask in $odTasksFound) {
+                            try {
+                                Stop-ScheduledTask -InputObject $odTask -ErrorAction SilentlyContinue | Out-Null
+                                Unregister-ScheduledTask -InputObject $odTask -Confirm:$false -ErrorAction Stop
+                                $unregOk++
+                            } catch {
+                                $unregFail++
+                                if ($null -ne $UltixSync) {
+                                    $UltixSync.Logs.Enqueue("    [!] Failed to unregister OneDrive task '$($odTask.TaskName)': $($_.Exception.Message)")
+                                }
+                            }
+                        }
+                        $taskExit = if ($unregFail -eq 0) { 0 } else { 1 }
+                        Write-UltixExpertResult -OutputText "Unregistered $unregOk/$($odTasksFound.Count) OneDrive task(s)$(if($unregFail -gt 0){" | Failed: $unregFail"})" -ExitCode $taskExit -Module "Z2_Bloatware"
                     }
-                    Write-UltixExpertResult -OutputText "Unregistered OneDrive scheduled tasks" -ExitCode 0 -Module "Z2_Bloatware"
 
                     # 2. Check if any actual OneDrive installation binary exists before invoking OneDriveSetup.exe
                     # (Running OneDriveSetup.exe when already uninstalled needlessly recreates HKCU\...\OneDrive\Accounts!)
@@ -753,10 +956,10 @@ function Invoke-RemoveOneDrive {
                     foreach ($dir in ($installDirs | Select-Object -Unique)) {
                         if ($dir -like "$env:ProgramFiles*" -or $dir -like "${env:ProgramFiles(x86)}*") {
                             if (Test-Path -LiteralPath $dir) {
-                                Remove-UltixOneDriveDirectory -TargetDir $dir
+                                [void](Remove-UltixOneDriveDirectory -TargetDir $dir)
                             }
                         } elseif ([System.IO.File]::Exists((Join-Path $dir "OneDrive.exe"))) {
-                            Remove-UltixOneDriveDirectory -TargetDir $dir
+                            [void](Remove-UltixOneDriveDirectory -TargetDir $dir)
                         }
                     }
 
@@ -830,8 +1033,11 @@ function Invoke-RemoveOneDrive {
                 elseif ($data.Type -eq "Folder") {
                     $targetDir = $data.Path
                     if (-not [string]::IsNullOrWhiteSpace($targetDir) -and (Test-Path -LiteralPath $targetDir)) {
-                        Remove-UltixOneDriveDirectory -TargetDir $targetDir
-                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Folder eradicated: $targetDir") }
+                        if (Remove-UltixOneDriveDirectory -TargetDir $targetDir) {
+                            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Folder eradicated: $targetDir") }
+                        } else {
+                            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Folder partially locked (reboot required): $targetDir") }
+                        }
                     }
                 }
             } catch {
@@ -868,7 +1074,7 @@ function Invoke-RemoveCapabilities {
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
         param([array]$Items)
-        Unlock-UltixTrustedInstaller
+        Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
         $total   = $Items.Count
         $current = 0
 
@@ -881,8 +1087,11 @@ function Invoke-RemoveCapabilities {
             foreach ($cap in $item.ActionData) {
                 try {
                     Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$($cap.Name)'" -Module "Z2_Bloatware"
-                    Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop | Out-Null
+                    $capRes = Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop
                     Write-UltixExpertResult -OutputText "Removed FOD capability: $($cap.Name)" -ExitCode 0 -Module "Z2_Bloatware"
+                    if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
+                        Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
+                    }
                     if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Removed FOD: $($cap.Name)") }
                 } catch {
                     Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
@@ -909,30 +1118,63 @@ function Invoke-GarbageCollector {
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
         param([array]$Items)
-        $total   = $Items.Count
+        Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
+        # Process Provisioned base packages before Frameworks to avoid leaving broken DISM stubs
+        $orderedItems = @($Items | Sort-Object @{ Expression = { if ($_.ActionData.Type -eq "Provisioned") { 0 } else { 1 } } })
+        $total   = $orderedItems.Count
         $current = 0
 
-        foreach ($item in $Items) {
+        foreach ($item in $orderedItems) {
             $current++
             if ($null -ne $UltixSync) {
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> Cleaning: $($item.UIDisplayName)")
             }
             try {
-                if ($item.ActionData.Type -eq "Framework") {
+                if ($item.ActionData.Type -eq "Provisioned") {
+                    $provPfn = Resolve-UltixPackageFamilyName -PackageName $item.ActionData.Target
+                    try {
+                        Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($item.ActionData.Target)'" -Module "Z2_Bloatware"
+                        $provRes = Remove-AppxProvisionedPackage -Online -PackageName $item.ActionData.Target -ErrorAction Stop
+                        Write-UltixExpertResult -OutputText "Deprovisioned orphaned base: $($item.ActionData.Target)" -ExitCode 0 -Module "Z2_Bloatware"
+                        if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
+                            Set-UltixRebootRequired -Reason "Appx Deprovision"
+                        }
+                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Deprovisioned orphaned base: $($item.ActionData.Target)") }
+                    } catch {
+                        Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
+                        if ($null -ne $UltixSync) {
+                            if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
+                                $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($item.ActionData.Target) (0x80070002/03) - enforcing Deprovisioned lock.")
+                            } else {
+                                $UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($_.Exception.Message)")
+                            }
+                        }
+                    } finally {
+                        if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
+                            [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
+                        }
+                    }
+                } elseif ($item.ActionData.Type -eq "Framework") {
+                    $usedFallback = $false
                     Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($item.ActionData.Target)' -AllUsers" -Module "Z2_Bloatware"
                     try {
                         Remove-AppxPackage -Package $item.ActionData.Target -AllUsers -ErrorAction Stop
                     } catch {
+                        Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
+                        Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($item.ActionData.Target)'" -Module "Z2_Bloatware"
                         Remove-AppxPackage -Package $item.ActionData.Target -ErrorAction Stop
+                        $usedFallback = $true
                     }
-                    Write-UltixExpertResult -OutputText "Removed orphaned framework: $($item.ActionData.Target)" -ExitCode 0 -Module "Z2_Bloatware"
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Removed orphaned framework: $($item.ActionData.Target)") }
-                } elseif ($item.ActionData.Type -eq "Provisioned") {
-                    Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($item.ActionData.Target)'" -Module "Z2_Bloatware"
-                    Remove-AppxProvisionedPackage -Online -PackageName $item.ActionData.Target -ErrorAction Stop | Out-Null
-                    Write-UltixExpertResult -OutputText "Deprovisioned orphaned base: $($item.ActionData.Target)" -ExitCode 0 -Module "Z2_Bloatware"
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Deprovisioned orphaned base: $($item.ActionData.Target)") }
+                    $scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
+                    Write-UltixExpertResult -OutputText "Removed orphaned framework: $($item.ActionData.Target) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
+                    if ($null -ne $UltixSync) {
+                        if ($usedFallback) {
+                            $UltixSync.Logs.Enqueue("    [!] Removed orphaned framework (CurrentUser only - AllUsers failed): $($item.ActionData.Target)")
+                        } else {
+                            $UltixSync.Logs.Enqueue("    [OK] Removed orphaned framework: $($item.ActionData.Target)")
+                        }
+                    }
                 }
             } catch {
                 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
@@ -975,6 +1217,7 @@ function Invoke-RemoveBloatware {
         if ($procsToKill.Count -gt 0) {
             [void](Stop-UltixProcess -Name @($procsToKill | Select-Object -Unique) -Module "Z2_Bloatware")
         }
+        Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
 
         # Query online DISM image ONCE before the loop and track provisioned state via HashSet
         $provisionedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -1009,7 +1252,9 @@ function Invoke-RemoveBloatware {
                     try {
                         Set-UltixRegValue -Path $pol -Name "DisableAIDataAnalysis" -Value 1 -Type DWord -Module "Z2_Bloatware"
                         Set-UltixRegValue -Path $pol -Name "TurnOffSavingSnapshots" -Value 1 -Type DWord -Module "Z2_Bloatware"
-                    } catch { }
+                    } catch {
+                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to enforce Recall AI policy at ${pol}: $($_.Exception.Message)") }
+                    }
                 }
 
                 if ($item.ActionData.RecallFeature -eq $true) {
@@ -1052,72 +1297,81 @@ function Invoke-RemoveBloatware {
                 foreach ($pol in ($policies | Select-Object -Unique)) {
                     try {
                         Set-UltixRegValue -Path $pol -Name "TurnOffWindowsCopilot" -Value 1 -Type DWord -Module "Z2_Bloatware"
-                    } catch { }
+                    } catch {
+                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to enforce Copilot policy at ${pol}: $($_.Exception.Message)") }
+                    }
                 }
             }
 
-            # 1. Process Installed Packages (AllUsers + CurrentUser fallback)
+            # 1. Process Provisioned Packages FIRST (must run before Remove-AppxPackage -AllUsers so DISM reads intact staged manifests)
+            foreach ($prov in $item.ActionData.Provisioned) {
+                if (-not $provisionedSet.Contains($prov.PackageName)) { continue }
+
+                $provPfn = Resolve-UltixPackageFamilyName -PackageName $prov.PackageName
+                try {
+                    Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($prov.PackageName)'" -Module "Z2_Bloatware"
+                    $provRes = Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop
+                    [void]$provisionedSet.Remove($prov.PackageName)
+                    Write-UltixExpertResult -OutputText "Deprovisioned base image: $($prov.DisplayName)" -ExitCode 0 -Module "Z2_Bloatware"
+                    if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
+                        Set-UltixRebootRequired -Reason "Appx Deprovision"
+                    }
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Deprovisioned base image: $($prov.DisplayName)") }
+                } catch {
+                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
+                    [void]$provisionedSet.Remove($prov.PackageName)
+                    if ($null -ne $UltixSync) {
+                        if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
+                            $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($prov.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.")
+                        } else {
+                            $UltixSync.Logs.Enqueue("    [-] Error deprovisioning $($prov.DisplayName): $($_.Exception.Message)")
+                        }
+                    }
+                } finally {
+                    # Guarantee Deprovisioned\<PFN> lock regardless of DISM failure on a damaged stub
+                    if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
+                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
+                    }
+                }
+            }
+
+            # 2. Process Installed Packages SECOND (AllUsers + explicit CurrentUser fallback)
             foreach ($pkg in $item.ActionData.Installed) {
-                $pfn = $pkg.PackageFamilyName
+                $pfn          = $pkg.PackageFamilyName
+                $usedFallback = $false
 
                 try {
                     Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($pkg.PackageFullName)' -AllUsers" -Module "Z2_Bloatware"
                     try {
                         Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
-                        [void]$provisionedSet.Remove($pkg.PackageFullName)
                     } catch {
+                        Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
+                        Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($pkg.PackageFullName)'" -Module "Z2_Bloatware"
                         Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
+                        $usedFallback = $true
                     }
 
-                    Write-UltixExpertResult -OutputText "Removed Appx package: $($pkg.Name)" -ExitCode 0 -Module "Z2_Bloatware"
-                    # Register in Deprovisioned store to prevent Windows Update from reinstalling it
+                    $scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
+                    Write-UltixExpertResult -OutputText "Removed Appx package: $($pkg.Name) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
+
+                    # Ensure Deprovisioned\<PFN> lock for installed-only packages (e.g., Microsoft.Edge.GameAssist)
                     if (-not [string]::IsNullOrWhiteSpace($pfn)) {
-                        $deprovPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned\$pfn"
-                        if (-not (Test-Path -LiteralPath $deprovPath)) {
-                            Write-UltixExpertCommand -CommandText "New-Item -Path '$deprovPath' -Force" -Module "Z2_Bloatware"
-                            New-Item -Path $deprovPath -Force -ErrorAction SilentlyContinue | Out-Null
-                            Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $pfn" -ExitCode 0 -Module "Z2_Bloatware"
+                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $pfn -Module "Z2_Bloatware")
+                    }
+
+                    if ($null -ne $UltixSync) {
+                        if ($usedFallback) {
+                            $UltixSync.Logs.Enqueue("    [!] Removed Appx (CurrentUser only - AllUsers failed): $($pkg.Name)")
+                        } else {
+                            $UltixSync.Logs.Enqueue("    [+] Removed Appx: $($pkg.Name)")
                         }
                     }
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Removed Appx: $($pkg.Name)") }
                 } catch {
                     Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
                     if ($pkg.Name -match "(?i)Copilot|Recall") {
                         if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] API uninstallation blocked for $($pkg.Name). Relying on GPO lockdown.") }
                     } else {
                         if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error removing $($pkg.Name): $($_.Exception.Message)") }
-                    }
-                }
-            }
-
-            # 2. Process Provisioned Packages (O(1) HashSet lookup, zero repeated DISM enumeration)
-            foreach ($prov in $item.ActionData.Provisioned) {
-                if (-not $provisionedSet.Contains($prov.PackageName)) { continue }
-
-                try {
-                    Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($prov.PackageName)'" -Module "Z2_Bloatware"
-                    Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop | Out-Null
-                    [void]$provisionedSet.Remove($prov.PackageName)
-                    Write-UltixExpertResult -OutputText "Deprovisioned base image: $($prov.DisplayName)" -ExitCode 0 -Module "Z2_Bloatware"
-
-                    # Lock Deprovisioned registry key even for provisioned-only packages
-                    $pkgParts = $prov.PackageName -split '_'
-                    if ($pkgParts.Count -ge 5 -and -not [string]::IsNullOrWhiteSpace($pkgParts[0]) -and -not [string]::IsNullOrWhiteSpace($pkgParts[-1])) {
-                        $provName = ($pkgParts[0..($pkgParts.Count - 5)] -join '_')
-                        $provPfn  = "${provName}_$($pkgParts[-1])"
-                        $deprovPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned\$provPfn"
-                        if (-not (Test-Path -LiteralPath $deprovPath)) {
-                            Write-UltixExpertCommand -CommandText "New-Item -Path '$deprovPath' -Force" -Module "Z2_Bloatware"
-                            New-Item -Path $deprovPath -Force -ErrorAction SilentlyContinue | Out-Null
-                            Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $provPfn" -ExitCode 0 -Module "Z2_Bloatware"
-                        }
-                    }
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Deprovisioned base image: $($prov.DisplayName)") }
-                } catch {
-                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    [void]$provisionedSet.Remove($prov.PackageName)
-                    if ($_.Exception.HResult -notin @(-2147024894, -2147024893) -and $_.Exception.Message -notmatch "(?i)0x80070002|0x80070003") {
-                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error deprovisioning $($prov.DisplayName): $($_.Exception.Message)") }
                     }
                 }
             }
@@ -1141,9 +1395,12 @@ function Invoke-RemoveCapabilityStubs {
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
         param([array]$Items)
-        Unlock-UltixTrustedInstaller
-        $total   = $Items.Count
-        $current = 0
+        Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
+        $total        = $Items.Count
+        $current      = 0
+        $removedCount = 0
+        $permCount    = 0
+        $failedCount  = 0
 
         foreach ($item in $Items) {
             $current++
@@ -1153,21 +1410,50 @@ function Invoke-RemoveCapabilityStubs {
             }
             try {
                 Write-UltixExpertCommand -CommandText "Remove-WindowsPackage -Online -PackageName '$($item.ActionData)' -NoRestart" -Module "Z2_Bloatware"
-                Remove-WindowsPackage -Online -PackageName $item.ActionData -NoRestart -ErrorAction Stop | Out-Null
+                $stubRes = Remove-WindowsPackage -Online -PackageName $item.ActionData -NoRestart -ErrorAction Stop
                 Write-UltixExpertResult -OutputText "Eradicated CBS stub: $($item.ActionData)" -ExitCode 0 -Module "Z2_Bloatware"
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Eradicated stub package: $($item.ActionData)") }
+                $removedCount++
+                $needsReboot = ($null -ne $stubRes -and $stubRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $stubRes.RestartNeeded)
+                if ($needsReboot) {
+                    Set-UltixRebootRequired -Reason "CBS Capability Stubs"
+                }
+                if ($null -ne $UltixSync) {
+                    $rbNote = if ($needsReboot) { " (Reboot required)" } else { "" }
+                    $UltixSync.Logs.Enqueue("    [OK] Eradicated stub package: $($item.ActionData)$rbNote")
+                }
             } catch {
                 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Error purging stub: $($_.Exception.Message)") }
+                $isPermanent = ($_.Exception.HResult -eq -2146498523 -or $_.Exception.Message -match '(?i)0x800f0825')
+                if ($isPermanent) {
+                    $permCount++
+                    if ($null -ne $UltixSync) {
+                        $UltixSync.Logs.Enqueue("    [*] Skipped permanent/protected CBS package (0x800f0825): $($item.ActionData)")
+                    }
+                } else {
+                    $failedCount++
+                    if ($null -ne $UltixSync) {
+                        $UltixSync.Logs.Enqueue("    [!] Error purging stub: $($_.Exception.Message)")
+                    }
+                }
             }
         }
+
+        return [PSCustomObject]@{
+            Removed   = $removedCount
+            Permanent = $permCount
+            Failed    = $failedCount
+        }
     } -OnComplete {
-        param($nullOut)
+        param($resOut)
         Update-Progress 0
-        Write-GUI " -> CBS capability stubs successfully eradicated.`n"
+        $stat = @($resOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("Removed").Count -gt 0 }) | Select-Object -Last 1
+        if ($null -ne $stat) {
+            Write-GUI " -> CBS stub purge finished: $($stat.Removed) removed, $($stat.Permanent) permanent/skipped, $($stat.Failed) failed.`n"
+        } else {
+            Write-GUI " -> CBS capability stub purge completed.`n"
+        }
     }
 }
-
 # ------------------------------------------
 # Z2: MANUAL INTERACTIVE INSPECTOR GRIDS
 # ------------------------------------------
@@ -1212,29 +1498,79 @@ function Show-AppxGrid {
 
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$res.Items) -ScriptBlock {
             param([array]$Selected)
-            $total = $Selected.Count
+            Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
+
+            # Map provisioned packages once so matching base-image entries are deprovisioned BEFORE Remove-AppxPackage -AllUsers
+            $provByDisplay = @{}
+            foreach ($p in (Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue)) {
+                if ([string]::IsNullOrWhiteSpace($p.DisplayName) -or [string]::IsNullOrWhiteSpace($p.PackageName)) { continue }
+                $key = $p.DisplayName.ToLowerInvariant()
+                if (-not $provByDisplay.ContainsKey($key)) {
+                    $provByDisplay[$key] = [System.Collections.Generic.List[string]]::new()
+                }
+                $provByDisplay[$key].Add($p.PackageName)
+            }
+
+            $total   = $Selected.Count
             $current = 0
             foreach ($app in $Selected) {
                 $current++
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> Removing Appx: $($app.Name)")
+
+                # 1. Deprovision matching base image entry first (if present)
+                $dispKey = if (-not [string]::IsNullOrWhiteSpace($app.Name)) { $app.Name.ToLowerInvariant() } else { "" }
+                if (-not [string]::IsNullOrWhiteSpace($dispKey) -and $provByDisplay.ContainsKey($dispKey)) {
+                    foreach ($provPkgName in $provByDisplay[$dispKey]) {
+                        $provPfn = Resolve-UltixPackageFamilyName -PackageName $provPkgName
+                        try {
+                            Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$provPkgName'" -Module "Z2_Bloatware"
+                            $provRes = Remove-AppxProvisionedPackage -Online -PackageName $provPkgName -ErrorAction Stop
+                            Write-UltixExpertResult -OutputText "Deprovisioned base image: $($app.Name)" -ExitCode 0 -Module "Z2_Bloatware"
+                            if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
+                                Set-UltixRebootRequired -Reason "Appx Deprovision"
+                            }
+                        } catch {
+                            Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
+                            if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
+                                $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.Name) (0x80070002/03) - enforcing Deprovisioned lock.")
+                            } else {
+                                $UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.Name): $($_.Exception.Message)")
+                            }
+                        } finally {
+                            if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
+                                [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
+                            }
+                        }
+                    }
+                    $provByDisplay.Remove($dispKey)
+                }
+
+                # 2. Remove installed package across all users (with explicit CurrentUser fallback)
+                $usedFallback = $false
                 try {
                     Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($app.PackageFullName)' -AllUsers" -Module "Z2_Bloatware"
                     try {
                         Remove-AppxPackage -Package $app.PackageFullName -AllUsers -ErrorAction Stop
                     } catch {
+                        Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
+                        Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($app.PackageFullName)'" -Module "Z2_Bloatware"
                         Remove-AppxPackage -Package $app.PackageFullName -ErrorAction Stop
+                        $usedFallback = $true
                     }
-                    Write-UltixExpertResult -OutputText "Removed Appx package: $($app.Name)" -ExitCode 0 -Module "Z2_Bloatware"
+
+                    $scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
+                    Write-UltixExpertResult -OutputText "Removed Appx package: $($app.Name) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
+
                     if (-not [string]::IsNullOrWhiteSpace($app.PackageFamilyName)) {
-                        $deprovPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned\$($app.PackageFamilyName)"
-                        if (-not (Test-Path -LiteralPath $deprovPath)) {
-                            Write-UltixExpertCommand -CommandText "New-Item -Path '$deprovPath' -Force" -Module "Z2_Bloatware"
-                            New-Item -Path $deprovPath -Force -ErrorAction SilentlyContinue | Out-Null
-                            Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $($app.PackageFamilyName)" -ExitCode 0 -Module "Z2_Bloatware"
-                        }
+                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $app.PackageFamilyName -Module "Z2_Bloatware")
                     }
-                    $UltixSync.Logs.Enqueue("    [OK] $($app.Name) removed and deprovisioned.")
+
+                    if ($usedFallback) {
+                        $UltixSync.Logs.Enqueue("    [!] $($app.Name) removed (CurrentUser only - AllUsers failed).")
+                    } else {
+                        $UltixSync.Logs.Enqueue("    [OK] $($app.Name) removed and deprovisioned.")
+                    }
                 } catch {
                     Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
                     $UltixSync.Logs.Enqueue("    [!] Error removing $($app.Name): $($_.Exception.Message)")
@@ -1288,31 +1624,34 @@ function Show-AppxProvGrid {
 
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$res.Items) -ScriptBlock {
             param([array]$Selected)
-            $total = $Selected.Count
+            Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
+            $total   = $Selected.Count
             $current = 0
             foreach ($app in $Selected) {
                 $current++
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> Deprovisioning: $($app.DisplayName)")
+
+                $provPfn = Resolve-UltixPackageFamilyName -PackageName $app.PackageName
                 try {
                     Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($app.PackageName)'" -Module "Z2_Bloatware"
-                    Remove-AppxProvisionedPackage -Online -PackageName $app.PackageName -ErrorAction Stop | Out-Null
+                    $provRes = Remove-AppxProvisionedPackage -Online -PackageName $app.PackageName -ErrorAction Stop
                     Write-UltixExpertResult -OutputText "$($app.DisplayName) deprovisioned from base image" -ExitCode 0 -Module "Z2_Bloatware"
-                    $pkgParts = $app.PackageName -split '_'
-                    if ($pkgParts.Count -ge 5 -and -not [string]::IsNullOrWhiteSpace($pkgParts[0]) -and -not [string]::IsNullOrWhiteSpace($pkgParts[-1])) {
-                        $provName = ($pkgParts[0..($pkgParts.Count - 5)] -join '_')
-                        $provPfn  = "${provName}_$($pkgParts[-1])"
-                        $deprovPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned\$provPfn"
-                        if (-not (Test-Path -LiteralPath $deprovPath)) {
-                            Write-UltixExpertCommand -CommandText "New-Item -Path '$deprovPath' -Force" -Module "Z2_Bloatware"
-                            New-Item -Path $deprovPath -Force -ErrorAction SilentlyContinue | Out-Null
-                            Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $provPfn" -ExitCode 0 -Module "Z2_Bloatware"
-                        }
+                    if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
+                        Set-UltixRebootRequired -Reason "Appx Deprovision"
                     }
                     $UltixSync.Logs.Enqueue("    [OK] $($app.DisplayName) deprovisioned.")
                 } catch {
                     Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    $UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.DisplayName): $($_.Exception.Message)")
+                    if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
+                        $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.")
+                    } else {
+                        $UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.DisplayName): $($_.Exception.Message)")
+                    }
+                } finally {
+                    if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
+                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
+                    }
                 }
             }
         } -OnComplete ({
@@ -1330,32 +1669,36 @@ function Show-CapsGrid {
     Update-Progress 25
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
-        Unlock-UltixTrustedInstaller
+        Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
         $nicFodStatus = Get-UltixInboxNicFodStatus
+        # Lock core kernel, shell UX, DirectX DB, Defender MDE sensor (24H2+), and base OS language packages
+        $criticalCapRegex = '^(?i)(DirectX\.Configuration\.Database~|Microsoft\.Windows\.Sense\.Client~|Windows\.Kernel\.LA57~|Windows\.Client\.ShellComponents~|Language\.Basic~~~)'
 
         $caps = @(Get-WindowsCapability -Online -ErrorAction SilentlyContinue |
             Where-Object { $_.State -eq 'Installed' } |
             ForEach-Object {
                 $cName  = $_.Name
-                $isCrit = ($cName -match '^(?i)(DirectX\.Configuration\.Database|Microsoft\.Windows\.Sense\.Client)')
+                $isCrit = ($cName -match $criticalCapRegex)
                 $stateDisp = [string]$_.State
 
                 if ($isCrit) {
                     $stateDisp = "Installed [CRITICAL - LOCKED]"
-                } elseif ($cName -match '^(?i)Microsoft\.Windows\.Ethernet\.Client') {
+                } elseif ($cName -match '^(?i)Microsoft\.Windows\.Ethernet\.Client\.') {
                     if ($nicFodStatus.InboxEthActive) {
                         $isCrit    = $true
                         $stateDisp = "Installed [INBOX LAN IN USE - LOCKED]"
                     } else {
                         $stateDisp = "Installed [OEM Driver Active - Removable]"
                     }
-                } elseif ($cName -match '^(?i)Microsoft\.Windows\.Wifi\.Client') {
+                } elseif ($cName -match '^(?i)Microsoft\.Windows\.Wifi\.Client\.') {
                     if ($nicFodStatus.InboxWifiActive) {
                         $isCrit    = $true
                         $stateDisp = "Installed [INBOX WIFI IN USE - LOCKED]"
                     } else {
                         $stateDisp = "Installed [OEM Driver Active - Removable]"
                     }
+                } elseif ($cName -match '^(?i)VBSCRIPT~') {
+                    $stateDisp = "Installed [CAUTION: Required by AMD/Legacy Installers]"
                 }
 
                 [PSCustomObject]@{
@@ -1380,7 +1723,7 @@ function Show-CapsGrid {
         )
 
         $res = Show-UltixGridModal -Title "WinUltix - Windows Capabilities (FOD)" `
-            -Description "Select installed FODs to uninstall. DirectX, Defender, and any NIC FOD currently used by an inbox driver (Red) are locked. Install OEM NIC drivers before removing Ethernet/Wi-Fi FODs." `
+            -Description "Select installed FODs to uninstall. Kernel LA57, ShellComponents, Base Language, DirectX DB, Defender Sense, and active inbox NIC FODs (Red) are locked." `
             -Data $caps -Columns $cols -PrimaryButtonText "Uninstall Selected FODs"
 
         if ($null -eq $res -or $res.Items.Count -eq 0) {
@@ -1390,7 +1733,7 @@ function Show-CapsGrid {
 
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$res.Items) -ScriptBlock {
             param([array]$Selected)
-            Unlock-UltixTrustedInstaller
+            Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
             $total = $Selected.Count
             $current = 0
             foreach ($cap in $Selected) {
@@ -1401,8 +1744,11 @@ function Show-CapsGrid {
                 $UltixSync.Logs.Enqueue(" -> Removing capability: $($cap.Name)")
                 try {
                     Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$($cap.Name)'" -Module "Z2_Bloatware"
-                    Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop | Out-Null
+                    $capRes = Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop
                     Write-UltixExpertResult -OutputText "$($cap.Name) removed" -ExitCode 0 -Module "Z2_Bloatware"
+                    if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
+                        Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
+                    }
                     $UltixSync.Logs.Enqueue("    [OK] $($cap.Name) removed.")
                 } catch {
                     Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
@@ -1424,18 +1770,32 @@ function Show-OptFeaturesGrid {
     Update-Progress 25
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
-        Unlock-UltixTrustedInstaller
-        # Lock core .NET Framework 4.8 runtime required by WinForms/MMC/PowerShell UI tools
-        $criticalFeatRegex = '^(?i)(NetFx4-AdvSrvs|NetFx4Extended-ASPNET45)$'
+        Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
+        # Lock core .NET 4.8 runtime (WinForms/MMC/PowerShell) and Defender base definitions (24H2/25H2/26H2).
+        # NetFx4Extended-ASPNET45 is intentionally NOT locked so developers can still enable ASP.NET 4.8 if needed.
+        $criticalFeatRegex = '^(?i)(NetFx4-AdvSrvs|Windows-Defender-Default-Definitions)$'
 
         $feats = @(Get-WindowsOptionalFeature -Online -ErrorAction SilentlyContinue |
             ForEach-Object {
-                $isCrit    = ($_.FeatureName -match $criticalFeatRegex)
-                $stateDisp = if ($isCrit) { "$($_.State) [CRITICAL - LOCKED]" } else { [string]$_.State }
+                $fName   = [string]$_.FeatureName
+                $rawSt   = [string]$_.State
+                $isCrit  = ($fName -match $criticalFeatRegex)
+                $stateDisp = if ($isCrit) {
+                    "$rawSt [CRITICAL - LOCKED]"
+                } elseif ($rawSt -match 'Pending$') {
+                    "$rawSt [REBOOT PENDING]"
+                } elseif ($rawSt -eq 'Enabled' -and $fName -eq 'SearchEngine-Client-Package') {
+                    "$rawSt [CAUTION: OS Search]"
+                } elseif ($rawSt -eq 'Enabled' -and $fName -eq 'Printing-Foundation-Features') {
+                    "$rawSt [CAUTION: Print Stack]"
+                } else {
+                    $rawSt
+                }
+
                 [PSCustomObject]@{
-                    FeatureName = $_.FeatureName
+                    FeatureName = $fName
                     State       = $stateDisp
-                    RawState    = [string]$_.State
+                    RawState    = $rawSt
                     IsLocked    = $isCrit
                 }
             } | Sort-Object IsLocked, @{Expression={ if ($_.RawState -match '^Enabled') { 0 } else { 1 } }}, FeatureName)
@@ -1450,12 +1810,12 @@ function Show-OptFeaturesGrid {
         }
 
         $cols = @(
-            @{ Header = "Optional Feature Name"; Property = "FeatureName"; Width = 640 }
-            @{ Header = "State";                 Property = "State";       Width = 200 }
+            @{ Header = "Optional Feature Name"; Property = "FeatureName"; Width = 580 }
+            @{ Header = "State";                 Property = "State";       Width = 260 }
         )
 
         $res = Show-UltixGridModal -Title "WinUltix - Windows Optional Features (DISM)" `
-            -Description "Inspect and toggle Windows Optional Features (e.g., Hyper-V, WSL, Sandbox, SMB1). Core .NET 4.8 runtime (Red) is locked." `
+            -Description "Inspect and toggle Windows Optional Features (Hyper-V, WSL, Sandbox, SMB1, Recall). Core .NET 4.8 & Defender base definitions (Red) are locked." `
             -Data $feats -Columns $cols -PrimaryButtonText "Disable Selected Features" `
             -SecondaryButtonText "Enable Selected Features"
 
@@ -1466,13 +1826,28 @@ function Show-OptFeaturesGrid {
 
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($res.Items, $res.Action) -ScriptBlock {
             param([array]$Selected, [string]$Action)
-            Unlock-UltixTrustedInstaller
-            $total = $Selected.Count
+            Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
+            $total   = $Selected.Count
             $current = 0
             foreach ($feat in $Selected) {
                 $current++
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 if ($feat.IsLocked) { continue }
+
+                if ($feat.RawState -match 'Pending$') {
+                    Set-UltixRebootRequired -Reason "Optional Features"
+                    $UltixSync.Logs.Enqueue("    [!] Skipped $($feat.FeatureName) - CBS reboot pending ($($feat.RawState)).")
+                    continue
+                }
+
+                if ($Action -eq "Primary" -and $feat.RawState -match '^Disabled') {
+                    $UltixSync.Logs.Enqueue("    [*] Skipped $($feat.FeatureName) - already $($feat.RawState).")
+                    continue
+                }
+                if ($Action -ne "Primary" -and $feat.RawState -eq "Enabled") {
+                    $UltixSync.Logs.Enqueue("    [*] Skipped $($feat.FeatureName) - already Enabled.")
+                    continue
+                }
 
                 try {
                     if ($Action -eq "Primary") {
@@ -1480,19 +1855,34 @@ function Show-OptFeaturesGrid {
                         Write-UltixExpertCommand -CommandText "Disable-WindowsOptionalFeature -Online -FeatureName '$($feat.FeatureName)' -NoRestart" -Module "Z2_Bloatware"
                         $featRes = Disable-WindowsOptionalFeature -Online -FeatureName $feat.FeatureName -NoRestart -ErrorAction Stop
                         Write-UltixExpertResult -OutputText "$($feat.FeatureName) disabled" -ExitCode 0 -Module "Z2_Bloatware"
-                        if ($null -ne $featRes -and $featRes.RestartNeeded) { Set-UltixRebootRequired -Reason "Optional Features" }
-                        $UltixSync.Logs.Enqueue("    [OK] $($feat.FeatureName) disabled (Reboot may be required).")
+                        $needsReboot = ($null -ne $featRes -and $featRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $featRes.RestartNeeded)
+                        if ($needsReboot) {
+                            Set-UltixRebootRequired -Reason "Optional Features"
+                            $UltixSync.Logs.Enqueue("    [OK] $($feat.FeatureName) disabled (Reboot REQUIRED).")
+                        } else {
+                            $UltixSync.Logs.Enqueue("    [OK] $($feat.FeatureName) disabled (Applied live).")
+                        }
                     } else {
                         $UltixSync.Logs.Enqueue(" -> Enabling feature: $($feat.FeatureName)")
                         Write-UltixExpertCommand -CommandText "Enable-WindowsOptionalFeature -Online -FeatureName '$($feat.FeatureName)' -All -NoRestart" -Module "Z2_Bloatware"
                         $featRes = Enable-WindowsOptionalFeature -Online -FeatureName $feat.FeatureName -All -NoRestart -ErrorAction Stop
                         Write-UltixExpertResult -OutputText "$($feat.FeatureName) enabled" -ExitCode 0 -Module "Z2_Bloatware"
-                        if ($null -ne $featRes -and $featRes.RestartNeeded) { Set-UltixRebootRequired -Reason "Optional Features" }
-                        $UltixSync.Logs.Enqueue("    [OK] $($feat.FeatureName) enabled (Reboot may be required).")
+                        $needsReboot = ($null -ne $featRes -and $featRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $featRes.RestartNeeded)
+                        if ($needsReboot) {
+                            Set-UltixRebootRequired -Reason "Optional Features"
+                            $UltixSync.Logs.Enqueue("    [OK] $($feat.FeatureName) enabled (Reboot REQUIRED).")
+                        } else {
+                            $UltixSync.Logs.Enqueue("    [OK] $($feat.FeatureName) enabled (Applied live).")
+                        }
                     }
                 } catch {
                     Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    $UltixSync.Logs.Enqueue("    [!] Failed to modify $($feat.FeatureName): $($_.Exception.Message)")
+                    $isMissingSrc = ($_.Exception.HResult -in @(-2146498529, -2146498298) -or $_.Exception.Message -match '(?i)0x800f081f|0x800f0906')
+                    if ($Action -ne "Primary" -and ($feat.RawState -eq "DisabledWithPayloadRemoved" -or $isMissingSrc)) {
+                        $UltixSync.Logs.Enqueue("    [!] Failed to enable $($feat.FeatureName): payload removed (requires Windows Update or local WIM -Source).")
+                    } else {
+                        $UltixSync.Logs.Enqueue("    [!] Failed to modify $($feat.FeatureName): $($_.Exception.Message)")
+                    }
                 }
             }
         } -OnComplete ({
@@ -1502,7 +1892,6 @@ function Show-OptFeaturesGrid {
         }.GetNewClosure())
     }.GetNewClosure())
 }
-
 # ------------------------------------------
 # Z2: UI INITIALIZATION (DEBLOAT & PACKAGE INSPECTORS)
 # ------------------------------------------
@@ -1527,10 +1916,10 @@ function Initialize-Z2UI {
             Invoke-UltixAuditFlow -ScannerFunction "Get-OneDriveState" -AuditLabel "OneDrive" -ControlsToDisable $allTabButtons.ToArray() -AuditOnly
         }.GetNewClosure())
 
-    # 2. Aggressive Bloatware & AI Removal (64 Appx + Recall/Copilot)
+    # 2. Aggressive Bloatware & AI Removal (68 Appx + Recall/Copilot)
     $rowBloat = New-UltixActionRow -Parent $tabApps -Y 70 -MainRGB @(135, 50, 50) `
         -Text "Aggressive Bloatware & AI Removal" `
-        -Description "Aggressive, interactive removal of 64 UWP bloatware targets and Windows Recall/Copilot AI telemetry from the system." `
+        -Description "Aggressive, interactive removal of 68 UWP bloatware targets and Windows Recall/Copilot AI telemetry from the system." `
         -AuditDescription "AUDIT: Scans the system for target Appx Bloatware, Recall payloads, and prints a detailed footprint report." `
         -OnClick ({
             Invoke-UltixAuditFlow -ScannerFunction "Get-BloatwareState" -AuditLabel "Bloatware (Appx)" -ModalTitle "WinUltix - Bloatware & AI Removal" -ModalDescription "Select components to remove. Detected items are checked by default." -ExecutorFunction "Invoke-RemoveBloatware" -ControlsToDisable $allTabButtons.ToArray()
@@ -1542,7 +1931,7 @@ function Initialize-Z2UI {
     # 3. Capabilities (FOD Preset)
     $rowCaps = New-UltixActionRow -Parent $tabApps -Y 120 -MainRGB @(55, 58, 64) `
         -Text "Remove System Features (FOD Preset)" `
-        -Description "Interactive removal of 16 unnecessary built-in Features on Demand (Steps Recorder, Quick Assist, WordPad, Fax, Hello Face) in a background CBS thread." `
+        -Description "Interactive removal of 20 unnecessary built-in Features on Demand (Steps Recorder, Quick Assist, WordPad, Fax, Hello Face) in a background CBS thread." `
         -AuditDescription "AUDIT: Verifies installed unnecessary Capabilities (FOD)." `
         -OnClick ({
             Invoke-UltixAuditFlow -ScannerFunction "Get-CapabilitiesState" -AuditLabel "Built-in Features (FOD)" -ModalTitle "WinUltix - FOD Removal" -ModalDescription "Select features to remove." -ExecutorFunction "Invoke-RemoveCapabilities" -ControlsToDisable $allTabButtons.ToArray()
@@ -1581,17 +1970,18 @@ function Initialize-Z2UI {
     $lblInspect.Location = New-Object System.Drawing.Point(15, 272)
     $lblInspect.Size = New-Object System.Drawing.Size(380, 20)
     $lblInspect.ForeColor = [System.Drawing.Color]::DarkGray
-    $lblInspect.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblInspect.AccessibleName = "SectionHeader"
+    $lblInspect.Font = Get-UltixFont -Role "SectionHeader"
 
     $lblWarnInspect = New-Object System.Windows.Forms.Label
-    $lblWarnInspect.Text = "[!] MANUAL INSPECTORS ONLY — DO NOT SELECT ALL!`r`nFor targeted inspection of what remains after presets."
+    $lblWarnInspect.Text = "[!] MANUAL INSPECTORS ONLY - DO NOT SELECT ALL!`r`nFor targeted inspection of what remains after presets."
     $lblWarnInspect.Location = New-Object System.Drawing.Point(15, 293)
     $lblWarnInspect.Size = New-Object System.Drawing.Size(370, 40)
     $lblWarnInspect.BackColor = [System.Drawing.Color]::FromArgb(255, 58, 35, 20)
     $lblWarnInspect.ForeColor = [System.Drawing.Color]::Gold
     $lblWarnInspect.BorderStyle = "FixedSingle"
     $lblWarnInspect.TextAlign = "MiddleCenter"
-    $lblWarnInspect.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $lblWarnInspect.Font = Get-UltixFont -Role "SectionHeader" -CustomSize 9.0
     $tabApps.Controls.AddRange(@($lblInspect, $lblWarnInspect))
 
     $btnAppxUser = New-UltixButton -Parent $tabApps -X 15 -Y 342 -Width 180 -Height 40 -RGB @(45, 85, 125) `
@@ -1611,7 +2001,7 @@ function Initialize-Z2UI {
 
     $btnOptGrid = New-UltixButton -Parent $tabApps -X 205 -Y 392 -Width 180 -Height 40 -RGB @(45, 85, 125) `
         -Text "Optional Features (DISM)" `
-        -Description "MANUAL INSPECTOR: Inspect and symmetrically Enable or Disable Windows Optional Features (Hyper-V, WSL, Sandbox, SMB1). Core .NET 4.8 is locked." `
+        -Description "MANUAL INSPECTOR: Inspect and symmetrically Enable or Disable Windows Optional Features (Hyper-V, WSL, Sandbox, SMB1, Recall). Core .NET 4.8 & Defender base definitions are locked." `
         -OnClick ({ Show-OptFeaturesGrid -ControlsToDisable $allTabButtons.ToArray() }.GetNewClosure())
 
     foreach ($row in @($rowOneDrive, $rowBloat, $rowCaps, $rowGC, $rowStubs)) {

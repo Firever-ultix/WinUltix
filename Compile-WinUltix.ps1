@@ -22,7 +22,7 @@ if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Forc
 if (-not (Test-Path $mainFile)) { Write-Error "[!] Entry point $mainFile not found."; exit 1 }
 
 # Auto-detect $Global:AppVersion from src\WinUltix.ps1 (Single Source of Truth)
-$appVersion = "v3.19"
+$appVersion = "v3.33"
 $mainRaw    = Get-Content -Path $mainFile -Raw -Encoding UTF8
 if ($mainRaw -match '\$Global:AppVersion\s*=\s*["'']([^"'']+)["'']') {
     $rawVer     = $matches[1].Trim()

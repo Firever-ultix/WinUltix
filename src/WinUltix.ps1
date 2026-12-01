@@ -13,7 +13,7 @@ if (-not $isAdmin) {
     return
 }
 
-$Global:AppVersion = "v3.19"
+$Global:AppVersion = "v3.33"
 
 # ------------------------------------------
 # 1. MODULE LOADING (ARCHITECTURE MANIFESTS)
@@ -33,7 +33,7 @@ foreach ($fn in (Get-ChildItem -Path Function:\)) {
 # Z1_Cleanup: Deep disk & orphan hygiene (WU/CBS cache, Temp/Dumps, 3rd-party/GPU shader caches, Event Logs, DriverStore OEM INF Sweeper, Windows Installer MSI/MSP Sweeper, Surgical Registry Orphan Sweeper, Ghost Services, and NTFS Recycle Bin).
 . (Join-Path $ModulesDir "Z1_Cleanup.ps1")
 
-# Z2_Bloatware: Multi-profile OneDrive amputation, 64-target UWP Bloatware & Windows Recall/Copilot AI removal, FOD Preset, Appx Framework Garbage Collector, CBS Stubs, and 4 manual package/feature inspector grids.
+# Z2_Bloatware: Multi-profile OneDrive amputation, 68-target UWP Bloatware & Windows Recall/Copilot AI removal, FOD Preset, Appx Framework Garbage Collector, CBS Stubs, and 4 manual package/feature inspector grids.
 . (Join-Path $ModulesDir "Z2_Bloatware.ps1")
 
 # Z3_Registry: OS Tweaks, Taskbar (with UCPD.sys bypass), native 3-icon Start Menu compiler (with 26H2 Classic List view), File Explorer, Modern Standby S0, 7-Point Power & Display Optimizer, 1:1 Raw Mouse Input, and Extreme Gaming Registry.
@@ -48,7 +48,19 @@ foreach ($fn in (Get-ChildItem -Path Function:\)) {
 # Z6_Integrity: System First-Aid & OS repair (ChkDisk + DISM + SFC with fast health audit, WinSxS ResetBase compression, WMI repository salvage, Windows Update & CryptSvc reset, Network Stack refresh, Print Spooler First-Aid, and Icon Cache rebuild).
 . (Join-Path $ModulesDir "Z6_Integrity.ps1")
 
-# Z7_Hardware: Low-level hardware & latency cockpit (Topology-Aware Affinity Lasso, CPPC Unhider + Dead Man's Switch, Pre-Flight Shortcut, Quantum Scheduler Matrix, MSI & Core 0 IRQ Offload, 0.5ms TSC Timer, USB XHCI Topology Mapper, NVMe/PCIe locks, NDIS/TCP Tuner, WHEA Decoder, and 1Hz DPC Monitor).
+# Z7A_PreFlight: Standalone Pre-Flight Game Mode generator (PerMonitorV2 DPI-aware desktop shortcut & PowerShell toggle for Affinity Lasso + Max CPPC with SYSTEM Dead Man's Switch).
+. (Join-Path $ModulesDir "Z7A_PreFlight.ps1")
+
+# Z7B_Diagnostics: Read-Only hardware diagnostics (USB XHCI Root-Hub Topology & Contention Mapper, WHEA OC Error Decoder, and 1Hz Live Kernel Interrupt/DPC Monitor).
+. (Join-Path $ModulesDir "Z7B_Diagnostics.ps1")
+
+# Z7C_BusNetwork: PCI MSI & Core 0 IRQ Affinity Enforcer with live Kernel ETW .sys DPC profiling, PCI endpoint inspector, and NDIS/TCP low-latency network tuner.
+. (Join-Path $ModulesDir "Z7C_BusNetwork.ps1")
+
+# Z7D_UsbClassifier: Shared USB/HID device role & friendly-name resolver used by Z7B_Diagnostics (USB XHCI Topology Map) and Z7C_BusNetwork (MSI Modal Endpoint Inspector).
+. (Join-Path $ModulesDir "Z7D_UsbClassifier.ps1")
+
+# Z7_Hardware: CPU, timer & storage tuners (Topology-Aware Affinity Lasso, CPPC Unhider + Dead Man's Switch, Quantum Scheduler Matrix, 0.5ms TSC Timer, NVMe/PCIe ASPM & MMAgent locks, JSON Snapshotter, and Hardware Tab UI).
 . (Join-Path $ModulesDir "Z7_Hardware.ps1")
 
 # Promote only WinUltix toolkit functions to Global scope and register them for Runspace hydration
@@ -76,10 +88,13 @@ $global:form.FormBorderStyle = "Sizable"
 $global:form.MaximizeBox = $true
 $global:form.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
+$fntDescBox = New-Object System.Drawing.Font("Consolas", 10, [System.Drawing.FontStyle]::Italic)
+$fntInfoBox = New-Object System.Drawing.Font("Consolas", 10)
+
 $global:descBox = New-Object System.Windows.Forms.TextBox
 $global:descBox.Multiline = $true; $global:descBox.Location = New-Object System.Drawing.Point(440, 20)
 $global:descBox.Size = New-Object System.Drawing.Size(800, 80)
-$global:descBox.BackColor = [System.Drawing.Color]::FromArgb(255, 25, 25, 25); $global:descBox.ForeColor = [System.Drawing.Color]::LightSkyBlue; $global:descBox.ReadOnly = $true; $global:descBox.Font = New-Object System.Drawing.Font("Consolas", 10, [System.Drawing.FontStyle]::Italic)
+$global:descBox.BackColor = [System.Drawing.Color]::FromArgb(255, 25, 25, 25); $global:descBox.ForeColor = [System.Drawing.Color]::LightSkyBlue; $global:descBox.ReadOnly = $true; $global:descBox.Font = $fntDescBox
 $global:descBox.Text = "Hover over any button to see operation details."
 $global:descBox.Anchor = 'Top, Left, Right'
 
@@ -93,8 +108,9 @@ $global:infoBox.BorderStyle = "FixedSingle"
 $global:infoBox.ReadOnly = $true
 $global:infoBox.DetectUrls = $false
 $global:infoBox.ScrollBars = "Vertical"
-$global:infoBox.Font = New-Object System.Drawing.Font("Consolas", 10)
+$global:infoBox.Font = $fntInfoBox
 $global:infoBox.Anchor = 'Top, Bottom, Left, Right'
+
 Write-UltixSystemBanner -StatusMessage "Ready for deployment. Modular architecture loaded successfully." -ShowQuickGuide
 
 $global:tabControl = New-Object WinUltix.DarkTabControl
@@ -287,18 +303,25 @@ $btnCredits.Add_Click({
         $picLogo.Image = $bmpLogo
     }
 
+    $aboutFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
+    $fntAboutTitle = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $fntAboutBody  = New-Object System.Drawing.Font("Segoe UI", 9.5)
+    $fntAboutLink  = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $fntAboutBtn   = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $aboutFonts.AddRange([System.Drawing.Font[]]@($fntAboutTitle, $fntAboutBody, $fntAboutLink, $fntAboutBtn))
+
     $lblTitle = New-Object System.Windows.Forms.Label
     $lblTitle.Location = New-Object System.Drawing.Point(98, 20)
     $lblTitle.Size = New-Object System.Drawing.Size(295, 24)
     $lblTitle.ForeColor = [System.Drawing.Color]::Cyan
-    $lblTitle.Font = New-Object System.Drawing.Font("Segoe UI", 12, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.Font = $fntAboutTitle
     $lblTitle.Text = "WinUltix $AppVersion"
 
     $lblAbout = New-Object System.Windows.Forms.Label
     $lblAbout.Location = New-Object System.Drawing.Point(98, 46)
     $lblAbout.Size = New-Object System.Drawing.Size(295, 65)
     $lblAbout.ForeColor = [System.Drawing.Color]::LightGray
-    $lblAbout.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+    $lblAbout.Font = $fntAboutBody
     $lblAbout.Text = "Ultimate Windows System and Hardware Toolkit`nArchitecture, Low-Level Engineering, Tests: Firever`n100% Native Zero-WMI | Symmetric Revert Engine"
     
     $linkGit = New-Object System.Windows.Forms.LinkLabel
@@ -306,7 +329,7 @@ $btnCredits.Add_Click({
     $linkGit.Size = New-Object System.Drawing.Size(370, 20)
     $linkGit.LinkColor = [System.Drawing.Color]::LightSkyBlue
     $linkGit.ActiveLinkColor = [System.Drawing.Color]::Cyan
-    $linkGit.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $linkGit.Font = $fntAboutLink
     $linkGit.Text = "https://github.com/Firever-ultix/WinUltix"
     $linkGit.Add_LinkClicked({ Start-Process "https://github.com/Firever-ultix/WinUltix" -ErrorAction SilentlyContinue })
     
@@ -315,7 +338,7 @@ $btnCredits.Add_Click({
     $linkcoffee.Size = New-Object System.Drawing.Size(370, 20)
     $linkcoffee.LinkColor = [System.Drawing.Color]::LightSkyBlue
     $linkcoffee.ActiveLinkColor = [System.Drawing.Color]::Cyan
-    $linkcoffee.Font = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
+    $linkcoffee.Font = $fntAboutLink
     $linkcoffee.Text = "https://buymeacoffee.com/firever"
     $linkcoffee.Add_LinkClicked({ Start-Process "https://buymeacoffee.com/firever" -ErrorAction SilentlyContinue })
     
@@ -323,7 +346,7 @@ $btnCredits.Add_Click({
     $btnAboutOK.Text = "Close"
     $btnAboutOK.Location = New-Object System.Drawing.Point(160, 185)
     $btnAboutOK.Size = New-Object System.Drawing.Size(90, 28)
-    $btnAboutOK.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $btnAboutOK.Font = $fntAboutBtn
     $btnAboutOK.BackColor = [System.Drawing.Color]::FromArgb(255, 60, 60, 60)
     $btnAboutOK.ForeColor = [System.Drawing.Color]::White
     $btnAboutOK.FlatStyle = "Flat"
@@ -337,6 +360,9 @@ $btnCredits.Add_Click({
     } finally {
         if ($null -ne $picLogo.Image) { $picLogo.Image.Dispose() }
         $aboutForm.Dispose()
+        foreach ($f in $aboutFonts) {
+            if ($null -ne $f) { $f.Dispose() }
+        }
     }
 })
 
@@ -439,6 +465,8 @@ try {
     try { [WinUltix.ExpertConsole]::Shutdown() } catch { }
     if ($null -ne $logCtxMenu) { $logCtxMenu.Dispose() }
     $global:form.Dispose()
+    if ($null -ne $fntDescBox) { try { $fntDescBox.Dispose() } catch { } }
+    if ($null -ne $fntInfoBox) { try { $fntInfoBox.Dispose() } catch { } }
     if ($null -ne $global:UltixFontCache) {
         foreach ($fObj in $global:UltixFontCache.Values) {
             if ($null -ne $fObj) { try { $fObj.Dispose() } catch { } }
