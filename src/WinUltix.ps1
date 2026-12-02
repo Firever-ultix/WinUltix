@@ -27,8 +27,17 @@ foreach ($fn in (Get-ChildItem -Path Function:\)) {
     [void]$baselineFunctions.Add($fn.Name)
 }
 
-# Core_Helpers: Unified C# P/Invoke runtime (DWM, DPI, Shell, Token Privileges, COM AppActivator, CPU Topology, NtDll Timer/DPC, CfgMgr32 PnpTree), async Runspace engine ($UltixSync), 4-color UI factories, and JSON profile snapshotter.
-. (Join-Path $ModulesDir "Core_Helpers.ps1")
+# Core_Runtime: Single-pass C# P/Invoke runtime (DWM, DPI, Shell, SCM Privileges, COM AppActivator, SMBIOS, CPU Topology, NtDll Timer/DPC, Kernel ETW, CfgMgr32 PnpTree, USB IOCTL, Dark WinForms controls & STA ExpertConsole) + icon/DWM helpers.
+. (Join-Path $ModulesDir "Core_Runtime.ps1")
+
+# Core_Engine: Zero-WMI OS/registry/service/process wrappers, Expert Console audit streamers, DNS/DoH catalog & active NIC resolver, and async Runspace engine ($UltixSync).
+. (Join-Path $ModulesDir "Core_Engine.ps1")
+
+# Core_UI: Main diagnostic log, live hardware banner, tab hints, reboot tracker, 4-color palette, live font scaling engine, button factories, and searchable Action/Grid modals.
+. (Join-Path $ModulesDir "Core_UI.ps1")
+
+# Core_Profiles: Asynchronous JSON profile snapshotter (export, 2-pane Zero-Black-Boxes category preview modal, and selective isolated importer).
+. (Join-Path $ModulesDir "Core_Profiles.ps1")
 
 # Z1_Cleanup: Deep disk & orphan hygiene (WU/CBS cache, Temp/Dumps, 3rd-party/GPU shader caches, Event Logs, DriverStore OEM INF Sweeper, Windows Installer MSI/MSP Sweeper, Surgical Registry Orphan Sweeper, Ghost Services, and NTFS Recycle Bin).
 . (Join-Path $ModulesDir "Z1_Cleanup.ps1")

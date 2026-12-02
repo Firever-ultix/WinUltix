@@ -26,7 +26,7 @@ irm https://raw.githubusercontent.com/Firever-ultix/WinUltix/main/build/WinUltix
 ```
 
 **Prefer a standalone app?** Download `WinUltix.exe` (`1010KB`) from **[Releases](https://github.com/Firever-ultix/WinUltix/releases)**.
-* **`WinUltix.exe` (v3.33) SHA-256:** `3F87186FDACB940ED5415A77A7C6EC63F18D6E415E663340A3ADE05B9AC5F14B`
+* **`WinUltix.exe` (v3.33) SHA-256:** `02EAFB1F2716C543B7819E05A0CC70EE73E98169BE724E0509ED3C1E48699BDD`
 
 ---
 
@@ -115,8 +115,7 @@ Buttons are color-coded for fast scanning: **Slate** = Standard Action · **Stee
 
 <details>
 <summary><b>🔬 Under the Hood: Architecture &amp; Win32 Internals (For Engineers)</b></summary>
-
-* **Modular & 100% Zero-WMI:** Built across 12 modular PowerShell scripts (`Core_Helpers`, `Z1`–`Z6`, and the split `Z7_Hardware`, `Z7A_PreFlight`, `Z7B_Diagnostics`, `Z7C_BusNetwork`, `Z7D_UsbClassifier`) compiled via native PowerShell AST (`Parser::ParseInput`) into a 100% 7-bit ASCII monolith. Replaces slow WMI/CIM calls and localized CLI parsing with direct `.NET` `Microsoft.Win32.Registry` access, binary `HKLM:\BCD00000000` inspection, well-known SIDs (`*S-1-5-32-544`), `GlobalMemoryStatusEx`, `QueryFullProcessImageNameW`, `FSCTL_IS_VOLUME_DIRTY`, and `GetSystemFirmwareTable('RSMB')` (SMBIOS Type 17 SPD decoding).
+* **Modular & 100% Zero-WMI:** Built across 15 modular PowerShell scripts (`Core_Runtime`, `Core_Engine`, `Core_UI`, `Core_Profiles`, `Z1`–`Z6`, and the split `Z7_Hardware`, `Z7A_PreFlight`, `Z7B_Diagnostics`, `Z7C_BusNetwork`, `Z7D_UsbClassifier`) compiled via native PowerShell AST (`Parser::ParseInput`) into a 100% 7-bit ASCII monolith. Replaces slow WMI/CIM calls and localized CLI parsing with direct `.NET` `Microsoft.Win32.Registry` access, binary `HKLM:\BCD00000000` inspection, well-known SIDs (`*S-1-5-32-544`), `GlobalMemoryStatusEx`, `QueryFullProcessImageNameW`, `FSCTL_IS_VOLUME_DIRTY`, and `GetSystemFirmwareTable('RSMB')` (SMBIOS Type 17 SPD decoding).
 * **Zero Silent Fails, Dedicated STA Console & Deterministic Resource Hygiene:** Every system-modifying call routes through unified audit wrappers (`Set-UltixRegValue`, `Remove-UltixRegItem`, `Invoke-UltixExe`, `Invoke-UltixStep`, `Set-ProtectedServiceStart`, `Stop-UltixService`, `Stop-UltixProcess`) streaming lock-free via `ConcurrentQueue` into a dedicated STA WinForms Expert Console (zero `AllocConsole`, native `uxtheme.dll` dark scrollbars). Non-terminating Runspace errors, real exit codes, and `3010` reboot flags surface cleanly, with deterministic `.Dispose()` / `FinalReleaseComObject()` cleanup for all GDI `HFONT`, COM, `RegistryKey`, `ServiceController`, and `Process` handles.
 * **Native `CfgMgr32`, USB IOCTL & Dual-Path NIC Power Management:** Walks the PnP tree (`CM_Locate_DevNodeW`, `CM_Get_Parent`, `CM_Get_Child`, `CM_Get_DevNode_Status`), queries `IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2` (`UsbSuperSpeedPlus`) and `DEVPKEY_Device_BusReportedDeviceDesc` directly from `USBHUB3.sys`, and auto-detects modern **NetAdapterCx/WDF** (`IdleInWorkingState`) vs. legacy **NDIS 6.x** (`PnPCapabilities`) power management paths.
 * **Lock-Free Atomic Kernel ETW Profiler:** Runs a live `StartTraceW` / `ProcessTrace` session (`[WinUltix.DpcDriverProfiler]`) backed by immutable `Volatile` session snapshots, resolving ISR/DPC pointers against `NtQuerySystemInformation(SystemModuleInformation)` with atomic `Interlocked` counters.

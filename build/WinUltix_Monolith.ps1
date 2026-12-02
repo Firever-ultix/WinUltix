@@ -2825,6 +2825,73 @@ foreach ($ep in $expProcs) { if ($null -ne $ep) { $ep.Dispose() } }
 Write-GUI " -> Shell & Taskbar refreshed live via Win32 WM_SETTINGCHANGE / SHChangeNotify."
 }
 }
+function Format-UltixDeviceName {
+param([AllowEmptyString()][string]$RawName)
+if ([string]::IsNullOrWhiteSpace($RawName)) { return "" }
+$clean = $RawName.Trim()
+if ($clean -match '^@([^,;]+),([^;]+);(.+)$') {
+$infFile  = $matches[1].Trim().ToLowerInvariant()
+$infToken = $matches[2].Trim().ToLowerInvariant()
+$restPart = $matches[3].Trim()
+switch ($infFile) {
+"usbxhci.inf" {
+if ($restPart -match ';\(([^,]+),([^,]+),([^)]+)\)\s*$') {
+return "$($matches[1].Trim()) USB $($matches[2].Trim()) eXtensible Host Controller - $($matches[3].Trim()) (Microsoft)"
+}
+}
+"hdaudbus.inf" { return "High Definition Audio Controller" }
+"hdaudio.inf"  { return "High Definition Audio Device" }
+"stornvme.inf" { return "Standard NVM Express Controller" }
+"mshdc.inf" {
+if ($infToken -match 'storahci|ahci') { return "Standard SATA AHCI Controller" }
+}
+"usb.inf" {
+if ($infToken -match 'composite') { return "USB Composite Device" }
+}
+"input.inf" {
+if ($infToken -match 'hid\.devicedesc') { return "USB Input Device" }
+}
+"keyboard.inf" {
+if ($infToken -match 'hid\.keyboarddevice') { return "HID Keyboard Device" }
+}
+"msmouse.inf" {
+if ($infToken -match 'hid\.mousedevice') { return "HID-compliant mouse" }
+}
+"hidclass.inf" { return "HID-compliant device" }
+"hidserv.inf"  { return "HID-compliant consumer control device" }
+"usbhub3.inf" {
+if ($infToken -match 'usb30hub') { return "Generic SuperSpeed USB Hub" }
+if ($infToken -match 'usb20hub') { return "Generic USB Hub" }
+}
+}
+$clean = $restPart
+}
+$lastSemi = $clean.LastIndexOf(';')
+if ($lastSemi -gt 0 -and $lastSemi -lt ($clean.Length - 1)) {
+$basePart = $clean.Substring(0, $lastSemi).Trim()
+$paramRaw = $clean.Substring($lastSemi + 1).Trim()
+if ($paramRaw.StartsWith("(") -and $paramRaw.EndsWith(")") -and $paramRaw.Length -gt 2) {
+$paramRaw = $paramRaw.Substring(1, $paramRaw.Length - 2).Trim()
+}
+if (-not [string]::IsNullOrWhiteSpace($paramRaw)) {
+$paramList = @($paramRaw.Split(','))
+if ($basePart -match '%\d+') {
+for ($i = 0; $i -lt $paramList.Count; $i++) {
+$token = "%$($i + 1)"
+$basePart = $basePart.Replace($token, $paramList[$i].Trim())
+}
+$clean = $basePart.Trim()
+} else {
+if ($basePart -notmatch [regex]::Escape($paramRaw)) {
+$clean = "$basePart ($paramRaw)"
+} else {
+$clean = $basePart
+}
+}
+}
+}
+return $clean.Trim()
+}
 function Write-UltixExpertCommand {
 param(
 [Parameter(Mandatory=$true)][string]$CommandText,
@@ -3005,392 +3072,6 @@ if ($null -ne $res) { return $res }
 } catch {
 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
 throw
-}
-}
-function Write-GUI {
-param(
-[AllowEmptyString()][string]$Message,
-[switch]$DeferUpdate
-)
-if ($null -ne $global:infoBox -and -not $global:infoBox.IsDisposed) {
-if ($global:infoBox -is [System.Windows.Forms.RichTextBox]) {
-if ($Message -eq "") {
-$global:infoBox.AppendText("`r`n")
-if (-not $DeferUpdate) {
-$global:infoBox.ScrollToCaret()
-$global:infoBox.Update()
-}
-return
-}
-$msgColor = [System.Drawing.Color]::LightGray
-if ($Message -match '^\s*(===|---)') {
-$msgColor = [System.Drawing.Color]::Cyan
-} elseif ($Message -match '\[ERROR\]|\[\-\]|(?i)\bfailed\b|(?i)(?<!Windows\s|Hardware\s)\berror\b(?!\s+Reporting)') {
-$msgColor = [System.Drawing.Color]::IndianRed
-} elseif ($Message -match '\[!\]|(?i)\bWARNING\b|-> STATUS:') {
-$msgColor = [System.Drawing.Color]::Orange
-} elseif ($Message -match '\[OK\]|\[\+\]|\[ENABLED\]|(?i)\b(completed|online|restored|clean)\b') {
-$msgColor = [System.Drawing.Color]::LightGreen
-} elseif ($Message -match '\[\*\]|\[DISABLED\]|^\s*->') {
-$msgColor = [System.Drawing.Color]::LightSkyBlue
-}
-$global:infoBox.SelectionStart  = $global:infoBox.TextLength
-$global:infoBox.SelectionLength = 0
-$global:infoBox.SelectionColor  = [System.Drawing.Color]::FromArgb(255, 115, 115, 115)
-$global:infoBox.AppendText("`r`n[$(Get-Date -Format 'HH:mm:ss')] ")
-$global:infoBox.SelectionStart  = $global:infoBox.TextLength
-$global:infoBox.SelectionLength = 0
-$global:infoBox.SelectionColor  = $msgColor
-$global:infoBox.AppendText($Message)
-if (-not $DeferUpdate) {
-$global:infoBox.ScrollToCaret()
-$global:infoBox.Update()
-}
-} else {
-$line = if ($Message -eq "") { "`r`n" } else { "`r`n[$(Get-Date -Format 'HH:mm:ss')] $Message" }
-$global:infoBox.AppendText($line)
-if (-not $DeferUpdate) {
-$global:infoBox.Update()
-}
-}
-} else {
-Write-Host $Message -ForegroundColor Cyan
-}
-}
-function Format-UltixDeviceName {
-param([AllowEmptyString()][string]$RawName)
-if ([string]::IsNullOrWhiteSpace($RawName)) { return "" }
-$clean = $RawName.Trim()
-if ($clean -match '^@([^,;]+),([^;]+);(.+)$') {
-$infFile  = $matches[1].Trim().ToLowerInvariant()
-$infToken = $matches[2].Trim().ToLowerInvariant()
-$restPart = $matches[3].Trim()
-switch ($infFile) {
-"usbxhci.inf" {
-if ($restPart -match ';\(([^,]+),([^,]+),([^)]+)\)\s*$') {
-return "$($matches[1].Trim()) USB $($matches[2].Trim()) eXtensible Host Controller - $($matches[3].Trim()) (Microsoft)"
-}
-}
-"hdaudbus.inf" { return "High Definition Audio Controller" }
-"hdaudio.inf"  { return "High Definition Audio Device" }
-"stornvme.inf" { return "Standard NVM Express Controller" }
-"mshdc.inf" {
-if ($infToken -match 'storahci|ahci') { return "Standard SATA AHCI Controller" }
-}
-"usb.inf" {
-if ($infToken -match 'composite') { return "USB Composite Device" }
-}
-"input.inf" {
-if ($infToken -match 'hid\.devicedesc') { return "USB Input Device" }
-}
-"keyboard.inf" {
-if ($infToken -match 'hid\.keyboarddevice') { return "HID Keyboard Device" }
-}
-"msmouse.inf" {
-if ($infToken -match 'hid\.mousedevice') { return "HID-compliant mouse" }
-}
-"hidclass.inf" { return "HID-compliant device" }
-"hidserv.inf"  { return "HID-compliant consumer control device" }
-"usbhub3.inf" {
-if ($infToken -match 'usb30hub') { return "Generic SuperSpeed USB Hub" }
-if ($infToken -match 'usb20hub') { return "Generic USB Hub" }
-}
-}
-$clean = $restPart
-}
-$lastSemi = $clean.LastIndexOf(';')
-if ($lastSemi -gt 0 -and $lastSemi -lt ($clean.Length - 1)) {
-$basePart = $clean.Substring(0, $lastSemi).Trim()
-$paramRaw = $clean.Substring($lastSemi + 1).Trim()
-if ($paramRaw.StartsWith("(") -and $paramRaw.EndsWith(")") -and $paramRaw.Length -gt 2) {
-$paramRaw = $paramRaw.Substring(1, $paramRaw.Length - 2).Trim()
-}
-if (-not [string]::IsNullOrWhiteSpace($paramRaw)) {
-$paramList = @($paramRaw.Split(','))
-if ($basePart -match '%\d+') {
-for ($i = 0; $i -lt $paramList.Count; $i++) {
-$token = "%$($i + 1)"
-$basePart = $basePart.Replace($token, $paramList[$i].Trim())
-}
-$clean = $basePart.Trim()
-} else {
-if ($basePart -notmatch [regex]::Escape($paramRaw)) {
-$clean = "$basePart ($paramRaw)"
-} else {
-$clean = $basePart
-}
-}
-}
-}
-return $clean.Trim()
-}
-function Write-UltixSystemBanner {
-param(
-[string]$StatusMessage = "Ready for deployment. Modular architecture loaded successfully.",
-[switch]$ShowQuickGuide
-)
-if ($null -eq $global:infoBox -or $global:infoBox.IsDisposed) { return }
-$ntCur = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "ProductName", "DisplayVersion", "ReleaseId", "CurrentBuild", "UBR" -ErrorAction SilentlyContinue
-$prodName = if ($null -ne $ntCur -and $ntCur.ProductName) { [string]$ntCur.ProductName } else { "Windows OS" }
-$buildNum = if ($null -ne $ntCur -and $ntCur.CurrentBuild) { [int]$ntCur.CurrentBuild } else { [Environment]::OSVersion.Version.Build }
-if ($buildNum -ge 22000 -and $prodName -match 'Windows 10') {
-$prodName = $prodName -replace 'Windows 10', 'Windows 11'
-}
-$dispVer = if ($null -ne $ntCur -and $ntCur.DisplayVersion) { [string]$ntCur.DisplayVersion } elseif ($null -ne $ntCur -and $ntCur.ReleaseId) { [string]$ntCur.ReleaseId } else { "" }
-$ubr     = if ($null -ne $ntCur -and $null -ne $ntCur.UBR) { ".$($ntCur.UBR)" } else { "" }
-$osStr   = "$prodName $(if($dispVer){"$dispVer "})(Build $buildNum$ubr)"
-$biosProps = Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\BIOS" -Name "BaseBoardProduct" -ErrorAction SilentlyContinue
-$boardStr  = if ($null -ne $biosProps -and -not [string]::IsNullOrWhiteSpace($biosProps.BaseBoardProduct)) { " | Board: $($biosProps.BaseBoardProduct.Trim())" } else { "" }
-$cpuName = (Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\CentralProcessor\0" -Name "ProcessorNameString" -ErrorAction SilentlyContinue).ProcessorNameString
-if ([string]::IsNullOrWhiteSpace($cpuName)) { $cpuName = "Unknown CPU" } else { $cpuName = $cpuName.Trim() }
-$physCores = if (Get-Command Get-UltixPhysicalCoreMasks -ErrorAction SilentlyContinue) { (Get-UltixPhysicalCoreMasks).Count } else { [Environment]::ProcessorCount }
-$logCores  = [Environment]::ProcessorCount
-$topoLabel = if (Get-Command Get-CPUTopologyProfile -ErrorAction SilentlyContinue) { (Get-CPUTopologyProfile).Label } else { "Standard" }
-$l3Str  = ""
-$l3List = @([WinUltix.CpuTopology]::GetL3Caches())
-if ($l3List.Count -gt 0) {
-[uint64]$totalL3Bytes = 0
-foreach ($c in $l3List) { $totalL3Bytes += [uint64]$c.SizeBytes }
-$totalL3MB = [math]::Round($totalL3Bytes / 1MB, 0)
-if ($l3List.Count -gt 1) {
-$domParts = @($l3List | Sort-Object SizeBytes -Descending | ForEach-Object { "$([math]::Round($_.SizeBytes / 1MB, 0))" }) -join "+"
-$l3Str = " | L3: $totalL3MB MB ($domParts MB)"
-} elseif ($totalL3MB -gt 0) {
-$l3Str = " | L3: $totalL3MB MB"
-}
-}
-$rawRamKB = [uint64][WinUltix.NativeMethods]::GetTotalPhysicalMemoryKB()
-$ramStr   = [WinUltix.SmbiosRamInfo]::GetRamSummary($rawRamKB)
-$activeMt = if ($ramStr -match '@\s*(\d+)\s*MT/s') { [int]$matches[1] } else { 0 }
-$specMt = 0
-$specCl = 0
-if ($ramStr -match '(?i)(?:^|[^0-9])([2-9]\d00)[A-Z0-9]{0,5}?(?:CL|[CJZL])(\d{2})(?:[^0-9]|$)') {
-$specMt = [int]$matches[1]
-$specCl = [int]$matches[2]
-}
-elseif ($ramStr -match '(?i)(?:KF[45]|G)(\d{2,3})C(\d{2})\b') {
-$rawSpd = [int]$matches[1]
-$specMt = if ($rawSpd -lt 100) { $rawSpd * 100 } else { $rawSpd * 10 }
-$specCl = [int]$matches[2]
-}
-elseif ($ramStr -match '(?i)\bCL(\d{2})\b') {
-$specCl = [int]$matches[1]
-}
-if ($specMt -gt 0 -and $specCl -gt 0) {
-if ($activeMt -gt 0 -and [math]::Abs($activeMt - $specMt) -le 200) {
-$ramStr = $ramStr -replace ' MT/s ', " MT/s CL$specCl "
-} elseif ($activeMt -gt 0 -and $activeMt -lt ($specMt - 200)) {
-$ramStr = $ramStr -replace ' MT/s ', " MT/s [XMP/EXPO Off - Spec: $specMt CL$specCl] "
-}
-} elseif ($specCl -gt 0) {
-$ramStr = $ramStr -replace ' MT/s ', " MT/s CL$specCl "
-}
-$gpuEntries = [System.Collections.Generic.List[PSCustomObject]]::new()
-$pciRoot    = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
-$classRoot  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
-if ($null -ne $pciRoot -and $null -ne $classRoot) {
-try {
-foreach ($venName in $pciRoot.GetSubKeyNames()) {
-$venKey = $pciRoot.OpenSubKey($venName, $false)
-if ($null -eq $venKey) { continue }
-try {
-foreach ($instName in $venKey.GetSubKeyNames()) {
-$instKey = $venKey.OpenSubKey($instName, $false)
-if ($null -eq $instKey) { continue }
-try {
-$clsName = [string]$instKey.GetValue("Class", "")
-$clsGuid = [string]$instKey.GetValue("ClassGUID", "")
-$drvRel  = [string]$instKey.GetValue("Driver", "")
-$svcName = [string]$instKey.GetValue("Service", "")
-$isDisplay = (
-$clsName -match '^(?i)Display$' -or
-$clsGuid -match '(?i)4d36e968-e325-11ce-bfc1-08002be10318' -or
-$drvRel  -match '(?i)4d36e968-e325-11ce-bfc1-08002be10318' -or
-$svcName -match '^(?i)(nvlddmkm|amdkmdag|amdwddmg|igfx|igfxn)$'
-)
-if (-not $isDisplay) { continue }
-$instanceId = "PCI\$venName\$instName"
-if ([WinUltix.PnpTree]::GetDeviceConfigStatus($instanceId) -ne 0) { continue }
-$rawGpuName = [string]$instKey.GetValue("FriendlyName", "")
-if ([string]::IsNullOrWhiteSpace($rawGpuName)) { $rawGpuName = [string]$instKey.GetValue("DeviceDesc", "") }
-$gpuName = Format-UltixDeviceName -RawName $rawGpuName
-[uint64]$vramBytes = 0
-$drvVer = ""
-if (-not [string]::IsNullOrWhiteSpace($drvRel)) {
-$drvKey = $classRoot.OpenSubKey($drvRel, $false)
-if ($null -ne $drvKey) {
-try {
-$descVal = [string]$drvKey.GetValue("DriverDesc", "")
-if (-not [string]::IsNullOrWhiteSpace($descVal)) { $gpuName = $descVal.Trim() }
-$drvVer  = [string]$drvKey.GetValue("DriverVersion", "")
-foreach ($qwProp in @("HardwareInformation.qwMemorySize", "Settings\HardwareInformation.qwMemorySize")) {
-$rawQw = $drvKey.GetValue($qwProp, $null)
-if ($null -ne $rawQw) {
-if ($rawQw -is [long] -or $rawQw -is [uint64] -or $rawQw -is [int]) {
-if ([int64]$rawQw -gt 0) { $vramBytes = [uint64]$rawQw; break }
-} elseif ($rawQw -is [byte[]] -and $rawQw.Length -ge 8) {
-$vramBytes = [BitConverter]::ToUInt64($rawQw, 0)
-if ($vramBytes -gt 0) { break }
-}
-}
-}
-if ($vramBytes -eq 0) {
-$rawMem = $drvKey.GetValue("HardwareInformation.MemorySize", $null)
-if ($null -ne $rawMem) {
-if ($rawMem -is [int] -or $rawMem -is [long]) {
-$vramBytes = [uint64][BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rawMem), 0)
-} elseif ($rawMem -is [byte[]] -and $rawMem.Length -ge 4) {
-$vramBytes = [uint64][BitConverter]::ToUInt32($rawMem, 0)
-}
-}
-}
-} finally {
-$drvKey.Dispose()
-}
-}
-}
-if ([string]::IsNullOrWhiteSpace($gpuName)) { $gpuName = "PCI Display Adapter" }
-$vramStr = if ($vramBytes -ge 1073741824) {
-"$([math]::Round($vramBytes / 1GB, 1)) GB VRAM"
-} elseif ($vramBytes -gt 0) {
-"$([math]::Round($vramBytes / 1MB, 0)) MB VRAM"
-} else {
-"Shared VRAM"
-}
-$drvFormatted = $drvVer
-if (($svcName -eq "nvlddmkm" -or $gpuName -match '(?i)(NVIDIA|GeForce|RTX|GTX|Quadro)') -and $drvVer -match '^\d+\.\d+\.\d*(\d)\.(\d{2})(\d{2})$') {
-$drvFormatted = "$($matches[1])$($matches[2]).$($matches[3])"
-}
-$pcieLink = [WinUltix.PnpTree]::GetPcieLinkInfo($instanceId)
-$pcieStr  = if (-not [string]::IsNullOrWhiteSpace($pcieLink))      { " | $pcieLink" } else { "" }
-$verStr   = if (-not [string]::IsNullOrWhiteSpace($drvFormatted))  { " | Drv: $drvFormatted" } else { "" }
-$gpuEntries.Add([PSCustomObject]@{
-VramBytes = $vramBytes
-Text      = "$gpuName ($vramStr$pcieStr$verStr)"
-})
-} finally {
-$instKey.Dispose()
-}
-}
-} finally {
-$venKey.Dispose()
-}
-}
-} finally {
-$pciRoot.Dispose()
-$classRoot.Dispose()
-}
-}
-$gpuStr = if ($gpuEntries.Count -gt 0) {
-@($gpuEntries | Sort-Object VramBytes -Descending | Select-Object -ExpandProperty Text) -join " + "
-} else {
-"Standard Display Adapter"
-}
-$global:infoBox.SelectionColor = [System.Drawing.Color]::Cyan
-$global:infoBox.AppendText("--- WINULTIX $Global:AppVersion ---`r`n")
-$global:infoBox.SelectionColor = [System.Drawing.Color]::FromArgb(255, 165, 175, 185)
-$global:infoBox.AppendText("[SYS] OS  : $osStr$boardStr`r`n")
-$global:infoBox.AppendText("[CPU] PRC : $cpuName ($($physCores)C/$($logCores)T | $topoLabel$l3Str)`r`n")
-$global:infoBox.AppendText("[RAM] MEM : $ramStr`r`n")
-$global:infoBox.AppendText("[GPU] GFX : $gpuStr`r`n`r`n")
-if (-not [string]::IsNullOrWhiteSpace($StatusMessage)) {
-$global:infoBox.SelectionColor = [System.Drawing.Color]::LightGreen
-$global:infoBox.AppendText("$StatusMessage`r`n")
-}
-if ($null -ne $global:UltixRebootReasons -and $global:UltixRebootReasons.Count -gt 0) {
-$global:infoBox.SelectionColor = [System.Drawing.Color]::Orange
-$global:infoBox.AppendText("[*] Reboot Recommended to finalize: $(@($global:UltixRebootReasons) -join ', ')`r`n")
-}
-if ($ShowQuickGuide.IsPresent) {
-$cHead = [System.Drawing.Color]::Cyan
-$cKey  = [System.Drawing.Color]::LightSkyBlue
-$cText = [System.Drawing.Color]::FromArgb(255, 195, 200, 208)
-$appendSeg = {
-param([string]$Text, [System.Drawing.Color]$Color)
-$global:infoBox.SelectionStart  = $global:infoBox.TextLength
-$global:infoBox.SelectionLength = 0
-$global:infoBox.SelectionColor  = $Color
-$global:infoBox.AppendText($Text)
-}
-& $appendSeg "`r`n--- QUICK START (ZERO BLACK BOXES) ---`r`n" $cHead
-& $appendSeg "  * Checklists     : " $cKey
-& $appendSeg "Cleanup, Debloat, Tweaks, Services & Security ask before changing.`r`n" $cText
-& $appendSeg "  * [ ? ] Buttons  : " $cKey
-& $appendSeg "Read-only audit printed directly into this log (zero OS changes).`r`n" $cText
-& $appendSeg "  * [ OPTIONAL ]   : " ([System.Drawing.Color]::Gold)
-& $appendSeg "Opt-In items stay unchecked (Camera, Mic, Printer, Xbox, VBS, USB).`r`n" $cText
-& $appendSeg "  * 1-Click Revert : " ([System.Drawing.Color]::LightGreen)
-& $appendSeg "Tweaks, Services, Security & Hardware support symmetric rollback.`r`n" $cText
-& $appendSeg "  * [ Expert: ON ] : " ([System.Drawing.Color]::Orange)
-& $appendSeg "Live Win32 console showing exact commands, reg writes & exit codes.`r`n`r`n" $cText
-& $appendSeg "  Button Colors    : " $cKey
-& $appendSeg "Slate" ([System.Drawing.Color]::Silver)
-& $appendSeg " = Standard | " $cText
-& $appendSeg "Blue" ([System.Drawing.Color]::LightSkyBlue)
-& $appendSeg " = Inspector / Read-Only | " $cText
-& $appendSeg "Red" ([System.Drawing.Color]::IndianRed)
-& $appendSeg " = Aggressive`r`n" $cText
-& $appendSeg "  Typical Order    : " $cKey
-& $appendSeg "Debloat -> Tweaks -> Services -> Security -> Hardware (Scan First)`r`n" $cText
-$global:infoBox.SelectionStart  = $global:infoBox.TextLength
-$global:infoBox.SelectionLength = 0
-$global:infoBox.SelectionColor  = [System.Drawing.Color]::LightGray
-}
-}
-function Show-Description {
-param([string]$Desc)
-if ($null -ne $global:descBox -and -not $global:descBox.IsDisposed) {
-$global:descBox.Text = $Desc -replace "(?<!`r)`n", "`r`n"
-}
-}
-$global:UltixTabDescriptions = @{
-"Cleanup"   = "[CLEANUP] Disk, cache & orphan hygiene (WU, Temp, Browsers, Shaders, DriverStore, MSI).`r`nEvery tool scans first and opens a checklist or grid so you review items before removal.`r`nHover any button for details, or click [?] for a read-only audit into the log below."
-"Debloat"   = "[DEBLOAT] OneDrive removal, 68 UWP/AI targets (Recall/Copilot), FOD & Appx GC.`r`nCore OS/Store/Xbox runtimes are protected; daily apps (Photos/Camera/Xbox) are Opt-In.`r`nBottom grids are manual inspectors for targeted review only (do not Select All)."
-"Tweaks"    = "[TWEAKS] Taskbar, Start Menu, Explorer, Power/Display, Raw Mouse & Gaming Registry.`r`nEvery category supports read-only [?] audits and 1-click Symmetric Revert to defaults.`r`nHover any button for details before opening its interactive checklist."
-"Services"  = "[SERVICES] Reversible Office (12) & Gaming (60) profiles, Telemetry Tasks & 3 managers.`r`nCritical OS services are locked in Red; Printer, Camera, RDP & Xbox are Opt-In.`r`nUse the bottom grids for targeted manual control of services, tasks & startup items."
-"Security"  = "[SECURITY] Privacy/AppPrivacy, UEFI WPBT block, 4-Layer USB Guard, SRP+IFEO & DoH DNS.`r`nAll policy locks support 1-click Revert; restrictive USB & device locks are Opt-In.`r`nBottom buttons launch classic Win32 Control Panel & MMC tools directly."
-"Integrity" = "[INTEGRITY] OS recovery (ChkDisk/DISM/SFC, WinSxS, WMI, WU, Network, Spooler, Store).`r`nRun [?] health audits first (read-only); heavy/disruptive repairs prompt before running.`r`nHover any button to inspect exact recovery actions before launching."
-"Hardware"  = "[HARDWARE] Low-level latency cockpit. Read-only diagnostics: USB Map, WHEA & Live DPC.`r`nTuners (Affinity, CPPC, Quantum, MSI/IRQ, Timer, NVMe, NDIS) include backup & restore.`r`nHover any button to check whether changes apply live or require a reboot."
-}
-function Restore-Log {
-if ($null -ne $global:descBox -and -not $global:descBox.IsDisposed) {
-$tabKey = if ($null -ne $global:tabControl -and -not $global:tabControl.IsDisposed -and $null -ne $global:tabControl.SelectedTab) {
-[string]$global:tabControl.SelectedTab.Text
-} else {
-""
-}
-if (-not [string]::IsNullOrWhiteSpace($tabKey) -and $global:UltixTabDescriptions.ContainsKey($tabKey)) {
-$global:descBox.Text = $global:UltixTabDescriptions[$tabKey]
-} else {
-$global:descBox.Text = "Hover over any button to see operation details."
-}
-}
-}
-function Update-Progress {
-param([int]$Percent)
-if ($null -ne $global:progBar -and -not $global:progBar.IsDisposed) {
-$clamped = [math]::Max(0, [math]::Min(100, $Percent))
-$global:progBar.Value = $clamped
-$global:progBar.Invalidate()
-$global:progBar.Update()
-}
-}
-$global:UltixRebootReasons = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-function Set-UltixRebootRequired {
-param([string]$Reason = "Pending Changes")
-if ($null -eq $global:UltixRebootReasons) {
-$global:UltixRebootReasons = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-}
-$cleanReason = if ([string]::IsNullOrWhiteSpace($Reason)) { "Pending Changes" } else { $Reason.Trim() }
-[void]$global:UltixRebootReasons.Add($cleanReason)
-if ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired) {
-$baseTitle = "WinUltix - Ultimate System Toolkit $Global:AppVersion"
-$tag = if ($global:UltixRebootReasons.Count -le 3) {
-"  [Reboot Recommended: $(@($global:UltixRebootReasons) -join ', ')]"
-} else {
-"  [Reboot Recommended ($($global:UltixRebootReasons.Count) subsystems)]"
-}
-$global:form.Text = "$baseTitle$tag"
 }
 }
 function Get-UltixDnsCatalog {
@@ -3610,281 +3291,6 @@ IsDohActive      = $isDohActive
 } catch { }
 }
 return @($adapters)
-}
-function Update-DNSLabel {
-if ($null -eq $global:lblCurrentDNS -or $global:lblCurrentDNS.IsDisposed) { return }
-try {
-$activeNic = @(Get-UltixActiveNetworkAdapters) | Select-Object -First 1
-if ($null -eq $activeNic) {
-$global:lblCurrentDNS.Text = "Current DNS: No active internet route"
-$global:lblCurrentDNS.AccessibleDescription = "No active network adapter with a default gateway was detected."
-$global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::DarkGray
-return
-}
-if ([string]::IsNullOrWhiteSpace($activeNic.StaticNameServer)) {
-$dhcpIp = if (-not [string]::IsNullOrWhiteSpace($activeNic.PrimaryV4)) { $activeNic.PrimaryV4 } else { "Auto" }
-$global:lblCurrentDNS.Text = "Current DNS: Default (DHCP)`r`nActive IP  : $dhcpIp [$($activeNic.InterfaceAlias)]"
-$global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] Adapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nMode: Automatic DHCP | IPv4: $(($activeNic.DnsV4 -join ', '))`r`nIPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
-$global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
-return
-}
-$shortProv  = ($activeNic.ProviderName -replace '\s*\([^)]*\)$', '')
-$stackBadge = if (-not [string]::IsNullOrWhiteSpace($activeNic.StaticNameServerV6)) { "IPv4+v6" } else { "IPv4" }
-$dohShort   = if ($activeNic.IsDohActive) { "[DoH]" } else { "[Plain]" }
-$dohFull    = if ($activeNic.IsDohActive) { "Native DoH Encrypted" } else { "Plaintext UDP/53" }
-$global:lblCurrentDNS.Text = "Current DNS: $shortProv $dohShort`r`nActive IP  : $($activeNic.PrimaryV4) ($stackBadge)"
-$global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] $($activeNic.ProviderName) | $dohFull`r`nAdapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nIPv4: $(($activeNic.DnsV4 -join ', ')) | IPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
-$global:lblCurrentDNS.ForeColor = if ($activeNic.IsDohActive) { [System.Drawing.Color]::LightGreen } else { [System.Drawing.Color]::LightSkyBlue }
-} catch {
-$global:lblCurrentDNS.Text = "Current DNS: Unknown"
-}
-}
-$global:UltixColors = @{
-Standard  = @(55, 58, 64)
-Inspector = @(45, 85, 125)
-Danger    = @(135, 50, 50)
-Audit     = @(72, 76, 82)
-Add       = @(45, 95, 60)
-TabBg     = [System.Drawing.Color]::FromArgb(255, 40, 40, 42)
-}
-$global:UltixTypography = @{
-UiFamily        = "Segoe UI Semibold"
-TextFamily      = "Segoe UI"
-MonoFamily      = "Consolas"
-ScaleOffset     = 0.0
-TabHeaderSize   = 9.0
-FooterBtnSize   = 9.25
-MainBtnSize     = 9.75
-CompactBtnSize  = 9.25
-ToolbarBtnSize  = 9.5
-ModalActionSize = 9.75
-SectionHdrSize  = 9.5
-ModalDescSize   = 10.5
-GridTextSize    = 10.25
-}
-$global:UltixFontCache = @{}
-try {
-$savedScale = (Get-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -ErrorAction SilentlyContinue).FontScaleOffset
-if ($null -ne $savedScale) {
-$parsedScale = [double]::Parse([string]$savedScale, [System.Globalization.CultureInfo]::InvariantCulture)
-$global:UltixTypography.ScaleOffset = [math]::Max(-1.0, [math]::Min(1.5, [math]::Round($parsedScale * 2.0) / 2.0))
-}
-} catch { }
-function Get-UltixFont {
-param(
-[ValidateSet("TabHeader", "MainButton", "CompactButton", "IconButton", "FooterButton", "ToolbarButton", "ModalAction", "SectionHeader", "ModalDesc", "GridText", "GridMono")]
-[string]$Role = "MainButton",
-[double]$CustomSize = 0.0
-)
-$t = $global:UltixTypography
-$offset     = [double]$t.ScaleOffset
-$halfOffset = [math]::Round(($offset * 0.5) * 4.0) / 4.0
-$family = $t.UiFamily
-$size   = 9.5
-$style  = [System.Drawing.FontStyle]::Regular
-switch ($Role) {
-"TabHeader"     { $family = $t.UiFamily;   $size = $t.TabHeaderSize;                                     $style = [System.Drawing.FontStyle]::Regular }
-"FooterButton"  { $family = $t.UiFamily;   $size = $t.FooterBtnSize;                                     $style = [System.Drawing.FontStyle]::Regular }
-"MainButton"    { $family = $t.UiFamily;   $size = $t.MainBtnSize + $offset;                             $style = [System.Drawing.FontStyle]::Regular }
-"CompactButton" { $family = $t.UiFamily;   $size = [math]::Min(9.75, $t.CompactBtnSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Regular }
-"IconButton"    { $family = $t.TextFamily; $size = 10.0 + $halfOffset;                                   $style = [System.Drawing.FontStyle]::Bold    }
-"ToolbarButton" { $family = $t.UiFamily;   $size = [math]::Min(10.0, $t.ToolbarBtnSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Regular }
-"ModalAction"   { $family = $t.TextFamily; $size = [math]::Min(10.25, $t.ModalActionSize + $halfOffset); $style = [System.Drawing.FontStyle]::Bold    }
-"SectionHeader" { $family = $t.TextFamily; $size = [math]::Min(10.0, $t.SectionHdrSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Bold    }
-"ModalDesc"     { $family = $t.TextFamily; $size = [math]::Min(11.0, $t.ModalDescSize + $halfOffset);    $style = [System.Drawing.FontStyle]::Regular }
-"GridText"      { $family = $t.TextFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
-"GridMono"      { $family = $t.MonoFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
-}
-if ($CustomSize -gt 0.0) {
-$size = [math]::Round($CustomSize * 4.0) / 4.0
-}
-$cacheKey = "$family|$([int]$style)|$size"
-if ($global:UltixFontCache.ContainsKey($cacheKey)) {
-return $global:UltixFontCache[$cacheKey]
-}
-if ($family -eq "Segoe UI Semibold" -and $style -eq [System.Drawing.FontStyle]::Regular) {
-try {
-$fontObj = New-Object System.Drawing.Font("Segoe UI Semibold", [float]$size, [System.Drawing.FontStyle]::Regular)
-} catch {
-$fontObj = New-Object System.Drawing.Font("Segoe UI", [float]$size, [System.Drawing.FontStyle]::Bold)
-}
-} else {
-$fontObj = New-Object System.Drawing.Font($family, [float]$size, $style)
-}
-$global:UltixFontCache[$cacheKey] = $fontObj
-return $fontObj
-}
-function Get-UltixFittedFont {
-param(
-[Parameter(Mandatory=$true)][System.Windows.Forms.Control]$Control,
-[string]$Role = ""
-)
-if ([string]::IsNullOrWhiteSpace($Role)) {
-$Role = if (-not [string]::IsNullOrWhiteSpace($Control.AccessibleName)) { $Control.AccessibleName } else { "MainButton" }
-}
-$baseFont = Get-UltixFont -Role $Role
-if (-not ($Control -is [System.Windows.Forms.Button]) -or [string]::IsNullOrWhiteSpace($Control.Text) -or $Role -eq "IconButton" -or $Control.Width -le 45) {
-return $baseFont
-}
-$maxWidth  = [math]::Max(20, $Control.Width - 22)
-$maxHeight = [math]::Max(12, $Control.Height - 8)
-$isTallMultiLine = ($Control.Height -ge 55)
-$curSize           = [double]$baseFont.SizeInPoints
-$minSingleLineSize = 8.0
-$minFallbackSize   = 7.25
-if ($isTallMultiLine) {
-while ($curSize -ge $minFallbackSize) {
-$candFont = Get-UltixFont -Role $Role -CustomSize $curSize
-$wordsFit = $true
-foreach ($word in ($Control.Text -split '\s+')) {
-if ([string]::IsNullOrEmpty($word)) { continue }
-$wSz = [System.Windows.Forms.TextRenderer]::MeasureText($word, $candFont, [System.Drawing.Size]::new(2000, 2000), [System.Windows.Forms.TextFormatFlags]::SingleLine)
-if ($wSz.Width -gt $maxWidth) {
-$wordsFit = $false
-break
-}
-}
-if ($wordsFit) {
-$wrapFlags = [System.Windows.Forms.TextFormatFlags]::WordBreak -bor [System.Windows.Forms.TextFormatFlags]::TextBoxControl
-$wrapSz = [System.Windows.Forms.TextRenderer]::MeasureText($Control.Text, $candFont, [System.Drawing.Size]::new($maxWidth, 2000), $wrapFlags)
-if ($wrapSz.Height -le ($Control.Height - 12)) {
-return $candFont
-}
-}
-$curSize = [math]::Round(($curSize - 0.25) * 4.0) / 4.0
-}
-return (Get-UltixFont -Role $Role -CustomSize $minFallbackSize)
-}
-while ($curSize -ge $minSingleLineSize) {
-$candFont = Get-UltixFont -Role $Role -CustomSize $curSize
-$sz = [System.Windows.Forms.TextRenderer]::MeasureText($Control.Text, $candFont, [System.Drawing.Size]::new(2000, 2000), [System.Windows.Forms.TextFormatFlags]::SingleLine)
-if ($sz.Width -le $maxWidth -and $sz.Height -le $maxHeight) {
-return $candFont
-}
-$curSize = [math]::Round(($curSize - 0.25) * 4.0) / 4.0
-}
-while ($curSize -ge $minFallbackSize) {
-$candFont = Get-UltixFont -Role $Role -CustomSize $curSize
-$wrapFlags = [System.Windows.Forms.TextFormatFlags]::WordBreak -bor [System.Windows.Forms.TextFormatFlags]::TextBoxControl
-$wrapSz = [System.Windows.Forms.TextRenderer]::MeasureText($Control.Text, $candFont, [System.Drawing.Size]::new($maxWidth, 2000), $wrapFlags)
-if ($wrapSz.Height -le ($Control.Height - 10)) {
-return $candFont
-}
-$curSize = [math]::Round(($curSize - 0.25) * 4.0) / 4.0
-}
-return (Get-UltixFont -Role $Role -CustomSize $minFallbackSize)
-}
-function Set-UltixFontScale {
-param([double]$Delta = 0.0)
-$cur = [double]$global:UltixTypography.ScaleOffset
-$newOffset = [math]::Max(-1.0, [math]::Min(1.5, [math]::Round(($cur + $Delta) * 2.0) / 2.0))
-$global:UltixTypography.ScaleOffset = $newOffset
-try {
-if (-not (Test-Path -LiteralPath "HKCU:\Software\WinUltix")) { New-Item -Path "HKCU:\Software\WinUltix" -Force | Out-Null }
-Set-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -Value ($newOffset.ToString([System.Globalization.CultureInfo]::InvariantCulture)) -Type String -Force -ErrorAction SilentlyContinue
-} catch { }
-if ($null -ne $global:form -and -not $global:form.IsDisposed) {
-$global:form.SuspendLayout()
-try {
-if ($null -ne $global:tabControl -and -not $global:tabControl.IsDisposed) {
-foreach ($tab in $global:tabControl.TabPages) {
-foreach ($c in $tab.Controls) {
-if (-not [string]::IsNullOrWhiteSpace($c.AccessibleName)) {
-$c.Font = Get-UltixFittedFont -Control $c -Role $c.AccessibleName
-}
-}
-}
-}
-if ($null -ne $global:btnFontDec -and -not $global:btnFontDec.IsDisposed) {
-$global:btnFontDec.Enabled = ($newOffset -gt -1.0)
-}
-if ($null -ne $global:btnFontInc -and -not $global:btnFontInc.IsDisposed) {
-$global:btnFontInc.Enabled = ($newOffset -lt 1.5)
-}
-} finally {
-$global:form.ResumeLayout($true)
-}
-}
-$sign = if ($newOffset -gt 0) { "+$newOffset" } else { "$newOffset" }
-Show-Description "UI Font Scale: $sign pt (Bounds: -1.0 pt Min to +1.5 pt Max | Main Buttons: $($global:UltixTypography.MainBtnSize + $newOffset) pt)."
-}
-function New-UltixButton {
-param(
-[Parameter(Mandatory=$true)][string]$Text,
-[Parameter(Mandatory=$true)][int]$X,
-[Parameter(Mandatory=$true)][int]$Y,
-[int]$Width = 370,
-[int]$Height = 40,
-[int[]]$RGB = @(55, 58, 64),
-[System.Drawing.Color]$ForeColor = [System.Drawing.Color]::White,
-[System.Drawing.Font]$Font = $null,
-[string]$Description = "",
-[scriptblock]$OnClick = $null,
-[System.Windows.Forms.Control]$Parent = $null
-)
-$btn = New-Object System.Windows.Forms.Button
-$btn.Text = $Text
-$btn.Location = New-Object System.Drawing.Point($X, $Y)
-$btn.Size = New-Object System.Drawing.Size($Width, $Height)
-$btn.BackColor = [System.Drawing.Color]::FromArgb(255, $RGB[0], $RGB[1], $RGB[2])
-$btn.ForeColor = $ForeColor
-$btn.FlatStyle = "Flat"
-$btn.UseMnemonic = $false
-if ($null -ne $Font) {
-$btn.Font = $Font
-} else {
-if ($Parent -is [System.Windows.Forms.Form]) {
-if ($Height -le 30) {
-$btn.AccessibleName = "ToolbarButton"
-} else {
-$btn.AccessibleName = "ModalAction"
-}
-} elseif ($Width -le 45) {
-$btn.AccessibleName = "IconButton"
-} elseif ($Width -le 245) {
-$btn.AccessibleName = "CompactButton"
-} else {
-$btn.AccessibleName = "MainButton"
-}
-$btn.Font = Get-UltixFittedFont -Control $btn -Role $btn.AccessibleName
-$btn.Add_TextChanged({
-if (-not [string]::IsNullOrWhiteSpace($this.AccessibleName)) {
-$this.Font = Get-UltixFittedFont -Control $this -Role $this.AccessibleName
-}
-})
-}
-if (-not [string]::IsNullOrWhiteSpace($Description)) {
-$btn.AccessibleDescription = $Description
-$btn.Add_MouseEnter({ Show-Description $this.AccessibleDescription })
-$btn.Add_MouseLeave({ Restore-Log })
-}
-if ($null -ne $OnClick) {
-$btn.Add_Click($OnClick)
-}
-if ($null -ne $Parent) {
-$Parent.Controls.Add($btn)
-}
-return $btn
-}
-function New-UltixActionRow {
-param(
-[Parameter(Mandatory=$true)][string]$Text,
-[Parameter(Mandatory=$true)][int]$Y,
-[int[]]$MainRGB = @(55, 58, 64),
-[int[]]$AuditRGB = @(72, 76, 82),
-[string]$Description = "",
-[string]$AuditDescription = "",
-[scriptblock]$OnClick = $null,
-[scriptblock]$OnAudit = $null,
-[System.Windows.Forms.Control]$Parent = $null
-)
-$btnMain = New-UltixButton -Text $Text -X 15 -Y $Y -Width 320 -Height 40 -RGB $MainRGB -Description $Description -OnClick $OnClick -Parent $Parent
-$btnAudit = New-UltixButton -Text "?" -X 345 -Y $Y -Width 40 -Height 40 -RGB $AuditRGB -Description $AuditDescription -OnClick $OnAudit -Parent $Parent
-return [PSCustomObject]@{
-MainButton  = $btnMain
-AuditButton = $btnAudit
-Controls    = [System.Windows.Forms.Control[]]@($btnMain, $btnAudit)
-}
 }
 function Invoke-AsyncTask {
 param(
@@ -4184,6 +3590,600 @@ if ($null -ne $PostExecuteScript) {
 Write-GUI " -> Operation cancelled.`n"
 }
 }.GetNewClosure())
+}
+function Write-GUI {
+param(
+[AllowEmptyString()][string]$Message,
+[switch]$DeferUpdate
+)
+if ($null -ne $global:infoBox -and -not $global:infoBox.IsDisposed) {
+if ($global:infoBox -is [System.Windows.Forms.RichTextBox]) {
+if ($Message -eq "") {
+$global:infoBox.AppendText("`r`n")
+if (-not $DeferUpdate) {
+$global:infoBox.ScrollToCaret()
+$global:infoBox.Update()
+}
+return
+}
+$msgColor = [System.Drawing.Color]::LightGray
+if ($Message -match '^\s*(===|---)') {
+$msgColor = [System.Drawing.Color]::Cyan
+} elseif ($Message -match '\[ERROR\]|\[\-\]|(?i)\bfailed\b|(?i)(?<!Windows\s|Hardware\s)\berror\b(?!\s+Reporting)') {
+$msgColor = [System.Drawing.Color]::IndianRed
+} elseif ($Message -match '\[!\]|(?i)\bWARNING\b|-> STATUS:') {
+$msgColor = [System.Drawing.Color]::Orange
+} elseif ($Message -match '\[OK\]|\[\+\]|\[ENABLED\]|(?i)\b(completed|online|restored|clean)\b') {
+$msgColor = [System.Drawing.Color]::LightGreen
+} elseif ($Message -match '\[\*\]|\[DISABLED\]|^\s*->') {
+$msgColor = [System.Drawing.Color]::LightSkyBlue
+}
+$global:infoBox.SelectionStart  = $global:infoBox.TextLength
+$global:infoBox.SelectionLength = 0
+$global:infoBox.SelectionColor  = [System.Drawing.Color]::FromArgb(255, 115, 115, 115)
+$global:infoBox.AppendText("`r`n[$(Get-Date -Format 'HH:mm:ss')] ")
+$global:infoBox.SelectionStart  = $global:infoBox.TextLength
+$global:infoBox.SelectionLength = 0
+$global:infoBox.SelectionColor  = $msgColor
+$global:infoBox.AppendText($Message)
+if (-not $DeferUpdate) {
+$global:infoBox.ScrollToCaret()
+$global:infoBox.Update()
+}
+} else {
+$line = if ($Message -eq "") { "`r`n" } else { "`r`n[$(Get-Date -Format 'HH:mm:ss')] $Message" }
+$global:infoBox.AppendText($line)
+if (-not $DeferUpdate) {
+$global:infoBox.Update()
+}
+}
+} else {
+Write-Host $Message -ForegroundColor Cyan
+}
+}
+function Write-UltixSystemBanner {
+param(
+[string]$StatusMessage = "Ready for deployment. Modular architecture loaded successfully.",
+[switch]$ShowQuickGuide
+)
+if ($null -eq $global:infoBox -or $global:infoBox.IsDisposed) { return }
+$ntCur = Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "ProductName", "DisplayVersion", "ReleaseId", "CurrentBuild", "UBR" -ErrorAction SilentlyContinue
+$prodName = if ($null -ne $ntCur -and $ntCur.ProductName) { [string]$ntCur.ProductName } else { "Windows OS" }
+$buildNum = if ($null -ne $ntCur -and $ntCur.CurrentBuild) { [int]$ntCur.CurrentBuild } else { [Environment]::OSVersion.Version.Build }
+if ($buildNum -ge 22000 -and $prodName -match 'Windows 10') {
+$prodName = $prodName -replace 'Windows 10', 'Windows 11'
+}
+$dispVer = if ($null -ne $ntCur -and $ntCur.DisplayVersion) { [string]$ntCur.DisplayVersion } elseif ($null -ne $ntCur -and $ntCur.ReleaseId) { [string]$ntCur.ReleaseId } else { "" }
+$ubr     = if ($null -ne $ntCur -and $null -ne $ntCur.UBR) { ".$($ntCur.UBR)" } else { "" }
+$osStr   = "$prodName $(if($dispVer){"$dispVer "})(Build $buildNum$ubr)"
+$biosProps = Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\BIOS" -Name "BaseBoardProduct" -ErrorAction SilentlyContinue
+$boardStr  = if ($null -ne $biosProps -and -not [string]::IsNullOrWhiteSpace($biosProps.BaseBoardProduct)) { " | Board: $($biosProps.BaseBoardProduct.Trim())" } else { "" }
+$cpuName = (Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\CentralProcessor\0" -Name "ProcessorNameString" -ErrorAction SilentlyContinue).ProcessorNameString
+if ([string]::IsNullOrWhiteSpace($cpuName)) { $cpuName = "Unknown CPU" } else { $cpuName = $cpuName.Trim() }
+$physCores = if (Get-Command Get-UltixPhysicalCoreMasks -ErrorAction SilentlyContinue) { (Get-UltixPhysicalCoreMasks).Count } else { [Environment]::ProcessorCount }
+$logCores  = [Environment]::ProcessorCount
+$topoLabel = if (Get-Command Get-CPUTopologyProfile -ErrorAction SilentlyContinue) { (Get-CPUTopologyProfile).Label } else { "Standard" }
+$l3Str  = ""
+$l3List = @([WinUltix.CpuTopology]::GetL3Caches())
+if ($l3List.Count -gt 0) {
+[uint64]$totalL3Bytes = 0
+foreach ($c in $l3List) { $totalL3Bytes += [uint64]$c.SizeBytes }
+$totalL3MB = [math]::Round($totalL3Bytes / 1MB, 0)
+if ($l3List.Count -gt 1) {
+$domParts = @($l3List | Sort-Object SizeBytes -Descending | ForEach-Object { "$([math]::Round($_.SizeBytes / 1MB, 0))" }) -join "+"
+$l3Str = " | L3: $totalL3MB MB ($domParts MB)"
+} elseif ($totalL3MB -gt 0) {
+$l3Str = " | L3: $totalL3MB MB"
+}
+}
+$rawRamKB = [uint64][WinUltix.NativeMethods]::GetTotalPhysicalMemoryKB()
+$ramStr   = [WinUltix.SmbiosRamInfo]::GetRamSummary($rawRamKB)
+$activeMt = if ($ramStr -match '@\s*(\d+)\s*MT/s') { [int]$matches[1] } else { 0 }
+$specMt = 0
+$specCl = 0
+if ($ramStr -match '(?i)(?:^|[^0-9])([2-9]\d00)[A-Z0-9]{0,5}?(?:CL|[CJZL])(\d{2})(?:[^0-9]|$)') {
+$specMt = [int]$matches[1]
+$specCl = [int]$matches[2]
+}
+elseif ($ramStr -match '(?i)(?:KF[45]|G)(\d{2,3})C(\d{2})\b') {
+$rawSpd = [int]$matches[1]
+$specMt = if ($rawSpd -lt 100) { $rawSpd * 100 } else { $rawSpd * 10 }
+$specCl = [int]$matches[2]
+}
+elseif ($ramStr -match '(?i)\bCL(\d{2})\b') {
+$specCl = [int]$matches[1]
+}
+if ($specMt -gt 0 -and $specCl -gt 0) {
+if ($activeMt -gt 0 -and [math]::Abs($activeMt - $specMt) -le 200) {
+$ramStr = $ramStr -replace ' MT/s ', " MT/s CL$specCl "
+} elseif ($activeMt -gt 0 -and $activeMt -lt ($specMt - 200)) {
+$ramStr = $ramStr -replace ' MT/s ', " MT/s [XMP/EXPO Off - Spec: $specMt CL$specCl] "
+}
+} elseif ($specCl -gt 0) {
+$ramStr = $ramStr -replace ' MT/s ', " MT/s CL$specCl "
+}
+$gpuEntries = [System.Collections.Generic.List[PSCustomObject]]::new()
+$pciRoot    = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
+$classRoot  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
+if ($null -ne $pciRoot -and $null -ne $classRoot) {
+try {
+foreach ($venName in $pciRoot.GetSubKeyNames()) {
+$venKey = $pciRoot.OpenSubKey($venName, $false)
+if ($null -eq $venKey) { continue }
+try {
+foreach ($instName in $venKey.GetSubKeyNames()) {
+$instKey = $venKey.OpenSubKey($instName, $false)
+if ($null -eq $instKey) { continue }
+try {
+$clsName = [string]$instKey.GetValue("Class", "")
+$clsGuid = [string]$instKey.GetValue("ClassGUID", "")
+$drvRel  = [string]$instKey.GetValue("Driver", "")
+$svcName = [string]$instKey.GetValue("Service", "")
+$isDisplay = (
+$clsName -match '^(?i)Display$' -or
+$clsGuid -match '(?i)4d36e968-e325-11ce-bfc1-08002be10318' -or
+$drvRel  -match '(?i)4d36e968-e325-11ce-bfc1-08002be10318' -or
+$svcName -match '^(?i)(nvlddmkm|amdkmdag|amdwddmg|igfx|igfxn)$'
+)
+if (-not $isDisplay) { continue }
+$instanceId = "PCI\$venName\$instName"
+if ([WinUltix.PnpTree]::GetDeviceConfigStatus($instanceId) -ne 0) { continue }
+$rawGpuName = [string]$instKey.GetValue("FriendlyName", "")
+if ([string]::IsNullOrWhiteSpace($rawGpuName)) { $rawGpuName = [string]$instKey.GetValue("DeviceDesc", "") }
+$gpuName = Format-UltixDeviceName -RawName $rawGpuName
+[uint64]$vramBytes = 0
+$drvVer = ""
+if (-not [string]::IsNullOrWhiteSpace($drvRel)) {
+$drvKey = $classRoot.OpenSubKey($drvRel, $false)
+if ($null -ne $drvKey) {
+try {
+$descVal = [string]$drvKey.GetValue("DriverDesc", "")
+if (-not [string]::IsNullOrWhiteSpace($descVal)) { $gpuName = $descVal.Trim() }
+$drvVer  = [string]$drvKey.GetValue("DriverVersion", "")
+foreach ($qwProp in @("HardwareInformation.qwMemorySize", "Settings\HardwareInformation.qwMemorySize")) {
+$rawQw = $drvKey.GetValue($qwProp, $null)
+if ($null -ne $rawQw) {
+if ($rawQw -is [long] -or $rawQw -is [uint64] -or $rawQw -is [int]) {
+if ([int64]$rawQw -gt 0) { $vramBytes = [uint64]$rawQw; break }
+} elseif ($rawQw -is [byte[]] -and $rawQw.Length -ge 8) {
+$vramBytes = [BitConverter]::ToUInt64($rawQw, 0)
+if ($vramBytes -gt 0) { break }
+}
+}
+}
+if ($vramBytes -eq 0) {
+$rawMem = $drvKey.GetValue("HardwareInformation.MemorySize", $null)
+if ($null -ne $rawMem) {
+if ($rawMem -is [int] -or $rawMem -is [long]) {
+$vramBytes = [uint64][BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$rawMem), 0)
+} elseif ($rawMem -is [byte[]] -and $rawMem.Length -ge 4) {
+$vramBytes = [uint64][BitConverter]::ToUInt32($rawMem, 0)
+}
+}
+}
+} finally {
+$drvKey.Dispose()
+}
+}
+}
+if ([string]::IsNullOrWhiteSpace($gpuName)) { $gpuName = "PCI Display Adapter" }
+$vramStr = if ($vramBytes -ge 1073741824) {
+"$([math]::Round($vramBytes / 1GB, 1)) GB VRAM"
+} elseif ($vramBytes -gt 0) {
+"$([math]::Round($vramBytes / 1MB, 0)) MB VRAM"
+} else {
+"Shared VRAM"
+}
+$drvFormatted = $drvVer
+if (($svcName -eq "nvlddmkm" -or $gpuName -match '(?i)(NVIDIA|GeForce|RTX|GTX|Quadro)') -and $drvVer -match '^\d+\.\d+\.\d*(\d)\.(\d{2})(\d{2})$') {
+$drvFormatted = "$($matches[1])$($matches[2]).$($matches[3])"
+}
+$pcieLink = [WinUltix.PnpTree]::GetPcieLinkInfo($instanceId)
+$pcieStr  = if (-not [string]::IsNullOrWhiteSpace($pcieLink))      { " | $pcieLink" } else { "" }
+$verStr   = if (-not [string]::IsNullOrWhiteSpace($drvFormatted))  { " | Drv: $drvFormatted" } else { "" }
+$gpuEntries.Add([PSCustomObject]@{
+VramBytes = $vramBytes
+Text      = "$gpuName ($vramStr$pcieStr$verStr)"
+})
+} finally {
+$instKey.Dispose()
+}
+}
+} finally {
+$venKey.Dispose()
+}
+}
+} finally {
+$pciRoot.Dispose()
+$classRoot.Dispose()
+}
+}
+$gpuStr = if ($gpuEntries.Count -gt 0) {
+@($gpuEntries | Sort-Object VramBytes -Descending | Select-Object -ExpandProperty Text) -join " + "
+} else {
+"Standard Display Adapter"
+}
+$global:infoBox.SelectionColor = [System.Drawing.Color]::Cyan
+$global:infoBox.AppendText("--- WINULTIX $Global:AppVersion ---`r`n")
+$global:infoBox.SelectionColor = [System.Drawing.Color]::FromArgb(255, 165, 175, 185)
+$global:infoBox.AppendText("[SYS] OS  : $osStr$boardStr`r`n")
+$global:infoBox.AppendText("[CPU] PRC : $cpuName ($($physCores)C/$($logCores)T | $topoLabel$l3Str)`r`n")
+$global:infoBox.AppendText("[RAM] MEM : $ramStr`r`n")
+$global:infoBox.AppendText("[GPU] GFX : $gpuStr`r`n`r`n")
+if (-not [string]::IsNullOrWhiteSpace($StatusMessage)) {
+$global:infoBox.SelectionColor = [System.Drawing.Color]::LightGreen
+$global:infoBox.AppendText("$StatusMessage`r`n")
+}
+if ($null -ne $global:UltixRebootReasons -and $global:UltixRebootReasons.Count -gt 0) {
+$global:infoBox.SelectionColor = [System.Drawing.Color]::Orange
+$global:infoBox.AppendText("[*] Reboot Recommended to finalize: $(@($global:UltixRebootReasons) -join ', ')`r`n")
+}
+if ($ShowQuickGuide.IsPresent) {
+$cHead = [System.Drawing.Color]::Cyan
+$cKey  = [System.Drawing.Color]::LightSkyBlue
+$cText = [System.Drawing.Color]::FromArgb(255, 195, 200, 208)
+$appendSeg = {
+param([string]$Text, [System.Drawing.Color]$Color)
+$global:infoBox.SelectionStart  = $global:infoBox.TextLength
+$global:infoBox.SelectionLength = 0
+$global:infoBox.SelectionColor  = $Color
+$global:infoBox.AppendText($Text)
+}
+& $appendSeg "`r`n--- QUICK START (ZERO BLACK BOXES) ---`r`n" $cHead
+& $appendSeg "  * Checklists     : " $cKey
+& $appendSeg "Cleanup, Debloat, Tweaks, Services & Security ask before changing.`r`n" $cText
+& $appendSeg "  * [ ? ] Buttons  : " $cKey
+& $appendSeg "Read-only audit printed directly into this log (zero OS changes).`r`n" $cText
+& $appendSeg "  * [ OPTIONAL ]   : " ([System.Drawing.Color]::Gold)
+& $appendSeg "Opt-In items stay unchecked (Camera, Mic, Printer, Xbox, VBS, USB).`r`n" $cText
+& $appendSeg "  * 1-Click Revert : " ([System.Drawing.Color]::LightGreen)
+& $appendSeg "Tweaks, Services, Security & Hardware support symmetric rollback.`r`n" $cText
+& $appendSeg "  * [ Expert: ON ] : " ([System.Drawing.Color]::Orange)
+& $appendSeg "Live Win32 console showing exact commands, reg writes & exit codes.`r`n`r`n" $cText
+& $appendSeg "  Button Colors    : " $cKey
+& $appendSeg "Slate" ([System.Drawing.Color]::Silver)
+& $appendSeg " = Standard | " $cText
+& $appendSeg "Blue" ([System.Drawing.Color]::LightSkyBlue)
+& $appendSeg " = Inspector / Read-Only | " $cText
+& $appendSeg "Red" ([System.Drawing.Color]::IndianRed)
+& $appendSeg " = Aggressive`r`n" $cText
+& $appendSeg "  Typical Order    : " $cKey
+& $appendSeg "Debloat -> Tweaks -> Services -> Security -> Hardware (Scan First)`r`n" $cText
+$global:infoBox.SelectionStart  = $global:infoBox.TextLength
+$global:infoBox.SelectionLength = 0
+$global:infoBox.SelectionColor  = [System.Drawing.Color]::LightGray
+}
+}
+function Show-Description {
+param([string]$Desc)
+if ($null -ne $global:descBox -and -not $global:descBox.IsDisposed) {
+$global:descBox.Text = $Desc -replace "(?<!`r)`n", "`r`n"
+}
+}
+$global:UltixTabDescriptions = @{
+"Cleanup"   = "[CLEANUP] Disk, cache & orphan hygiene (WU, Temp, Browsers, Shaders, DriverStore, MSI).`r`nEvery tool scans first and opens a checklist or grid so you review items before removal.`r`nHover any button for details, or click [?] for a read-only audit into the log below."
+"Debloat"   = "[DEBLOAT] OneDrive removal, 68 UWP/AI targets (Recall/Copilot), FOD & Appx GC.`r`nCore OS/Store/Xbox runtimes are protected; daily apps (Photos/Camera/Xbox) are Opt-In.`r`nBottom grids are manual inspectors for targeted review only (do not Select All)."
+"Tweaks"    = "[TWEAKS] Taskbar, Start Menu, Explorer, Power/Display, Raw Mouse & Gaming Registry.`r`nEvery category supports read-only [?] audits and 1-click Symmetric Revert to defaults.`r`nHover any button for details before opening its interactive checklist."
+"Services"  = "[SERVICES] Reversible Office (12) & Gaming (60) profiles, Telemetry Tasks & 3 managers.`r`nCritical OS services are locked in Red; Printer, Camera, RDP & Xbox are Opt-In.`r`nUse the bottom grids for targeted manual control of services, tasks & startup items."
+"Security"  = "[SECURITY] Privacy/AppPrivacy, UEFI WPBT block, 4-Layer USB Guard, SRP+IFEO & DoH DNS.`r`nAll policy locks support 1-click Revert; restrictive USB & device locks are Opt-In.`r`nBottom buttons launch classic Win32 Control Panel & MMC tools directly."
+"Integrity" = "[INTEGRITY] OS recovery (ChkDisk/DISM/SFC, WinSxS, WMI, WU, Network, Spooler, Store).`r`nRun [?] health audits first (read-only); heavy/disruptive repairs prompt before running.`r`nHover any button to inspect exact recovery actions before launching."
+"Hardware"  = "[HARDWARE] Low-level latency cockpit. Read-only diagnostics: USB Map, WHEA & Live DPC.`r`nTuners (Affinity, CPPC, Quantum, MSI/IRQ, Timer, NVMe, NDIS) include backup & restore.`r`nHover any button to check whether changes apply live or require a reboot."
+}
+function Restore-Log {
+if ($null -ne $global:descBox -and -not $global:descBox.IsDisposed) {
+$tabKey = if ($null -ne $global:tabControl -and -not $global:tabControl.IsDisposed -and $null -ne $global:tabControl.SelectedTab) {
+[string]$global:tabControl.SelectedTab.Text
+} else {
+""
+}
+if (-not [string]::IsNullOrWhiteSpace($tabKey) -and $global:UltixTabDescriptions.ContainsKey($tabKey)) {
+$global:descBox.Text = $global:UltixTabDescriptions[$tabKey]
+} else {
+$global:descBox.Text = "Hover over any button to see operation details."
+}
+}
+}
+function Update-Progress {
+param([int]$Percent)
+if ($null -ne $global:progBar -and -not $global:progBar.IsDisposed) {
+$clamped = [math]::Max(0, [math]::Min(100, $Percent))
+$global:progBar.Value = $clamped
+$global:progBar.Invalidate()
+$global:progBar.Update()
+}
+}
+$global:UltixRebootReasons = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+function Set-UltixRebootRequired {
+param([string]$Reason = "Pending Changes")
+if ($null -eq $global:UltixRebootReasons) {
+$global:UltixRebootReasons = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+}
+$cleanReason = if ([string]::IsNullOrWhiteSpace($Reason)) { "Pending Changes" } else { $Reason.Trim() }
+[void]$global:UltixRebootReasons.Add($cleanReason)
+if ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired) {
+$baseTitle = "WinUltix - Ultimate System Toolkit $Global:AppVersion"
+$tag = if ($global:UltixRebootReasons.Count -le 3) {
+"  [Reboot Recommended: $(@($global:UltixRebootReasons) -join ', ')]"
+} else {
+"  [Reboot Recommended ($($global:UltixRebootReasons.Count) subsystems)]"
+}
+$global:form.Text = "$baseTitle$tag"
+}
+}
+function Update-DNSLabel {
+if ($null -eq $global:lblCurrentDNS -or $global:lblCurrentDNS.IsDisposed) { return }
+try {
+$activeNic = @(Get-UltixActiveNetworkAdapters) | Select-Object -First 1
+if ($null -eq $activeNic) {
+$global:lblCurrentDNS.Text = "Current DNS: No active internet route"
+$global:lblCurrentDNS.AccessibleDescription = "No active network adapter with a default gateway was detected."
+$global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::DarkGray
+return
+}
+if ([string]::IsNullOrWhiteSpace($activeNic.StaticNameServer)) {
+$dhcpIp = if (-not [string]::IsNullOrWhiteSpace($activeNic.PrimaryV4)) { $activeNic.PrimaryV4 } else { "Auto" }
+$global:lblCurrentDNS.Text = "Current DNS: Default (DHCP)`r`nActive IP  : $dhcpIp [$($activeNic.InterfaceAlias)]"
+$global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] Adapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nMode: Automatic DHCP | IPv4: $(($activeNic.DnsV4 -join ', '))`r`nIPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
+$global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
+return
+}
+$shortProv  = ($activeNic.ProviderName -replace '\s*\([^)]*\)$', '')
+$stackBadge = if (-not [string]::IsNullOrWhiteSpace($activeNic.StaticNameServerV6)) { "IPv4+v6" } else { "IPv4" }
+$dohShort   = if ($activeNic.IsDohActive) { "[DoH]" } else { "[Plain]" }
+$dohFull    = if ($activeNic.IsDohActive) { "Native DoH Encrypted" } else { "Plaintext UDP/53" }
+$global:lblCurrentDNS.Text = "Current DNS: $shortProv $dohShort`r`nActive IP  : $($activeNic.PrimaryV4) ($stackBadge)"
+$global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] $($activeNic.ProviderName) | $dohFull`r`nAdapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nIPv4: $(($activeNic.DnsV4 -join ', ')) | IPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
+$global:lblCurrentDNS.ForeColor = if ($activeNic.IsDohActive) { [System.Drawing.Color]::LightGreen } else { [System.Drawing.Color]::LightSkyBlue }
+} catch {
+$global:lblCurrentDNS.Text = "Current DNS: Unknown"
+}
+}
+$global:UltixColors = @{
+Standard  = @(55, 58, 64)
+Inspector = @(45, 85, 125)
+Danger    = @(135, 50, 50)
+Audit     = @(72, 76, 82)
+Add       = @(45, 95, 60)
+TabBg     = [System.Drawing.Color]::FromArgb(255, 40, 40, 42)
+}
+$global:UltixTypography = @{
+UiFamily        = "Segoe UI Semibold"
+TextFamily      = "Segoe UI"
+MonoFamily      = "Consolas"
+ScaleOffset     = 0.0
+TabHeaderSize   = 9.0
+FooterBtnSize   = 9.25
+MainBtnSize     = 9.75
+CompactBtnSize  = 9.25
+ToolbarBtnSize  = 9.5
+ModalActionSize = 9.75
+SectionHdrSize  = 9.5
+ModalDescSize   = 10.5
+GridTextSize    = 10.25
+}
+$global:UltixFontCache = @{}
+try {
+$savedScale = (Get-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -ErrorAction SilentlyContinue).FontScaleOffset
+if ($null -ne $savedScale) {
+$parsedScale = [double]::Parse([string]$savedScale, [System.Globalization.CultureInfo]::InvariantCulture)
+$global:UltixTypography.ScaleOffset = [math]::Max(-1.0, [math]::Min(1.5, [math]::Round($parsedScale * 2.0) / 2.0))
+}
+} catch { }
+function Get-UltixFont {
+param(
+[ValidateSet("TabHeader", "MainButton", "CompactButton", "IconButton", "FooterButton", "ToolbarButton", "ModalAction", "SectionHeader", "ModalDesc", "GridText", "GridMono")]
+[string]$Role = "MainButton",
+[double]$CustomSize = 0.0
+)
+$t = $global:UltixTypography
+$offset     = [double]$t.ScaleOffset
+$halfOffset = [math]::Round(($offset * 0.5) * 4.0) / 4.0
+$family = $t.UiFamily
+$size   = 9.5
+$style  = [System.Drawing.FontStyle]::Regular
+switch ($Role) {
+"TabHeader"     { $family = $t.UiFamily;   $size = $t.TabHeaderSize;                                     $style = [System.Drawing.FontStyle]::Regular }
+"FooterButton"  { $family = $t.UiFamily;   $size = $t.FooterBtnSize;                                     $style = [System.Drawing.FontStyle]::Regular }
+"MainButton"    { $family = $t.UiFamily;   $size = $t.MainBtnSize + $offset;                             $style = [System.Drawing.FontStyle]::Regular }
+"CompactButton" { $family = $t.UiFamily;   $size = [math]::Min(9.75, $t.CompactBtnSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Regular }
+"IconButton"    { $family = $t.TextFamily; $size = 10.0 + $halfOffset;                                   $style = [System.Drawing.FontStyle]::Bold    }
+"ToolbarButton" { $family = $t.UiFamily;   $size = [math]::Min(10.0, $t.ToolbarBtnSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Regular }
+"ModalAction"   { $family = $t.TextFamily; $size = [math]::Min(10.25, $t.ModalActionSize + $halfOffset); $style = [System.Drawing.FontStyle]::Bold    }
+"SectionHeader" { $family = $t.TextFamily; $size = [math]::Min(10.0, $t.SectionHdrSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Bold    }
+"ModalDesc"     { $family = $t.TextFamily; $size = [math]::Min(11.0, $t.ModalDescSize + $halfOffset);    $style = [System.Drawing.FontStyle]::Regular }
+"GridText"      { $family = $t.TextFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
+"GridMono"      { $family = $t.MonoFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
+}
+if ($CustomSize -gt 0.0) {
+$size = [math]::Round($CustomSize * 4.0) / 4.0
+}
+$cacheKey = "$family|$([int]$style)|$size"
+if ($global:UltixFontCache.ContainsKey($cacheKey)) {
+return $global:UltixFontCache[$cacheKey]
+}
+if ($family -eq "Segoe UI Semibold" -and $style -eq [System.Drawing.FontStyle]::Regular) {
+try {
+$fontObj = New-Object System.Drawing.Font("Segoe UI Semibold", [float]$size, [System.Drawing.FontStyle]::Regular)
+} catch {
+$fontObj = New-Object System.Drawing.Font("Segoe UI", [float]$size, [System.Drawing.FontStyle]::Bold)
+}
+} else {
+$fontObj = New-Object System.Drawing.Font($family, [float]$size, $style)
+}
+$global:UltixFontCache[$cacheKey] = $fontObj
+return $fontObj
+}
+function Get-UltixFittedFont {
+param(
+[Parameter(Mandatory=$true)][System.Windows.Forms.Control]$Control,
+[string]$Role = ""
+)
+if ([string]::IsNullOrWhiteSpace($Role)) {
+$Role = if (-not [string]::IsNullOrWhiteSpace($Control.AccessibleName)) { $Control.AccessibleName } else { "MainButton" }
+}
+$baseFont = Get-UltixFont -Role $Role
+if (-not ($Control -is [System.Windows.Forms.Button]) -or [string]::IsNullOrWhiteSpace($Control.Text) -or $Role -eq "IconButton" -or $Control.Width -le 45) {
+return $baseFont
+}
+$maxWidth  = [math]::Max(20, $Control.Width - 22)
+$maxHeight = [math]::Max(12, $Control.Height - 8)
+$isTallMultiLine = ($Control.Height -ge 55)
+$curSize           = [double]$baseFont.SizeInPoints
+$minSingleLineSize = 8.0
+$minFallbackSize   = 7.25
+if ($isTallMultiLine) {
+while ($curSize -ge $minFallbackSize) {
+$candFont = Get-UltixFont -Role $Role -CustomSize $curSize
+$wordsFit = $true
+foreach ($word in ($Control.Text -split '\s+')) {
+if ([string]::IsNullOrEmpty($word)) { continue }
+$wSz = [System.Windows.Forms.TextRenderer]::MeasureText($word, $candFont, [System.Drawing.Size]::new(2000, 2000), [System.Windows.Forms.TextFormatFlags]::SingleLine)
+if ($wSz.Width -gt $maxWidth) {
+$wordsFit = $false
+break
+}
+}
+if ($wordsFit) {
+$wrapFlags = [System.Windows.Forms.TextFormatFlags]::WordBreak -bor [System.Windows.Forms.TextFormatFlags]::TextBoxControl
+$wrapSz = [System.Windows.Forms.TextRenderer]::MeasureText($Control.Text, $candFont, [System.Drawing.Size]::new($maxWidth, 2000), $wrapFlags)
+if ($wrapSz.Height -le ($Control.Height - 12)) {
+return $candFont
+}
+}
+$curSize = [math]::Round(($curSize - 0.25) * 4.0) / 4.0
+}
+return (Get-UltixFont -Role $Role -CustomSize $minFallbackSize)
+}
+while ($curSize -ge $minSingleLineSize) {
+$candFont = Get-UltixFont -Role $Role -CustomSize $curSize
+$sz = [System.Windows.Forms.TextRenderer]::MeasureText($Control.Text, $candFont, [System.Drawing.Size]::new(2000, 2000), [System.Windows.Forms.TextFormatFlags]::SingleLine)
+if ($sz.Width -le $maxWidth -and $sz.Height -le $maxHeight) {
+return $candFont
+}
+$curSize = [math]::Round(($curSize - 0.25) * 4.0) / 4.0
+}
+while ($curSize -ge $minFallbackSize) {
+$candFont = Get-UltixFont -Role $Role -CustomSize $curSize
+$wrapFlags = [System.Windows.Forms.TextFormatFlags]::WordBreak -bor [System.Windows.Forms.TextFormatFlags]::TextBoxControl
+$wrapSz = [System.Windows.Forms.TextRenderer]::MeasureText($Control.Text, $candFont, [System.Drawing.Size]::new($maxWidth, 2000), $wrapFlags)
+if ($wrapSz.Height -le ($Control.Height - 10)) {
+return $candFont
+}
+$curSize = [math]::Round(($curSize - 0.25) * 4.0) / 4.0
+}
+return (Get-UltixFont -Role $Role -CustomSize $minFallbackSize)
+}
+function Set-UltixFontScale {
+param([double]$Delta = 0.0)
+$cur = [double]$global:UltixTypography.ScaleOffset
+$newOffset = [math]::Max(-1.0, [math]::Min(1.5, [math]::Round(($cur + $Delta) * 2.0) / 2.0))
+$global:UltixTypography.ScaleOffset = $newOffset
+try {
+if (-not (Test-Path -LiteralPath "HKCU:\Software\WinUltix")) { New-Item -Path "HKCU:\Software\WinUltix" -Force | Out-Null }
+Set-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -Value ($newOffset.ToString([System.Globalization.CultureInfo]::InvariantCulture)) -Type String -Force -ErrorAction SilentlyContinue
+} catch { }
+if ($null -ne $global:form -and -not $global:form.IsDisposed) {
+$global:form.SuspendLayout()
+try {
+if ($null -ne $global:tabControl -and -not $global:tabControl.IsDisposed) {
+foreach ($tab in $global:tabControl.TabPages) {
+foreach ($c in $tab.Controls) {
+if (-not [string]::IsNullOrWhiteSpace($c.AccessibleName)) {
+$c.Font = Get-UltixFittedFont -Control $c -Role $c.AccessibleName
+}
+}
+}
+}
+if ($null -ne $global:btnFontDec -and -not $global:btnFontDec.IsDisposed) {
+$global:btnFontDec.Enabled = ($newOffset -gt -1.0)
+}
+if ($null -ne $global:btnFontInc -and -not $global:btnFontInc.IsDisposed) {
+$global:btnFontInc.Enabled = ($newOffset -lt 1.5)
+}
+} finally {
+$global:form.ResumeLayout($true)
+}
+}
+$sign = if ($newOffset -gt 0) { "+$newOffset" } else { "$newOffset" }
+Show-Description "UI Font Scale: $sign pt (Bounds: -1.0 pt Min to +1.5 pt Max | Main Buttons: $($global:UltixTypography.MainBtnSize + $newOffset) pt)."
+}
+function New-UltixButton {
+param(
+[Parameter(Mandatory=$true)][string]$Text,
+[Parameter(Mandatory=$true)][int]$X,
+[Parameter(Mandatory=$true)][int]$Y,
+[int]$Width = 370,
+[int]$Height = 40,
+[int[]]$RGB = @(55, 58, 64),
+[System.Drawing.Color]$ForeColor = [System.Drawing.Color]::White,
+[System.Drawing.Font]$Font = $null,
+[string]$Description = "",
+[scriptblock]$OnClick = $null,
+[System.Windows.Forms.Control]$Parent = $null
+)
+$btn = New-Object System.Windows.Forms.Button
+$btn.Text = $Text
+$btn.Location = New-Object System.Drawing.Point($X, $Y)
+$btn.Size = New-Object System.Drawing.Size($Width, $Height)
+$btn.BackColor = [System.Drawing.Color]::FromArgb(255, $RGB[0], $RGB[1], $RGB[2])
+$btn.ForeColor = $ForeColor
+$btn.FlatStyle = "Flat"
+$btn.UseMnemonic = $false
+if ($null -ne $Font) {
+$btn.Font = $Font
+} else {
+if ($Parent -is [System.Windows.Forms.Form]) {
+if ($Height -le 30) {
+$btn.AccessibleName = "ToolbarButton"
+} else {
+$btn.AccessibleName = "ModalAction"
+}
+} elseif ($Width -le 45) {
+$btn.AccessibleName = "IconButton"
+} elseif ($Width -le 245) {
+$btn.AccessibleName = "CompactButton"
+} else {
+$btn.AccessibleName = "MainButton"
+}
+$btn.Font = Get-UltixFittedFont -Control $btn -Role $btn.AccessibleName
+$btn.Add_TextChanged({
+if (-not [string]::IsNullOrWhiteSpace($this.AccessibleName)) {
+$this.Font = Get-UltixFittedFont -Control $this -Role $this.AccessibleName
+}
+})
+}
+if (-not [string]::IsNullOrWhiteSpace($Description)) {
+$btn.AccessibleDescription = $Description
+$btn.Add_MouseEnter({ Show-Description $this.AccessibleDescription })
+$btn.Add_MouseLeave({ Restore-Log })
+}
+if ($null -ne $OnClick) {
+$btn.Add_Click($OnClick)
+}
+if ($null -ne $Parent) {
+$Parent.Controls.Add($btn)
+}
+return $btn
+}
+function New-UltixActionRow {
+param(
+[Parameter(Mandatory=$true)][string]$Text,
+[Parameter(Mandatory=$true)][int]$Y,
+[int[]]$MainRGB = @(55, 58, 64),
+[int[]]$AuditRGB = @(72, 76, 82),
+[string]$Description = "",
+[string]$AuditDescription = "",
+[scriptblock]$OnClick = $null,
+[scriptblock]$OnAudit = $null,
+[System.Windows.Forms.Control]$Parent = $null
+)
+$btnMain = New-UltixButton -Text $Text -X 15 -Y $Y -Width 320 -Height 40 -RGB $MainRGB -Description $Description -OnClick $OnClick -Parent $Parent
+$btnAudit = New-UltixButton -Text "?" -X 345 -Y $Y -Width 40 -Height 40 -RGB $AuditRGB -Description $AuditDescription -OnClick $OnAudit -Parent $Parent
+return [PSCustomObject]@{
+MainButton  = $btnMain
+AuditButton = $btnAudit
+Controls    = [System.Windows.Forms.Control[]]@($btnMain, $btnAudit)
+}
 }
 function Show-ActionModal {
 param (
