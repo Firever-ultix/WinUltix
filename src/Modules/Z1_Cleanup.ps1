@@ -37,7 +37,7 @@ function Get-CleanupState {
             Path          = "$env:windir\Logs\WindowsUpdate"
             Paths         = @("$env:windir\Logs\WindowsUpdate")
             Type          = "Files"
-            ServiceGroup  = "None"
+            ServiceGroup  = "WU"
         })
         $rules.Add(@{
             UIDisplayName = "CBS Servicing Logs (Logs\CBS)"
@@ -455,186 +455,199 @@ function Invoke-InteractiveCleanup {
         $totalLockedItems = 0
         $totalWarnings    = 0
 
-        foreach ($item in $Items) {
-            $current++
-            if ($null -ne $UltixSync) {
-                $UltixSync.Progress = [int](($current / $total) * 100)
+        # Pre-scan selected items to batch service stops once per cleanup run (eliminates per-item stop/start thrashing)
+        $servicesToManage = [System.Collections.Generic.List[string]]::new()
+        $seenSvcNames     = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $needCbsTiKill    = $false
+
+        foreach ($preItem in $Items) {
+            $preRule = $preItem.ActionData
+            if ($null -eq $preRule -or $preRule.Type -ne "Files") { continue }
+
+            $grp = if ($preRule.ContainsKey("ServiceGroup")) {
+                [string]$preRule.ServiceGroup
+            } elseif ($preRule.UIDisplayName -match "Windows Update|Delivery Optimization") {
+                "WU"
+            } else {
+                "None"
             }
 
-            $rule = $item.ActionData
-            if ($null -ne $UltixSync) {
-                $UltixSync.Logs.Enqueue(" -> Purging: $($rule.UIDisplayName)...")
+            if ($grp -eq "WU") {
+                foreach ($sn in @("dosvc", "bits", "wuauserv")) {
+                    if ($seenSvcNames.Add($sn)) { $servicesToManage.Add($sn) }
+                }
+            } elseif ($grp -eq "CBS") {
+                if ($seenSvcNames.Add("TrustedInstaller")) { $servicesToManage.Add("TrustedInstaller") }
+                $needCbsTiKill = $true
             }
+        }
 
-            try {
-                if ($rule.Type -eq "EventLogs") {
-                    $channels = @(& wevtutil.exe el 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-                    $elExit   = $LASTEXITCODE
-                    $totalCh  = $channels.Count
+        $stoppedServices = [System.Collections.Generic.List[string]]::new()
 
-                    if ($elExit -ne 0 -or $totalCh -eq 0) {
-                        $totalWarnings++
-                        Write-UltixExpertCommand -CommandText "wevtutil.exe el" -Module "Z1_Cleanup"
-                        Write-UltixExpertResult -OutputText "Failed to enumerate Event Viewer channels (exit code: $elExit)" -ExitCode $(if ($elExit -ne 0) { $elExit } else { 1 }) -Module "Z1_Cleanup"
-                        if ($null -ne $UltixSync) {
-                            $UltixSync.Logs.Enqueue("    [!] Failed to enumerate Event Viewer channels (wevtutil exit code: $elExit).")
-                        }
-                        continue
-                    }
-
-                    $evStats = @{ Cleared = 0; Rejected = 0 }
-                    try {
-                        [void](Invoke-UltixStep -Command "wevtutil.exe el | ForEach-Object { wevtutil.exe cl `"`$_`" } # Target: $totalCh channels" -Action {
-                            $chIdx = 0
-                            foreach ($ch in $channels) {
-                                $chIdx++
-                                if ($null -ne $UltixSync -and $totalCh -gt 0 -and ($chIdx % 20 -eq 0)) {
-                                    $UltixSync.Progress = [int](($chIdx / $totalCh) * 100)
-                                }
-                                $null = & wevtutil.exe cl "$ch" 2>$null
-                                if ($LASTEXITCODE -eq 0) {
-                                    $evStats.Cleared++
-                                } else {
-                                    $evStats.Rejected++
-                                }
+        try {
+            foreach ($svcName in $servicesToManage) {
+                $svcObj = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+                if ($null -ne $svcObj) {
+                    $isSvcRunning = ($svcObj.Status -eq 'Running' -or $svcObj.Status -eq 'StartPending')
+                    $svcObj.Dispose()
+                    if ($isSvcRunning) {
+                        $svcStopped = Stop-UltixService -ServiceName $svcName -Module "Z1_Cleanup" -PassThru
+                        if ($svcStopped) {
+                            $stoppedServices.Add($svcName)
+                        } else {
+                            $totalWarnings++
+                            if ($null -ne $UltixSync) {
+                                $UltixSync.Logs.Enqueue("    [!] Service '$svcName' did not stop cleanly; held files may be skipped.")
                             }
-                            if ($evStats.Cleared -eq 0 -and $evStats.Rejected -gt 0) {
-                                throw "Cleared 0/$totalCh channel(s) ($($evStats.Rejected) rejected/protected by OS)"
-                            }
-                            if ($evStats.Rejected -gt 0) {
-                                "Cleared $($evStats.Cleared)/$totalCh channel(s) ($($evStats.Rejected) protected/rejected)"
-                            } else {
-                                "Cleared $($evStats.Cleared)/$totalCh Event Viewer channel(s)"
-                            }
-                        } -Module "Z1_Cleanup")
-
-                        if ($null -ne $UltixSync) {
-                            if ($evStats.Rejected -gt 0) {
-                                $UltixSync.Logs.Enqueue("    [OK] Cleared $($evStats.Cleared)/$totalCh Event Viewer channel(s) ($($evStats.Rejected) protected/rejected by OS).")
-                            } else {
-                                $UltixSync.Logs.Enqueue("    [OK] Cleared $($evStats.Cleared) Event Viewer channel(s).")
-                            }
-                        }
-                    } catch {
-                        $totalWarnings++
-                        if ($null -ne $UltixSync) {
-                            $UltixSync.Logs.Enqueue("    [!] Event Viewer cleanup failed: $($_.Exception.Message)")
                         }
                     }
                 }
-                elseif ($rule.Type -eq "RecycleBin") {
-                    $path = $rule.Path
-                    if (Test-Path -LiteralPath $path) {
-                        $hasBinEntries = $false
-                        try {
-                            $binEnum = [System.IO.Directory]::EnumerateFileSystemEntries($path).GetEnumerator()
-                            try { $hasBinEntries = $binEnum.MoveNext() } finally { $binEnum.Dispose() }
-                        } catch {
-                            # Access denied on enumeration means entries may exist and require ACL escalation
-                            $hasBinEntries = $true
-                        }
+            }
 
-                        if (-not $hasBinEntries) {
+            # Release CBS.log file handle held by background TiWorker.exe once before purging CBS logs
+            if ($needCbsTiKill) {
+                $tiRes = Stop-UltixProcess -Name @("TiWorker") -Module "Z1_Cleanup" -PassThru
+                if ($tiRes.Found -gt 0) {
+                    if (-not $tiRes.AllTerminated) {
+                        $totalWarnings++
+                        if ($null -ne $UltixSync) {
+                            $UltixSync.Logs.Enqueue("    [!] Failed to terminate $($tiRes.Failed)/$($tiRes.Found) TiWorker.exe instance(s); CBS.log may remain locked.")
+                        }
+                    } elseif ($tiRes.Killed -gt 0) {
+                        Start-Sleep -Milliseconds 300
+                    }
+                }
+            }
+
+            foreach ($item in $Items) {
+                $current++
+                if ($null -ne $UltixSync) {
+                    $UltixSync.Progress = [int](($current / $total) * 100)
+                }
+
+                $rule = $item.ActionData
+                if ($null -ne $UltixSync) {
+                    $UltixSync.Logs.Enqueue(" -> Purging: $($rule.UIDisplayName)...")
+                }
+
+                try {
+                    if ($rule.Type -eq "EventLogs") {
+                        $channels = @(& wevtutil.exe el 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                        $elExit   = $LASTEXITCODE
+                        $totalCh  = $channels.Count
+
+                        if ($elExit -ne 0 -or $totalCh -eq 0) {
+                            $totalWarnings++
+                            Write-UltixExpertCommand -CommandText "wevtutil.exe el" -Module "Z1_Cleanup"
+                            Write-UltixExpertResult -OutputText "Failed to enumerate Event Viewer channels (exit code: $elExit)" -ExitCode $(if ($elExit -ne 0) { $elExit } else { 1 }) -Module "Z1_Cleanup"
                             if ($null -ne $UltixSync) {
-                                $UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
+                                $UltixSync.Logs.Enqueue("    [!] Failed to enumerate Event Viewer channels (wevtutil exit code: $elExit).")
                             }
                             continue
                         }
 
-                        $aclOk = Grant-UltixDirectoryAdminAccess -TargetPath "$path\*" -Module "Z1_Cleanup" -PassThru
-                        if (-not $aclOk) {
-                            $totalWarnings++
-                            if ($null -ne $UltixSync) {
-                                $UltixSync.Logs.Enqueue("    [!] Partial ACL escalation on $path (icacls returned non-zero); proceeding with purge...")
-                            }
-                        }
-
-                        $dirStats = @{ Deleted = 0; Skipped = 0; FirstError = "" }
+                        $evStats = @{ Cleared = 0; Rejected = 0 }
                         try {
-                            [void](Invoke-UltixStep -Command "Remove-Item -LiteralPath '$path\*' -Recurse -Force" -Action {
-                                & $purgeDirectory $path $dirStats
-                                if ($dirStats.Skipped -gt 0) {
-                                    throw "Partial purge ($path): deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError))"
+                            [void](Invoke-UltixStep -Command "wevtutil.exe el | ForEach-Object { wevtutil.exe cl `"`$_`" } # Target: $totalCh channels" -Action {
+                                $chIdx = 0
+                                foreach ($ch in $channels) {
+                                    $chIdx++
+                                    if ($null -ne $UltixSync -and $totalCh -gt 0 -and ($chIdx % 20 -eq 0)) {
+                                        $UltixSync.Progress = [int](($chIdx / $totalCh) * 100)
+                                    }
+                                    $null = & wevtutil.exe cl "$ch" 2>$null
+                                    if ($LASTEXITCODE -eq 0) {
+                                        $evStats.Cleared++
+                                    } else {
+                                        $evStats.Rejected++
+                                    }
                                 }
-                                if ($dirStats.Deleted -gt 0) {
-                                    "Purged $($dirStats.Deleted) item(s) from NTFS Recycle Bin: $path"
+                                if ($evStats.Cleared -eq 0 -and $evStats.Rejected -gt 0) {
+                                    throw "Cleared 0/$totalCh channel(s) ($($evStats.Rejected) rejected/protected by OS)"
+                                }
+                                if ($evStats.Rejected -gt 0) {
+                                    "Cleared $($evStats.Cleared)/$totalCh channel(s) ($($evStats.Rejected) protected/rejected)"
                                 } else {
-                                    "NTFS Recycle Bin already empty: $path"
+                                    "Cleared $($evStats.Cleared)/$totalCh Event Viewer channel(s)"
                                 }
                             } -Module "Z1_Cleanup")
 
                             if ($null -ne $UltixSync) {
-                                if ($dirStats.Deleted -gt 0) {
-                                    $UltixSync.Logs.Enqueue("    [OK] Purged $($dirStats.Deleted) item(s) from $path.")
+                                if ($evStats.Rejected -gt 0) {
+                                    $UltixSync.Logs.Enqueue("    [OK] Cleared $($evStats.Cleared)/$totalCh Event Viewer channel(s) ($($evStats.Rejected) protected/rejected by OS).")
                                 } else {
-                                    $UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
+                                    $UltixSync.Logs.Enqueue("    [OK] Cleared $($evStats.Cleared) Event Viewer channel(s).")
                                 }
                             }
                         } catch {
-                            $totalLockedItems += $dirStats.Skipped
                             $totalWarnings++
                             if ($null -ne $UltixSync) {
-                                $UltixSync.Logs.Enqueue("    [!] Partial purge on ${path}: deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError)).")
+                                $UltixSync.Logs.Enqueue("    [!] Event Viewer cleanup failed: $($_.Exception.Message)")
                             }
                         }
                     }
-                }
-                elseif ($rule.Type -eq "Files") {
-                    $targetPaths = if ($rule.ContainsKey("Paths") -and $null -ne $rule.Paths) { $rule.Paths } else { @($rule.Path) }
-                    $svcGroup    = if ($rule.ContainsKey("ServiceGroup")) { $rule.ServiceGroup } else { "None" }
-
-                    $servicesToManage = switch ($svcGroup) {
-                        "WU"  { @("dosvc", "bits", "wuauserv") }
-                        "CBS" { @("TrustedInstaller") }
-                        default {
-                            if ($rule.UIDisplayName -match "Windows Update|Delivery Optimization") {
-                                @("dosvc", "bits", "wuauserv")
-                            } else {
-                                @()
+                    elseif ($rule.Type -eq "RecycleBin") {
+                        $path = $rule.Path
+                        if (Test-Path -LiteralPath $path) {
+                            $hasBinEntries = $false
+                            try {
+                                $binEnum = [System.IO.Directory]::EnumerateFileSystemEntries($path).GetEnumerator()
+                                try { $hasBinEntries = $binEnum.MoveNext() } finally { $binEnum.Dispose() }
+                            } catch {
+                                # Access denied on enumeration means entries may exist and require ACL escalation
+                                $hasBinEntries = $true
                             }
-                        }
-                    }
 
-                    $stoppedServices = [System.Collections.Generic.List[string]]::new()
-                    $ruleDeleted     = 0
-                    $ruleSkipped     = 0
-                    $ruleFirstErr    = ""
+                            if (-not $hasBinEntries) {
+                                if ($null -ne $UltixSync) {
+                                    $UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
+                                }
+                                continue
+                            }
 
-                    try {
-                        # Capture initial service states and verify stop outcome via -PassThru
-                        foreach ($svcName in $servicesToManage) {
-                            $svcObj = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-                            if ($null -ne $svcObj) {
-                                $isSvcRunning = ($svcObj.Status -eq 'Running' -or $svcObj.Status -eq 'StartPending')
-                                $svcObj.Dispose()
-                                if ($isSvcRunning) {
-                                    $svcStopped = Stop-UltixService -ServiceName $svcName -Module "Z1_Cleanup" -PassThru
-                                    if ($svcStopped) {
-                                        $stoppedServices.Add($svcName)
+                            $aclOk = Grant-UltixDirectoryAdminAccess -TargetPath "$path\*" -Module "Z1_Cleanup" -PassThru
+                            if (-not $aclOk) {
+                                $totalWarnings++
+                                if ($null -ne $UltixSync) {
+                                    $UltixSync.Logs.Enqueue("    [!] Partial ACL escalation on $path (icacls returned non-zero); proceeding with purge...")
+                                }
+                            }
+
+                            $dirStats = @{ Deleted = 0; Skipped = 0; FirstError = "" }
+                            try {
+                                [void](Invoke-UltixStep -Command "Remove-Item -LiteralPath '$path\*' -Recurse -Force" -Action {
+                                    & $purgeDirectory $path $dirStats
+                                    if ($dirStats.Skipped -gt 0) {
+                                        throw "Partial purge ($path): deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError))"
+                                    }
+                                    if ($dirStats.Deleted -gt 0) {
+                                        "Purged $($dirStats.Deleted) item(s) from NTFS Recycle Bin: $path"
                                     } else {
-                                        $totalWarnings++
-                                        if ($null -ne $UltixSync) {
-                                            $UltixSync.Logs.Enqueue("    [!] Service '$svcName' did not stop cleanly; held files may be skipped.")
-                                        }
+                                        "NTFS Recycle Bin already empty: $path"
                                     }
-                                }
-                            }
-                        }
+                                } -Module "Z1_Cleanup")
 
-                        # Release CBS.log file handle held by background TiWorker.exe process
-                        if ($svcGroup -eq "CBS") {
-                            $tiRes = Stop-UltixProcess -Name @("TiWorker") -Module "Z1_Cleanup" -PassThru
-                            if ($tiRes.Found -gt 0) {
-                                if (-not $tiRes.AllTerminated) {
-                                    $totalWarnings++
-                                    if ($null -ne $UltixSync) {
-                                        $UltixSync.Logs.Enqueue("    [!] Failed to terminate $($tiRes.Failed)/$($tiRes.Found) TiWorker.exe instance(s); CBS.log may remain locked.")
+                                if ($null -ne $UltixSync) {
+                                    if ($dirStats.Deleted -gt 0) {
+                                        $UltixSync.Logs.Enqueue("    [OK] Purged $($dirStats.Deleted) item(s) from $path.")
+                                    } else {
+                                        $UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
                                     }
-                                } elseif ($tiRes.Killed -gt 0) {
-                                    Start-Sleep -Milliseconds 300
+                                }
+                            } catch {
+                                $totalLockedItems += $dirStats.Skipped
+                                $totalWarnings++
+                                if ($null -ne $UltixSync) {
+                                    $UltixSync.Logs.Enqueue("    [!] Partial purge on ${path}: deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError)).")
                                 }
                             }
                         }
+                    }
+                    elseif ($rule.Type -eq "Files") {
+                        $targetPaths  = if ($rule.ContainsKey("Paths") -and $null -ne $rule.Paths) { $rule.Paths } else { @($rule.Path) }
+                        $ruleDeleted  = 0
+                        $ruleSkipped  = 0
+                        $ruleFirstErr = ""
 
                         foreach ($tPath in $targetPaths) {
                             if ([string]::IsNullOrWhiteSpace($tPath) -or -not (Test-Path -LiteralPath $tPath)) { continue }
@@ -686,28 +699,28 @@ function Invoke-InteractiveCleanup {
                                 $UltixSync.Logs.Enqueue("    [OK] $($rule.UIDisplayName) is already clean.")
                             }
                         }
-                    } finally {
-                        # Symmetrically restore only services that were stopped prior to cleanup (excluding TrustedInstaller demand service)
-                        foreach ($svcName in $stoppedServices) {
-                            if ($svcName -ne "TrustedInstaller") {
-                                try {
-                                    [void](Invoke-UltixStep -Command "Start-Service -Name '$svcName'" -Action {
-                                        Start-Service -Name $svcName -WarningAction SilentlyContinue -ErrorAction Stop
-                                    } -SuccessOutput "Service '$svcName' restored" -Module "Z1_Cleanup")
-                                } catch {
-                                    $totalWarnings++
-                                    if ($null -ne $UltixSync) {
-                                        $UltixSync.Logs.Enqueue("    [!] Failed to restore service '$svcName': $($_.Exception.Message)")
-                                    }
-                                }
-                            }
-                        }
+                    }
+                } catch {
+                    $totalWarnings++
+                    if ($null -ne $UltixSync) {
+                        $UltixSync.Logs.Enqueue("    [!] Partial lock on $($rule.UIDisplayName): $($_.Exception.Message)")
                     }
                 }
-            } catch {
-                $totalWarnings++
-                if ($null -ne $UltixSync) {
-                    $UltixSync.Logs.Enqueue("    [!] Partial lock on $($rule.UIDisplayName): $($_.Exception.Message)")
+            }
+        } finally {
+            # Symmetrically restore only services that were stopped prior to cleanup (excluding TrustedInstaller demand service)
+            foreach ($svcName in $stoppedServices) {
+                if ($svcName -ne "TrustedInstaller") {
+                    try {
+                        [void](Invoke-UltixStep -Command "Start-Service -Name '$svcName'" -Action {
+                            Start-Service -Name $svcName -WarningAction SilentlyContinue -ErrorAction Stop
+                        } -SuccessOutput "Service '$svcName' restored" -Module "Z1_Cleanup")
+                    } catch {
+                        $totalWarnings++
+                        if ($null -ne $UltixSync) {
+                            $UltixSync.Logs.Enqueue("    [!] Failed to restore service '$svcName': $($_.Exception.Message)")
+                        }
+                    }
                 }
             }
         }
@@ -2203,6 +2216,10 @@ function Get-GhostServicesState {
                 $svcType = $svcKey.GetValue("Type", $null)
                 if ($null -ne $svcType -and (([int]$svcType -band 0x40) -ne 0)) { continue }
 
+                # Skip services already marked for deletion on next reboot by SCM
+                $delFlag = $svcKey.GetValue("DeleteFlag", $null)
+                if ($null -ne $delFlag -and [int]$delFlag -eq 1) { continue }
+
                 $imagePath = [string]$svcKey.GetValue("ImagePath", "")
             } finally {
                 $svcKey.Dispose()
@@ -2273,10 +2290,12 @@ function Remove-GhostServices {
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
         param([array]$Items)
-        $total   = $Items.Count
-        $current = 0
-        $removed = 0
-        $failed  = 0
+        $total       = $Items.Count
+        $current     = 0
+        $removed     = 0
+        $pendingBoot = 0
+        $failed      = 0
+        $hasDelSvc   = ($null -ne ([WinUltix.PrivilegeEnabler].GetMethod("DeleteServiceLive")))
 
         foreach ($item in $Items) {
             $current++
@@ -2293,13 +2312,60 @@ function Remove-GhostServices {
                 continue
             }
 
+            $handledByScm = $false
+
+            # Stage 1: Native SCM DeleteService (runs as SYSTEM, removes protected \Security subkeys & flushes live SCM)
+            if ($hasDelSvc) {
+                Write-UltixExpertCommand -CommandText "[WinUltix.PrivilegeEnabler]::DeleteServiceLive('$($item.Name)')" -Module "Z1_Cleanup"
+                $scmEc = [WinUltix.PrivilegeEnabler]::DeleteServiceLive([string]$item.Name)
+
+                if ($scmEc -eq 0) {
+                    if (-not (Test-Path -LiteralPath $svcRegPath)) {
+                        Write-UltixExpertResult -OutputText "Deleted service '$($item.Name)' via live SCM" -ExitCode 0 -Module "Z1_Cleanup"
+                        $removed++
+                        $handledByScm = $true
+                        if ($null -ne $UltixSync) {
+                            $UltixSync.Logs.Enqueue("    [OK] Purged via SCM: $($item.Name)")
+                        }
+                    } else {
+                        $delFlagVal = (Get-ItemProperty -LiteralPath $svcRegPath -Name "DeleteFlag" -ErrorAction SilentlyContinue).DeleteFlag
+                        if ($null -ne $delFlagVal -and [int]$delFlagVal -eq 1) {
+                            Write-UltixExpertResult -OutputText "Marked '$($item.Name)' for deletion on next reboot (DeleteFlag=1)" -ExitCode 0 -Module "Z1_Cleanup"
+                            $removed++
+                            $pendingBoot++
+                            $handledByScm = $true
+                            if ($null -ne $UltixSync) {
+                                $UltixSync.Logs.Enqueue("    [OK] Marked for deletion by SCM (will purge on reboot): $($item.Name)")
+                            }
+                        } else {
+                            Write-UltixExpertResult -OutputText "SCM returned 0 but key remains without DeleteFlag; falling back to registry purge" -ExitCode 0 -Module "Z1_Cleanup"
+                        }
+                    }
+                } elseif ($scmEc -eq 1072) {
+                    Write-UltixExpertResult -OutputText "Service '$($item.Name)' already marked for deletion by SCM (Win32: 1072)" -ExitCode 0 -Module "Z1_Cleanup"
+                    $removed++
+                    $pendingBoot++
+                    $handledByScm = $true
+                    if ($null -ne $UltixSync) {
+                        $UltixSync.Logs.Enqueue("    [OK] Already marked for deletion by SCM (reboot required): $($item.Name)")
+                    }
+                } elseif ($scmEc -eq 1060) {
+                    Write-UltixExpertResult -OutputText "Not registered in live SCM (Win32: 1060); falling back to direct registry purge" -ExitCode 0 -Module "Z1_Cleanup"
+                } else {
+                    Write-UltixExpertResult -OutputText "SCM DeleteService failed (Win32: $scmEc); falling back to direct registry purge" -ExitCode 1 -Module "Z1_Cleanup"
+                }
+            }
+
+            if ($handledByScm) { continue }
+
+            # Stage 2: Direct registry purge with recursive ACL escalation (catches .NET DeleteSubKeyTree ArgumentException on protected child keys)
             try {
                 try {
                     Remove-UltixRegItem -Path $svcRegPath -IgnoreMissing -Module "Z1_Cleanup"
-                } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                    $aclGranted = Grant-UltixRegistryKeyAccess -RegistryPath $svcRegPath -PassThru
+                } catch {
+                    $aclGranted = Grant-UltixRegistryKeyAccess -RegistryPath $svcRegPath -Recursive -PassThru
                     if (-not $aclGranted) {
-                        throw [System.UnauthorizedAccessException]::new("ACL escalation failed on '$svcRegPath'.")
+                        throw [System.UnauthorizedAccessException]::new("Recursive ACL escalation failed on '$svcRegPath' (initial error: $($_.Exception.Message)).")
                     }
                     Remove-UltixRegItem -Path $svcRegPath -IgnoreMissing -Module "Z1_Cleanup"
                 }
@@ -2329,8 +2395,9 @@ function Remove-GhostServices {
         }
 
         return [PSCustomObject]@{
-            Removed = $removed
-            Failed  = $failed
+            Removed     = $removed
+            PendingBoot = $pendingBoot
+            Failed      = $failed
         }
     } -OnComplete ({
         param($resObj)
@@ -2339,10 +2406,11 @@ function Remove-GhostServices {
             Write-GUI " -> Ghost services sweep completed.`n"
             return
         }
+        $pendNote = if ($resObj.PendingBoot -gt 0) { " ($($resObj.PendingBoot) queued by SCM for next reboot)" } else { "" }
         if ($resObj.Removed -gt 0 -and $resObj.Failed -eq 0) {
-            Write-GUI " -> [OK] Purged $($resObj.Removed) ghost service key(s) from registry. Reboot recommended to flush SCM cache.`n"
+            Write-GUI " -> [OK] Purged $($resObj.Removed) ghost service key(s)$pendNote. Reboot recommended to flush SCM cache.`n"
         } elseif ($resObj.Removed -gt 0 -and $resObj.Failed -gt 0) {
-            Write-GUI " -> [!] Partial purge: removed $($resObj.Removed) ghost service key(s), $($resObj.Failed) failed/locked. Reboot recommended to flush SCM cache.`n"
+            Write-GUI " -> [!] Partial purge: removed $($resObj.Removed) ghost service key(s)$pendNote, $($resObj.Failed) failed/locked. Reboot recommended to flush SCM cache.`n"
         } elseif ($resObj.Failed -gt 0) {
             Write-GUI " -> [!] Failed to remove $($resObj.Failed) ghost service key(s) (locked by OS/ACL).`n"
         } else {

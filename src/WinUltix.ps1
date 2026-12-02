@@ -110,6 +110,7 @@ $global:infoBox.DetectUrls = $false
 $global:infoBox.ScrollBars = "Vertical"
 $global:infoBox.Font = $fntInfoBox
 $global:infoBox.Anchor = 'Top, Bottom, Left, Right'
+$global:infoBox.Add_HandleCreated({ [WinUltix.NativeMethods]::EnableDarkScrollbars($this.Handle) })
 
 Write-UltixSystemBanner -StatusMessage "Ready for deployment. Modular architecture loaded successfully." -ShowQuickGuide
 
@@ -156,22 +157,19 @@ $global:btnExpertConsole.FlatStyle = "Flat"
 $global:btnExpertConsole.Anchor = 'Bottom, Right'
 $global:btnExpertConsole.AccessibleName = "FooterButton"
 $global:btnExpertConsole.Font = Get-UltixFittedFont -Control $global:btnExpertConsole -Role "FooterButton"
-$global:btnExpertConsole.Add_MouseEnter({ Show-Description "Toggles the live Win32 Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." })
+[WinUltix.ExpertConsole]::BindHostButton($global:btnExpertConsole)
+
+$global:btnExpertConsole.Add_MouseEnter({ Show-Description "Toggles the dedicated live Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." })
 $global:btnExpertConsole.Add_MouseLeave({ Restore-Log })
 $global:btnExpertConsole.Add_Click({
+    Initialize-WinUltixIcon
+    if ($null -ne $global:UltixAppIcon) {
+        [WinUltix.ExpertConsole]::SetIcon($global:UltixAppIcon)
+    }
     $isNowOpen = [WinUltix.ExpertConsole]::Toggle()
     if ($isNowOpen) {
-        $global:btnExpertConsole.Text = "[ Expert: ON ]"
-        $global:btnExpertConsole.BackColor = [System.Drawing.Color]::FromArgb(255, 165, 85, 15)
-        $global:btnExpertConsole.ForeColor = [System.Drawing.Color]::White
-        $global:btnExpertConsole.Update()
-        Write-UltixExpertCommand -CommandText "Expert Command & Output Stream attached (PID: $PID | Console Host Active)" -Module "SYSTEM"
-        Write-UltixExpertResult -OutputText "[TIP] Drag to select + Enter/Ctrl+C to copy (QuickEdit pause disabled)." -ExitCode 0 -Module "SYSTEM"
-    } else {
-        $global:btnExpertConsole.Text = "[ Expert: OFF ]"
-        $global:btnExpertConsole.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-        $global:btnExpertConsole.ForeColor = [System.Drawing.Color]::LightGray
-        $global:btnExpertConsole.Update()
+        Write-UltixExpertCommand -CommandText "Expert Command & Output Stream attached (PID: $PID | Dedicated STA Console Active)" -Module "SYSTEM"
+        Write-UltixExpertResult -OutputText "[TIP] Closing [X] safely hides this window. Use toolbar for Clear, Copy All, Auto-Scroll, or On Top." -ExitCode 0 -Module "SYSTEM"
     }
 })
 

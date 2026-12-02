@@ -25,8 +25,8 @@ Run directly in memory from an **Administrator** PowerShell / Windows Terminal w
 irm https://raw.githubusercontent.com/Firever-ultix/WinUltix/main/build/WinUltix_Monolith.ps1 | iex
 ```
 
-**Prefer a standalone app?** Download `WinUltix.exe` (`995KB`) from **[Releases](https://github.com/Firever-ultix/WinUltix/releases)**.
-* **`WinUltix.exe` (v3.33) SHA-256:** `0C958B31AABD469028AABC9A6EFAAA8A9379D938BABB49E69A7A8E1CECAC3752`
+**Prefer a standalone app?** Download `WinUltix.exe` (`1010KB`) from **[Releases](https://github.com/Firever-ultix/WinUltix/releases)**.
+* **`WinUltix.exe` (v3.33) SHA-256:** `3F87186FDACB940ED5415A77A7C6EC63F18D6E415E663340A3ADE05B9AC5F14B`
 
 ---
 
@@ -36,7 +36,7 @@ Worried about breaking your PC? Every part of WinUltix is built around safety an
 * **Nothing Runs Blindly:** Hover over any button for a plain-English explanation. Every tool opens an interactive checklist with live search (`Ctrl+F`) so you choose exactly what gets changed.
 * **Daily-Use Features Protected:** Anything that touches your Microphone, Camera, Printer, Bluetooth, Xbox, USB drives, or VBS security is marked `[ OPTIONAL ]` and **unchecked by default**.
 * **1-Click Revert & Portable Backups:** Nearly every tweak supports clean restoration back to Windows defaults. You can also export your setup to a JSON profile and selectively import it on another PC.
-* **Zero Silent Fails (`[ Expert: OFF/ON ]`):** Toggle the Live Expert Console to watch every exact command and exit code in real time. If Windows blocks a change or requires a restart, WinUltix tells you honestly—never fake `[OK]` messages—and tracks pending reboots quietly in the title bar.
+* **Zero Silent Fails (`[ Expert: OFF/ON ]`):** Toggle the dedicated dark Live Expert Console to watch every exact command and exit code in real time, even while modal checklists are open. If Windows blocks a change or requires a restart, WinUltix tells you honestly—never fake `[OK]` messages—and tracks pending reboots quietly in the title bar.
 
 ---
 
@@ -117,10 +117,10 @@ Buttons are color-coded for fast scanning: **Slate** = Standard Action · **Stee
 <summary><b>🔬 Under the Hood: Architecture &amp; Win32 Internals (For Engineers)</b></summary>
 
 * **Modular & 100% Zero-WMI:** Built across 12 modular PowerShell scripts (`Core_Helpers`, `Z1`–`Z6`, and the split `Z7_Hardware`, `Z7A_PreFlight`, `Z7B_Diagnostics`, `Z7C_BusNetwork`, `Z7D_UsbClassifier`) compiled via native PowerShell AST (`Parser::ParseInput`) into a 100% 7-bit ASCII monolith. Replaces slow WMI/CIM calls and localized CLI parsing with direct `.NET` `Microsoft.Win32.Registry` access, binary `HKLM:\BCD00000000` inspection, well-known SIDs (`*S-1-5-32-544`), `GlobalMemoryStatusEx`, `QueryFullProcessImageNameW`, `FSCTL_IS_VOLUME_DIRTY`, and `GetSystemFirmwareTable('RSMB')` (SMBIOS Type 17 SPD decoding).
-* **Zero Silent Fails & Deterministic Resource Hygiene:** Every system-modifying call routes through unified audit wrappers (`Set-UltixRegValue`, `Remove-UltixRegItem`, `Invoke-UltixExe`, `Invoke-UltixStep`, `Set-ProtectedServiceStart`, `Stop-UltixService`, `Stop-UltixProcess`), surfacing non-terminating Runspace errors, real exit codes, and `3010` reboot flags cleanly, with deterministic `.Dispose()` / `FinalReleaseComObject()` cleanup for all GDI `HFONT`, COM, `RegistryKey`, `ServiceController`, and `Process` handles.
+* **Zero Silent Fails, Dedicated STA Console & Deterministic Resource Hygiene:** Every system-modifying call routes through unified audit wrappers (`Set-UltixRegValue`, `Remove-UltixRegItem`, `Invoke-UltixExe`, `Invoke-UltixStep`, `Set-ProtectedServiceStart`, `Stop-UltixService`, `Stop-UltixProcess`) streaming lock-free via `ConcurrentQueue` into a dedicated STA WinForms Expert Console (zero `AllocConsole`, native `uxtheme.dll` dark scrollbars). Non-terminating Runspace errors, real exit codes, and `3010` reboot flags surface cleanly, with deterministic `.Dispose()` / `FinalReleaseComObject()` cleanup for all GDI `HFONT`, COM, `RegistryKey`, `ServiceController`, and `Process` handles.
 * **Native `CfgMgr32`, USB IOCTL & Dual-Path NIC Power Management:** Walks the PnP tree (`CM_Locate_DevNodeW`, `CM_Get_Parent`, `CM_Get_Child`, `CM_Get_DevNode_Status`), queries `IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2` (`UsbSuperSpeedPlus`) and `DEVPKEY_Device_BusReportedDeviceDesc` directly from `USBHUB3.sys`, and auto-detects modern **NetAdapterCx/WDF** (`IdleInWorkingState`) vs. legacy **NDIS 6.x** (`PnPCapabilities`) power management paths.
 * **Lock-Free Atomic Kernel ETW Profiler:** Runs a live `StartTraceW` / `ProcessTrace` session (`[WinUltix.DpcDriverProfiler]`) backed by immutable `Volatile` session snapshots, resolving ISR/DPC pointers against `NtQuerySystemInformation(SystemModuleInformation)` with atomic `Interlocked` counters.
-* **Targeted Privilege Escalation & Live SCM Sync:** Acquires `SeTakeOwnershipPrivilege` / `SeRestorePrivilege` strictly on targeted `TrustedInstaller` registry keys and live SCM service object DACLs (`SetServiceObjectSecurity`) without token impersonation, updates live `services.exe` state via `ChangeServiceConfigW` + verified `StartServiceW`, rebuilds `start2.bin` via COM `IApplicationActivationManager`, and pairs Safer API policies with scoped `FilterFullPath` (`UseFilter = 1`) IFEO filters.
+* **Targeted Privilege Escalation & Live SCM Sync:** Acquires `SeTakeOwnershipPrivilege` / `SeRestorePrivilege` strictly on targeted `TrustedInstaller` registry keys and live SCM service object DACLs (`SetServiceObjectSecurity`) without token impersonation, updates and cleans live `services.exe` state via `ChangeServiceConfigW`, verified `StartServiceW`, and native `DeleteService` (with recursive registry ACL fallback), rebuilds `start2.bin` via COM `IApplicationActivationManager`, and pairs Safer API policies with scoped `FilterFullPath` (`UseFilter = 1`) IFEO filters.
 
 </details>
 
@@ -129,7 +129,7 @@ Buttons are color-coded for fast scanning: **Slate** = Standard Action · **Stee
 ### 🛡️ Antivirus False Positives & Transparency
 
 Because WinUltix is unsigned, requests Administrator rights, and modifies system registry keys, hardware power states, and OS services, heuristic antivirus scanners can occasionally flag the compiled `.exe`:
-* **100% Open Source & Clean Hygiene:** Every single line is readable in `/src/Modules` (with zero obfuscation and zero unnecessary `-WindowStyle Hidden` flags). You can audit the code, run directly from memory (`irm ... | iex`), inspect every executed command live with **`[ Expert: ON ]`**, or compile your own `.exe` using `Compile-WinUltix.ps1` (which includes an automatic post-build Windows Defender `MpCmdRun.exe` check).
+* **100% Open Source & Clean Hygiene:** Every single line is readable in `/src/Modules` (with zero obfuscation, zero `AllocConsole` hooks, and zero unnecessary `-WindowStyle Hidden` flags). You can audit the code, run directly from memory (`irm ... | iex`), inspect every executed command live with **`[ Expert: ON ]`**, or compile your own `.exe` using `Compile-WinUltix.ps1` (which includes an automatic post-build Windows Defender `MpCmdRun.exe` check).
 
 ---
 

@@ -21,12 +21,14 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
 Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -TypeDefinition @"
     using System;
     using System.Collections;
+    using System.Collections.Concurrent;
     using System.Collections.Generic;
     using System.Drawing;
     using System.Globalization;
     using System.Runtime.CompilerServices;
     using System.Runtime.InteropServices;
     using System.Text;
+    using System.Threading;
     using System.Windows.Forms;
 
     namespace WinUltix {
@@ -89,8 +91,37 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                 return SystemParametersInfoW(SPI_SETMOUSE, 0, mouseParams, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
             }
 
+            [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+            private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
+
+            [DllImport("uxtheme.dll", EntryPoint = "#135", SetLastError = true, CharSet = CharSet.Unicode)]
+            private static extern int SetPreferredAppMode(int preferredAppMode);
+
+            [DllImport("uxtheme.dll", EntryPoint = "#136", SetLastError = true, CharSet = CharSet.Unicode)]
+            private static extern void FlushMenuThemes();
+
+            private static volatile bool _darkAppModeInit = false;
+
+            public static void EnsureDarkAppMode() {
+                if (_darkAppModeInit) return;
+                _darkAppModeInit = true;
+                try {
+                    SetPreferredAppMode(2); // ForceDark (Windows 10 1903+ / Windows 11)
+                    FlushMenuThemes();
+                } catch { }
+            }
+
+            public static void EnableDarkScrollbars(IntPtr handle) {
+                if (handle == IntPtr.Zero) return;
+                EnsureDarkAppMode();
+                try {
+                    SetWindowTheme(handle, "DarkMode_Explorer", null);
+                } catch { }
+            }
+
             public static void EnableDarkTitleBar(IntPtr handle) {
                 if (handle == IntPtr.Zero) return;
+                EnsureDarkAppMode();
                 int useDark = 1;
                 if (DwmSetWindowAttribute(handle, 20, ref useDark, sizeof(int)) != 0) {
                     DwmSetWindowAttribute(handle, 19, ref useDark, sizeof(int));
@@ -212,6 +243,7 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             private const uint SERVICE_CHANGE_CONFIG = 0x0002;
             private const uint SERVICE_START = 0x0010;
             private const uint SERVICE_STOP = 0x0020;
+            private const uint DELETE = 0x00010000;
             private const uint SERVICE_CONTROL_STOP = 0x00000001;
             private const uint SERVICE_NO_CHANGE = 0xFFFFFFFF;
 
@@ -242,6 +274,9 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             [DllImport("advapi32.dll", SetLastError = true)]
             private static extern bool ControlService(IntPtr hService, uint dwControl, out SERVICE_STATUS lpServiceStatus);
 
+            [DllImport("advapi32.dll", SetLastError = true)]
+            private static extern bool DeleteService(IntPtr hService);
+            
             [DllImport("advapi32.dll", SetLastError = true)]
             private static extern bool QueryServiceObjectSecurity(
                 IntPtr hService, uint dwSecurityInformation, byte[] lpSecurityDescriptor,
@@ -410,6 +445,29 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
 
                     SERVICE_STATUS status;
                     return ControlService(hSvc, SERVICE_CONTROL_STOP, out status);
+                } finally {
+                    if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
+                    if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
+                }
+            }
+
+            public static int DeleteServiceLive(string serviceName) {
+                if (string.IsNullOrWhiteSpace(serviceName)) return 87;
+                IntPtr hScm = IntPtr.Zero;
+                IntPtr hSvc = IntPtr.Zero;
+
+                try {
+                    hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                    if (hScm == IntPtr.Zero) return Marshal.GetLastWin32Error();
+
+                    hSvc = OpenServiceW(hScm, serviceName, DELETE);
+                    if (hSvc == IntPtr.Zero && GrantAdminServiceAccess(hScm, serviceName)) {
+                        hSvc = OpenServiceW(hScm, serviceName, DELETE);
+                    }
+                    if (hSvc == IntPtr.Zero) return Marshal.GetLastWin32Error();
+
+                    if (DeleteService(hSvc)) return 0;
+                    return Marshal.GetLastWin32Error();
                 } finally {
                     if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
                     if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
@@ -1714,177 +1772,339 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             }
         }
 
-        // Thread-Safe Win32 Live Expert Command & Output Console (AllocConsole + Unified Dark Theme & Geometry)
+        // Thread-Safe Dedicated STA WinForms Live Expert Command & Output Console (Zero AllocConsole / Safe X Hide)
         public static class ExpertConsole {
-            [StructLayout(LayoutKind.Sequential)]
-            private struct COORD {
-                public short X;
-                public short Y;
-                public COORD(short x, short y) { X = x; Y = y; }
+            [DllImport("user32.dll", CharSet = CharSet.Auto)]
+            private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+            private const int WM_SETREDRAW = 0x000B;
+            private const int MaxLines = 3000;
+
+            [DllImport("user32.dll")]
+            private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+            private static readonly IntPtr HWND_TOPMOST   = new IntPtr(-1);
+            private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+            private const uint SWP_NOMOVE     = 0x0002;
+            private const uint SWP_NOSIZE     = 0x0001;
+            private const uint SWP_SHOWWINDOW = 0x0040;
+
+            private struct LogEntry {
+                public string Text;
+                public Color ForeColor;
             }
 
-            [StructLayout(LayoutKind.Sequential)]
-            private struct SMALL_RECT {
-                public short Left;
-                public short Top;
-                public short Right;
-                public short Bottom;
-                public SMALL_RECT(short l, short t, short r, short b) { Left = l; Top = t; Right = r; Bottom = b; }
-            }
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct CONSOLE_SCREEN_BUFFER_INFO_EX {
-                public uint cbSize;
-                public COORD dwSize;
-                public COORD dwCursorPosition;
-                public ushort wAttributes;
-                public SMALL_RECT srWindow;
-                public COORD dwMaximumWindowSize;
-                public ushort wPopupAttributes;
-                public bool bFullscreenSupported;
-                [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
-                public uint[] ColorTable;
-            }
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool AllocConsole();
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern IntPtr GetConsoleWindow();
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern IntPtr GetStdHandle(int nStdHandle);
-
-            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-            private static extern bool SetConsoleTitleW(string lpConsoleTitle);
-
-            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-            private static extern bool WriteConsoleW(IntPtr hConsoleOutput, string lpBuffer, uint nNumberOfCharsToWrite, out uint lpNumberOfCharsWritten, IntPtr lpReserved);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool GetConsoleScreenBufferInfoEx(IntPtr hConsoleOutput, ref CONSOLE_SCREEN_BUFFER_INFO_EX lpConsoleScreenBufferInfoEx);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetConsoleScreenBufferInfoEx(IntPtr hConsoleOutput, ref CONSOLE_SCREEN_BUFFER_INFO_EX lpConsoleScreenBufferInfoEx);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetConsoleTextAttribute(IntPtr hConsoleOutput, ushort wAttributes);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool FillConsoleOutputAttribute(IntPtr hConsoleOutput, ushort wAttribute, uint nLength, COORD dwWriteCoord, out uint lpNumberOfAttrsWritten);
-
-            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-            private static extern bool FillConsoleOutputCharacterW(IntPtr hConsoleOutput, char cCharacter, uint nLength, COORD dwWriteCoord, out uint lpNumberOfCharsWritten);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetConsoleCursorPosition(IntPtr hConsoleOutput, COORD dwCursorPosition);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetConsoleScreenBufferSize(IntPtr hConsoleOutput, COORD dwSize);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetConsoleWindowInfo(IntPtr hConsoleOutput, bool bAbsolute, ref SMALL_RECT lpConsoleWindow);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern COORD GetLargestConsoleWindowSize(IntPtr hConsoleOutput);
-
-            [DllImport("user32.dll", SetLastError = true)]
-            private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-            [DllImport("user32.dll", SetLastError = true)]
-            private static extern IntPtr GetSystemMenu(IntPtr hWnd, bool bRevert);
-
-            [DllImport("user32.dll", SetLastError = true)]
-            private static extern bool DeleteMenu(IntPtr hMenu, uint uPosition, uint uFlags);
-
-            [DllImport("user32.dll", SetLastError = true)]
-            private static extern bool DrawMenuBar(IntPtr hWnd);
-
-            private delegate bool ConsoleCtrlDelegate(uint ctrlType);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
-
-            private const int STD_INPUT_HANDLE = -10;
-            private const int STD_OUTPUT_HANDLE = -11;
-            private const uint ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004;
-            private const uint ENABLE_MOUSE_INPUT = 0x0010;
-            private const uint ENABLE_QUICK_EDIT_MODE = 0x0040;
-            private const uint ENABLE_EXTENDED_FLAGS = 0x0080;
-            private const int SW_HIDE = 0;
-            private const int SW_SHOW = 5;
-            private const uint SC_CLOSE = 0xF060;
-            private const uint MF_BYCOMMAND = 0x00000000;
+            private static readonly object _lifecycleLock = new object();
+            private static readonly ConcurrentQueue<LogEntry> _queue = new ConcurrentQueue<LogEntry>();
 
             private static volatile bool _visible = false;
-            private static bool _initialized = false;
-            private static bool _isWindowsTerminal = false;
-            private static bool _ownedConsole = false;
-            private static bool _closeMenuDisabled = false;
-            private static bool _ctrlHandlerInstalled = false;
-            private static bool _hasSavedInMode = false;
-            private static uint _savedInMode = 0;
-            private static readonly object _stateLock = new object();
-            private static readonly object _writeLock = new object();
-            private static readonly ConsoleCtrlDelegate _ctrlHandler = new ConsoleCtrlDelegate(OnConsoleCtrl);
+            private static volatile bool _shuttingDown = false;
+            private static volatile bool _autoScroll = true;
 
-            private static bool OnConsoleCtrl(uint ctrlType) {
-                // CTRL_C_EVENT (0) and CTRL_BREAK_EVENT (1) are cancellable and prevent accidental abort when no text is selected.
-                // CTRL_CLOSE_EVENT (2) cannot be cancelled in Win32; returning true only stalls shutdown up to 5s before forced termination.
-                if (ctrlType == 0 || ctrlType == 1) {
-                    return true;
-                }
-                return false;
-            }
-
-            private static void ApplyDarkThemeAndGeometry(IntPtr hOut) {
-                if (hOut == IntPtr.Zero || hOut == new IntPtr(-1)) return;
-
-                COORD maxWin = GetLargestConsoleWindowSize(hOut);
-                short cols = (maxWin.X > 20) ? (short)Math.Min(136, maxWin.X - 2) : (short)120;
-                short rows = (maxWin.Y > 12) ? (short)Math.Min(34, maxWin.Y - 2) : (short)30;
-                short bufRows = 3000;
-
-                CONSOLE_SCREEN_BUFFER_INFO_EX csbi = new CONSOLE_SCREEN_BUFFER_INFO_EX();
-                csbi.cbSize = (uint)Marshal.SizeOf(typeof(CONSOLE_SCREEN_BUFFER_INFO_EX));
-                if (GetConsoleScreenBufferInfoEx(hOut, ref csbi)) {
-                    if (csbi.ColorTable == null || csbi.ColorTable.Length < 16) {
-                        csbi.ColorTable = new uint[16];
-                    }
-                    // COLORREF format: 0x00BBGGRR - override slots 0, 1 (Blue) & 5 (PowerShell #012456 bg)
-                    csbi.ColorTable[0]  = 0x00121212; // Background: #121212
-                    csbi.ColorTable[1]  = 0x00121212; // Standard Dark Blue -> #121212
-                    csbi.ColorTable[5]  = 0x00121212; // PowerShell Default Bg Slot 5 -> #121212
-                    csbi.ColorTable[7]  = 0x00E0E0E0; // Default Foreground: #E0E0E0
-                    csbi.ColorTable[8]  = 0x00857D78; // ANSI 90 (Bright Black / Gray)
-                    csbi.ColorTable[12] = 0x005555FF; // ANSI 91 (Bright Red)
-                    csbi.ColorTable[14] = 0x0055E6FF; // ANSI 93 (Bright Yellow/Amber)
-                    csbi.wAttributes    = 0x0007;
-                    csbi.dwSize         = new COORD(cols, bufRows);
-                    csbi.srWindow       = new SMALL_RECT(0, 0, cols, rows);
-                    SetConsoleScreenBufferInfoEx(hOut, ref csbi);
-                }
-
-                SMALL_RECT tinyRect = new SMALL_RECT(0, 0, 1, 1);
-                SMALL_RECT winRect  = new SMALL_RECT(0, 0, (short)(cols - 1), (short)(rows - 1));
-                SetConsoleWindowInfo(hOut, true, ref tinyRect);
-                SetConsoleScreenBufferSize(hOut, new COORD(cols, bufRows));
-                SetConsoleWindowInfo(hOut, true, ref winRect);
-
-                // Update active text attribute & VT default reset target, then repaint all existing buffer cells
-                SetConsoleTextAttribute(hOut, 0x0007);
-                uint written;
-                FillConsoleOutputAttribute(hOut, 0x0007, (uint)(cols * bufRows), new COORD(0, 0), out written);
-            }
+            private static Thread _uiThread = null;
+            private static Form _form = null;
+            private static RichTextBox _rtb = null;
+            private static System.Windows.Forms.Timer _flushTimer = null;
+            private static Icon _ownedIcon = null;
+            private static Button _hostButton = null;
 
             public static bool IsVisible {
                 get { return _visible; }
+            }
+
+            public static void BindHostButton(Button btn) {
+                lock (_lifecycleLock) {
+                    _hostButton = btn;
+                }
+            }
+
+            private static void SyncHostButton(bool isOpen) {
+                Button btn;
+                lock (_lifecycleLock) {
+                    btn = _hostButton;
+                }
+                if (btn == null || btn.IsDisposed || !btn.IsHandleCreated) return;
+
+                Action applyState = delegate() {
+                    if (btn.IsDisposed) return;
+                    if (isOpen) {
+                        btn.Text = "[ Expert: ON ]";
+                        btn.BackColor = Color.FromArgb(255, 165, 85, 15);
+                        btn.ForeColor = Color.White;
+                    } else {
+                        btn.Text = "[ Expert: OFF ]";
+                        btn.BackColor = Color.FromArgb(255, 45, 45, 48);
+                        btn.ForeColor = Color.LightGray;
+                    }
+                    btn.Update();
+                };
+
+                try {
+                    if (btn.InvokeRequired) {
+                        btn.BeginInvoke(applyState);
+                    } else {
+                        applyState();
+                    }
+                } catch { }
+            }
+
+            public static void SetIcon(Icon icon) {
+                lock (_lifecycleLock) {
+                    if (_ownedIcon != null) {
+                        try { _ownedIcon.Dispose(); } catch { }
+                        _ownedIcon = null;
+                    }
+                    if (icon != null) {
+                        try { _ownedIcon = (Icon)icon.Clone(); } catch { }
+                    }
+                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated && _ownedIcon != null) {
+                        Icon icoCopy = _ownedIcon;
+                        try {
+                            _form.BeginInvoke((Action)delegate() {
+                                if (_form != null && !_form.IsDisposed) {
+                                    _form.Icon = icoCopy;
+                                }
+                            });
+                        } catch { }
+                    }
+                }
+            }
+
+            private static Color MapAnsiColor(string ansiColor) {
+                switch (ansiColor) {
+                    case "93": return Color.FromArgb(255, 255, 214, 102); // Amber (Commands)
+                    case "90": return Color.FromArgb(255, 138, 146, 156); // Muted Gray (EXIT: 0)
+                    case "91": return Color.FromArgb(255, 255, 105, 105); // Bright Red (EXIT: 1)
+                    case "92": return Color.FromArgb(255, 144, 238, 144); // Light Green
+                    case "96": return Color.FromArgb(255, 120, 220, 255); // Cyan
+                    default:   return Color.FromArgb(255, 224, 224, 224); // Light Gray
+                }
+            }
+
+            private static void EnsureWindowCreated() {
+                if (_form != null && !_form.IsDisposed && _uiThread != null && _uiThread.IsAlive) {
+                    return;
+                }
+
+                _shuttingDown = false;
+                ManualResetEvent ready = new ManualResetEvent(false);
+
+                _uiThread = new Thread(delegate() {
+                    Font monoFont = null;
+                    Font btnFont = null;
+                    ContextMenuStrip ctx = null;
+                    Form f = null;
+
+                    try {
+                        Application.EnableVisualStyles();
+                        monoFont = new Font("Consolas", 9.5f, FontStyle.Regular);
+                        btnFont  = new Font("Segoe UI Semibold", 8.75f, FontStyle.Regular);
+
+                        f = new Form();
+                        f.Text = "WinUltix - Live Expert Command & Output Stream";
+                        f.Size = new Size(1060, 560);
+                        f.MinimumSize = new Size(700, 340);
+                        f.StartPosition = FormStartPosition.CenterScreen;
+                        f.BackColor = Color.FromArgb(255, 18, 18, 18);
+                        f.ForeColor = Color.FromArgb(255, 224, 224, 224);
+                        f.ShowInTaskbar = true;
+                        if (_ownedIcon != null) {
+                            f.Icon = _ownedIcon;
+                        }
+                        f.HandleCreated += delegate(object s, EventArgs e) {
+                            NativeMethods.EnableDarkTitleBar(f.Handle);
+                        };
+
+                        Panel topBar = new Panel();
+                        topBar.Dock = DockStyle.Top;
+                        topBar.Height = 34;
+                        topBar.BackColor = Color.FromArgb(255, 28, 30, 34);
+                        topBar.Padding = new Padding(8, 4, 8, 4);
+
+                        Func<string, int, int, Color, Button> makeBtn = delegate(string text, int x, int w, Color bg) {
+                            Button b = new Button();
+                            b.Text = text;
+                            b.Location = new Point(x, 4);
+                            b.Size = new Size(w, 25);
+                            b.BackColor = bg;
+                            b.ForeColor = Color.White;
+                            b.FlatStyle = FlatStyle.Flat;
+                            b.FlatAppearance.BorderColor = Color.FromArgb(255, 65, 68, 74);
+                            b.Font = btnFont;
+                            b.UseMnemonic = false;
+                            b.TabStop = false;
+                            return b;
+                        };
+
+                        Button btnClear  = makeBtn("Clear", 8, 68, Color.FromArgb(255, 50, 53, 58));
+                        Button btnCopy   = makeBtn("Copy All", 82, 82, Color.FromArgb(255, 50, 53, 58));
+                        Button btnScroll = makeBtn("Auto-Scroll: ON", 170, 128, Color.FromArgb(255, 45, 85, 125));
+                        Button btnTop    = makeBtn("On Top: OFF", 304, 108, Color.FromArgb(255, 50, 53, 58));
+
+                        Label lblHint = new Label();
+                        lblHint.Text = "Close [X] hides window without stopping WinUltix  |  Ctrl+C copies selection";
+                        lblHint.ForeColor = Color.FromArgb(255, 145, 152, 162);
+                        lblHint.Font = btnFont;
+                        lblHint.AutoSize = false;
+                        lblHint.TextAlign = ContentAlignment.MiddleRight;
+                        lblHint.Location = new Point(420, 4);
+                        lblHint.Size = new Size(616, 25);
+                        lblHint.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+                        topBar.Controls.AddRange(new Control[] { btnClear, btnCopy, btnScroll, btnTop, lblHint });
+
+                        RichTextBox rtb = new RichTextBox();
+                        rtb.Dock = DockStyle.Fill;
+                        rtb.BackColor = Color.FromArgb(255, 18, 18, 18);
+                        rtb.ForeColor = Color.FromArgb(255, 224, 224, 224);
+                        rtb.BorderStyle = BorderStyle.None;
+                        rtb.ReadOnly = true;
+                        rtb.DetectUrls = false;
+                        rtb.WordWrap = false;
+                        rtb.ScrollBars = RichTextBoxScrollBars.Both;
+                        rtb.Font = monoFont;
+                        rtb.HideSelection = false;
+
+                        rtb.HandleCreated += delegate(object s, EventArgs e) {
+                            NativeMethods.EnableDarkScrollbars(rtb.Handle);
+                        };
+
+                        ctx = new ContextMenuStrip();
+                        ToolStripItem miCopy = ctx.Items.Add("Copy Selected   [Ctrl+C]");
+                        ToolStripItem miSelAll = ctx.Items.Add("Select All   [Ctrl+A]");
+                        ctx.Items.Add("-");
+                        ToolStripItem miClear = ctx.Items.Add("Clear Console");
+                        miCopy.Click += delegate { if (rtb.SelectionLength > 0) { try { rtb.Copy(); } catch { } } };
+                        miSelAll.Click += delegate { rtb.SelectAll(); };
+                        miClear.Click += delegate { rtb.Clear(); };
+                        ctx.Opening += delegate {
+                            miCopy.Enabled = (rtb.SelectionLength > 0);
+                            miSelAll.Enabled = (rtb.TextLength > 0);
+                        };
+                        rtb.ContextMenuStrip = ctx;
+
+                        btnClear.Click += delegate { rtb.Clear(); };
+                        btnCopy.Click += delegate {
+                            if (rtb.TextLength > 0) {
+                                try { Clipboard.SetText(rtb.Text); } catch { }
+                            }
+                        };
+                        btnScroll.Click += delegate {
+                            _autoScroll = !_autoScroll;
+                            btnScroll.Text = _autoScroll ? "Auto-Scroll: ON" : "Auto-Scroll: OFF";
+                            btnScroll.BackColor = _autoScroll ? Color.FromArgb(255, 45, 85, 125) : Color.FromArgb(255, 50, 53, 58);
+                            if (_autoScroll) {
+                                rtb.SelectionStart = rtb.TextLength;
+                                rtb.ScrollToCaret();
+                            }
+                        };
+                        btnTop.Click += delegate {
+                            f.TopMost = !f.TopMost;
+                            btnTop.Text = f.TopMost ? "On Top: ON" : "On Top: OFF";
+                            btnTop.BackColor = f.TopMost ? Color.FromArgb(255, 165, 85, 15) : Color.FromArgb(255, 50, 53, 58);
+                        };
+
+                        f.Controls.Add(rtb);
+                        f.Controls.Add(topBar);
+
+                        System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+                        timer.Interval = 50;
+                        timer.Tick += delegate {
+                            if (rtb.IsDisposed || _queue.IsEmpty) return;
+                            var batch = new List<LogEntry>(64);
+                            LogEntry item;
+                            while (batch.Count < 250 && _queue.TryDequeue(out item)) {
+                                batch.Add(item);
+                            }
+                            if (batch.Count == 0) return;
+
+                            SendMessage(rtb.Handle, WM_SETREDRAW, IntPtr.Zero, IntPtr.Zero);
+                            try {
+                                int savedSelStart = rtb.SelectionStart;
+                                int savedSelLen   = rtb.SelectionLength;
+                                bool preserveSel  = (!_autoScroll || savedSelLen > 0);
+
+                                foreach (LogEntry entry in batch) {
+                                    rtb.SelectionStart = rtb.TextLength;
+                                    rtb.SelectionLength = 0;
+                                    rtb.SelectionColor = entry.ForeColor;
+                                    rtb.AppendText(entry.Text + "\r\n");
+                                }
+
+                                int totalLines = rtb.GetLineFromCharIndex(rtb.TextLength);
+                                if (totalLines > MaxLines) {
+                                    int cutIdx = rtb.GetFirstCharIndexFromLine(totalLines - MaxLines);
+                                    if (cutIdx > 0) {
+                                        rtb.Select(0, cutIdx);
+                                        rtb.ReadOnly = false;
+                                        rtb.SelectedText = "";
+                                        rtb.ReadOnly = true;
+                                        if (preserveSel) {
+                                            savedSelStart = Math.Max(0, savedSelStart - cutIdx);
+                                        }
+                                    }
+                                }
+
+                                if (preserveSel) {
+                                    rtb.Select(Math.Min(savedSelStart, rtb.TextLength), savedSelLen);
+                                } else {
+                                    rtb.SelectionStart = rtb.TextLength;
+                                    rtb.SelectionLength = 0;
+                                    rtb.ScrollToCaret();
+                                }
+                            } finally {
+                                SendMessage(rtb.Handle, WM_SETREDRAW, new IntPtr(1), IntPtr.Zero);
+                                rtb.Invalidate();
+                            }
+                        };
+
+                        f.FormClosing += delegate(object s, FormClosingEventArgs e) {
+                            if (!_shuttingDown && e.CloseReason == CloseReason.UserClosing) {
+                                e.Cancel = true;
+                                _visible = false;
+                                f.Hide();
+                                SyncHostButton(false);
+                            }
+                        };
+
+                        f.Shown += delegate {
+                            timer.Start();
+                        };
+
+                        // Force handle creation before signaling ready
+                        IntPtr h = f.Handle;
+                        _form = f;
+                        _rtb = rtb;
+                        _flushTimer = timer;
+                        ready.Set();
+
+                        Application.Run(f);
+                    } catch {
+                        ready.Set();
+                    } finally {
+                        if (_flushTimer != null) {
+                            try { _flushTimer.Stop(); _flushTimer.Dispose(); } catch { }
+                            _flushTimer = null;
+                        }
+                        if (ctx != null) { try { ctx.Dispose(); } catch { } }
+                        if (f != null && !f.IsDisposed) { try { f.Dispose(); } catch { } }
+                        if (monoFont != null) { try { monoFont.Dispose(); } catch { } }
+                        if (btnFont != null) { try { btnFont.Dispose(); } catch { } }
+                        _form = null;
+                        _rtb = null;
+                    }
+                });
+
+                _uiThread.SetApartmentState(ApartmentState.STA);
+                _uiThread.IsBackground = true;
+                _uiThread.Name = "WinUltix_ExpertConsoleUI";
+                _uiThread.Start();
+
+                ready.WaitOne(3000);
+                ready.Dispose();
             }
 
             public static bool Toggle() {
@@ -1892,127 +2112,85 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                 return _visible;
             }
 
-            private static void ClearConsoleBuffer(IntPtr hOut, bool isWt) {
-                if (hOut == IntPtr.Zero || hOut == new IntPtr(-1)) return;
-                uint written;
-                if (isWt) {
-                    string clearSeq = "\x1b[2J\x1b[3J\x1b[H";
-                    WriteConsoleW(hOut, clearSeq, (uint)clearSeq.Length, out written, IntPtr.Zero);
-                    return;
-                }
-
-                CONSOLE_SCREEN_BUFFER_INFO_EX csbi = new CONSOLE_SCREEN_BUFFER_INFO_EX();
-                csbi.cbSize = (uint)Marshal.SizeOf(typeof(CONSOLE_SCREEN_BUFFER_INFO_EX));
-                if (GetConsoleScreenBufferInfoEx(hOut, ref csbi)) {
-                    uint totalCells = (uint)((int)csbi.dwSize.X * (int)csbi.dwSize.Y);
-                    COORD origin = new COORD(0, 0);
-                    FillConsoleOutputCharacterW(hOut, ' ', totalCells, origin, out written);
-                    FillConsoleOutputAttribute(hOut, 0x0007, totalCells, origin, out written);
-                    SetConsoleCursorPosition(hOut, origin);
-                }
-            }
-
             public static void SetVisible(bool show) {
-                lock (_stateLock) {
-                    IntPtr hWnd = GetConsoleWindow();
+                lock (_lifecycleLock) {
                     if (show) {
-                        if (!_initialized) {
-                            _isWindowsTerminal = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WT_SESSION"));
-                        }
-                        if (hWnd == IntPtr.Zero) {
-                            AllocConsole();
-                            hWnd = GetConsoleWindow();
-                            _ownedConsole = true;
-                            _isWindowsTerminal = false;
-                        }
-                        if (hWnd != IntPtr.Zero && !_initialized) {
-                            SetConsoleTitleW("WinUltix - Live Expert Command & Output Stream");
-                            if (!_ctrlHandlerInstalled) {
-                                _ctrlHandlerInstalled = SetConsoleCtrlHandler(_ctrlHandler, true);
-                            }
-                            if (!_isWindowsTerminal) {
-                                IntPtr hMenu = GetSystemMenu(hWnd, false);
-                                if (hMenu != IntPtr.Zero && DeleteMenu(hMenu, SC_CLOSE, MF_BYCOMMAND)) {
-                                    _closeMenuDisabled = true;
-                                    DrawMenuBar(hWnd);
-                                }
-                            }
-                            IntPtr hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-                            uint outMode;
-                            if (hOut != IntPtr.Zero && GetConsoleMode(hOut, out outMode)) {
-                                SetConsoleMode(hOut, outMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-                            }
-                            if (!_isWindowsTerminal) {
-                                ApplyDarkThemeAndGeometry(hOut);
-                            }
-                            ClearConsoleBuffer(hOut, _isWindowsTerminal);
-
-                            IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
-                            uint inMode;
-                            if (hIn != IntPtr.Zero && GetConsoleMode(hIn, out inMode)) {
-                                if (!_ownedConsole && !_hasSavedInMode) {
-                                    _savedInMode = inMode;
-                                    _hasSavedInMode = true;
-                                }
-                                uint cleanIn = (inMode & ~(ENABLE_QUICK_EDIT_MODE | ENABLE_MOUSE_INPUT)) | ENABLE_EXTENDED_FLAGS;
-                                SetConsoleMode(hIn, cleanIn);
-                            }
-                            _initialized = true;
-                        }
-                        if (hWnd != IntPtr.Zero && !_isWindowsTerminal) {
-                            ShowWindow(hWnd, SW_SHOW);
-                        }
+                        EnsureWindowCreated();
                         _visible = true;
-                    } else {
-                        if (hWnd != IntPtr.Zero && !_isWindowsTerminal) {
-                            ShowWindow(hWnd, SW_HIDE);
+                        if (_form != null && !_form.IsDisposed && _form.IsHandleCreated) {
+                            try {
+                                _form.BeginInvoke((Action)delegate() {
+                                    if (_form != null && !_form.IsDisposed) {
+                                        if (!_form.Visible) _form.Show();
+                                        if (_form.WindowState == FormWindowState.Minimized) {
+                                            _form.WindowState = FormWindowState.Normal;
+                                        }
+                                        if (!_form.TopMost) {
+                                            SetWindowPos(_form.Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                                            SetWindowPos(_form.Handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                                        }
+                                        _form.BringToFront();
+                                        _form.Activate();
+                                        SetForegroundWindow(_form.Handle);
+                                    }
+                                });
+                            } catch { }
                         }
+                    } else {
                         _visible = false;
+                        if (_form != null && !_form.IsDisposed && _form.IsHandleCreated) {
+                            try {
+                                _form.BeginInvoke((Action)delegate() {
+                                    if (_form != null && !_form.IsDisposed) {
+                                        _form.Hide();
+                                    }
+                                });
+                            } catch { }
+                        }
                     }
                 }
+                SyncHostButton(show);
             }
 
             public static void Shutdown() {
-                lock (_stateLock) {
+                lock (_lifecycleLock) {
                     _visible = false;
-                    if (_ctrlHandlerInstalled) {
-                        SetConsoleCtrlHandler(_ctrlHandler, false);
-                        _ctrlHandlerInstalled = false;
+                    _shuttingDown = true;
+                    _hostButton = null;
+
+                    LogEntry discard;
+                    while (_queue.TryDequeue(out discard)) { }
+
+                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated) {
+                        try {
+                            _form.BeginInvoke((Action)delegate() {
+                                if (_form != null && !_form.IsDisposed) {
+                                    _form.Close();
+                                }
+                            });
+                        } catch { }
                     }
-                    if (!_ownedConsole && _hasSavedInMode) {
-                        IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
-                        if (hIn != IntPtr.Zero && hIn != new IntPtr(-1)) {
-                            SetConsoleMode(hIn, _savedInMode);
-                        }
-                        _hasSavedInMode = false;
+                    if (_uiThread != null && _uiThread.IsAlive) {
+                        try { _uiThread.Join(1500); } catch { }
                     }
-                    if (_isWindowsTerminal) {
-                        _initialized = false;
-                        return;
+                    _uiThread = null;
+                    _form = null;
+                    _rtb = null;
+                    _shuttingDown = false;
+
+                    if (_ownedIcon != null) {
+                        try { _ownedIcon.Dispose(); } catch { }
+                        _ownedIcon = null;
                     }
-                    IntPtr hWnd = GetConsoleWindow();
-                    if (hWnd != IntPtr.Zero) {
-                        if (_closeMenuDisabled && !_ownedConsole) {
-                            GetSystemMenu(hWnd, true);
-                            DrawMenuBar(hWnd);
-                            _closeMenuDisabled = false;
-                        }
-                        ShowWindow(hWnd, _ownedConsole ? SW_HIDE : SW_SHOW);
-                    }
-                    _initialized = false;
                 }
             }
 
             public static void WriteLine(string text, string ansiColor) {
-                if (!_visible || string.IsNullOrEmpty(text)) return;
-                lock (_writeLock) {
-                    IntPtr hOut = GetStdHandle(STD_OUTPUT_HANDLE);
-                    if (hOut == IntPtr.Zero || hOut == new IntPtr(-1)) return;
-                    // Reset only foreground (SGR 39) so background remains locked to attribute 0 (#121212)
-                    string payload = "\x1b[" + ansiColor + "m" + text + "\x1b[39m\r\n";
-                    uint written;
-                    WriteConsoleW(hOut, payload, (uint)payload.Length, out written, IntPtr.Zero);
-                }
+                if (!_visible || _shuttingDown || string.IsNullOrEmpty(text)) return;
+                _queue.Enqueue(new LogEntry {
+                    Text = text,
+                    ForeColor = MapAnsiColor(ansiColor)
+                });
             }
         }
     }
@@ -2240,6 +2418,7 @@ return $totalBytes
 function Grant-UltixRegistryKeyAccess {
 param(
 [Parameter(Mandatory=$true)][string]$RegistryPath,
+[switch]$Recursive,
 [switch]$PassThru
 )
 if ([string]::IsNullOrWhiteSpace($RegistryPath)) {
@@ -2269,11 +2448,13 @@ try {
 [WinUltix.PrivilegeEnabler]::EnablePrivilege("SeTakeOwnershipPrivilege")
 [WinUltix.PrivilegeEnabler]::EnablePrivilege("SeRestorePrivilege")
 $adminSid = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+$grantSingleKey = {
+param([string]$RelPath)
 $ownError = $null
 $keyOwn   = $null
 try {
 $keyOwn = $baseHive.OpenSubKey(
-$subKeyPath,
+$RelPath,
 [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
 [System.Security.AccessControl.RegistryRights]::TakeOwnership
 )
@@ -2290,13 +2471,13 @@ $keyOwn.Dispose()
 $ownError = $_
 }
 $keyAcl = $baseHive.OpenSubKey(
-$subKeyPath,
+$RelPath,
 [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
 ([System.Security.AccessControl.RegistryRights]::ReadPermissions -bor [System.Security.AccessControl.RegistryRights]::ChangePermissions)
 )
 if ($null -eq $keyAcl) {
 if ($null -ne $ownError) { throw $ownError.Exception }
-throw [System.IO.IOException]::new("Registry key not found: $RegistryPath")
+throw [System.IO.IOException]::new("Registry key not found: $RelPath")
 }
 try {
 $acl = $keyAcl.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
@@ -2311,6 +2492,30 @@ $acl.SetAccessRule($rule)
 $keyAcl.SetAccessControl($acl)
 } finally {
 $keyAcl.Dispose()
+}
+}
+& $grantSingleKey $subKeyPath
+if ($Recursive.IsPresent) {
+$stack = [System.Collections.Generic.Stack[string]]::new()
+$stack.Push($subKeyPath)
+while ($stack.Count -gt 0) {
+$curRel  = $stack.Pop()
+$enumKey = $baseHive.OpenSubKey($curRel, $false)
+if ($null -eq $enumKey) { continue }
+try {
+foreach ($childName in $enumKey.GetSubKeyNames()) {
+$childRel = "$curRel\$childName"
+try {
+& $grantSingleKey $childRel
+$stack.Push($childRel)
+} catch {
+$null = $_
+}
+}
+} finally {
+$enumKey.Dispose()
+}
+}
 }
 if ($PassThru.IsPresent) { return $true }
 } catch {
@@ -5631,7 +5836,7 @@ UIDisplayName = "Windows Update ETW Logs"
 Path          = "$env:windir\Logs\WindowsUpdate"
 Paths         = @("$env:windir\Logs\WindowsUpdate")
 Type          = "Files"
-ServiceGroup  = "None"
+ServiceGroup  = "WU"
 })
 $rules.Add(@{
 UIDisplayName = "CBS Servicing Logs (Logs\CBS)"
@@ -5996,6 +6201,61 @@ $total            = $Items.Count
 $current          = 0
 $totalLockedItems = 0
 $totalWarnings    = 0
+$servicesToManage = [System.Collections.Generic.List[string]]::new()
+$seenSvcNames     = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$needCbsTiKill    = $false
+foreach ($preItem in $Items) {
+$preRule = $preItem.ActionData
+if ($null -eq $preRule -or $preRule.Type -ne "Files") { continue }
+$grp = if ($preRule.ContainsKey("ServiceGroup")) {
+[string]$preRule.ServiceGroup
+} elseif ($preRule.UIDisplayName -match "Windows Update|Delivery Optimization") {
+"WU"
+} else {
+"None"
+}
+if ($grp -eq "WU") {
+foreach ($sn in @("dosvc", "bits", "wuauserv")) {
+if ($seenSvcNames.Add($sn)) { $servicesToManage.Add($sn) }
+}
+} elseif ($grp -eq "CBS") {
+if ($seenSvcNames.Add("TrustedInstaller")) { $servicesToManage.Add("TrustedInstaller") }
+$needCbsTiKill = $true
+}
+}
+$stoppedServices = [System.Collections.Generic.List[string]]::new()
+try {
+foreach ($svcName in $servicesToManage) {
+$svcObj = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+if ($null -ne $svcObj) {
+$isSvcRunning = ($svcObj.Status -eq 'Running' -or $svcObj.Status -eq 'StartPending')
+$svcObj.Dispose()
+if ($isSvcRunning) {
+$svcStopped = Stop-UltixService -ServiceName $svcName -Module "Z1_Cleanup" -PassThru
+if ($svcStopped) {
+$stoppedServices.Add($svcName)
+} else {
+$totalWarnings++
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [!] Service '$svcName' did not stop cleanly; held files may be skipped.")
+}
+}
+}
+}
+}
+if ($needCbsTiKill) {
+$tiRes = Stop-UltixProcess -Name @("TiWorker") -Module "Z1_Cleanup" -PassThru
+if ($tiRes.Found -gt 0) {
+if (-not $tiRes.AllTerminated) {
+$totalWarnings++
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [!] Failed to terminate $($tiRes.Failed)/$($tiRes.Found) TiWorker.exe instance(s); CBS.log may remain locked.")
+}
+} elseif ($tiRes.Killed -gt 0) {
+Start-Sleep -Milliseconds 300
+}
+}
+}
 foreach ($item in $Items) {
 $current++
 if ($null -ne $UltixSync) {
@@ -6111,55 +6371,10 @@ $UltixSync.Logs.Enqueue("    [!] Partial purge on ${path}: deleted $($dirStats.D
 }
 }
 elseif ($rule.Type -eq "Files") {
-$targetPaths = if ($rule.ContainsKey("Paths") -and $null -ne $rule.Paths) { $rule.Paths } else { @($rule.Path) }
-$svcGroup    = if ($rule.ContainsKey("ServiceGroup")) { $rule.ServiceGroup } else { "None" }
-$servicesToManage = switch ($svcGroup) {
-"WU"  { @("dosvc", "bits", "wuauserv") }
-"CBS" { @("TrustedInstaller") }
-default {
-if ($rule.UIDisplayName -match "Windows Update|Delivery Optimization") {
-@("dosvc", "bits", "wuauserv")
-} else {
-@()
-}
-}
-}
-$stoppedServices = [System.Collections.Generic.List[string]]::new()
-$ruleDeleted     = 0
-$ruleSkipped     = 0
-$ruleFirstErr    = ""
-try {
-foreach ($svcName in $servicesToManage) {
-$svcObj = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-if ($null -ne $svcObj) {
-$isSvcRunning = ($svcObj.Status -eq 'Running' -or $svcObj.Status -eq 'StartPending')
-$svcObj.Dispose()
-if ($isSvcRunning) {
-$svcStopped = Stop-UltixService -ServiceName $svcName -Module "Z1_Cleanup" -PassThru
-if ($svcStopped) {
-$stoppedServices.Add($svcName)
-} else {
-$totalWarnings++
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Service '$svcName' did not stop cleanly; held files may be skipped.")
-}
-}
-}
-}
-}
-if ($svcGroup -eq "CBS") {
-$tiRes = Stop-UltixProcess -Name @("TiWorker") -Module "Z1_Cleanup" -PassThru
-if ($tiRes.Found -gt 0) {
-if (-not $tiRes.AllTerminated) {
-$totalWarnings++
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Failed to terminate $($tiRes.Failed)/$($tiRes.Found) TiWorker.exe instance(s); CBS.log may remain locked.")
-}
-} elseif ($tiRes.Killed -gt 0) {
-Start-Sleep -Milliseconds 300
-}
-}
-}
+$targetPaths  = if ($rule.ContainsKey("Paths") -and $null -ne $rule.Paths) { $rule.Paths } else { @($rule.Path) }
+$ruleDeleted  = 0
+$ruleSkipped  = 0
+$ruleFirstErr = ""
 foreach ($tPath in $targetPaths) {
 if ([string]::IsNullOrWhiteSpace($tPath) -or -not (Test-Path -LiteralPath $tPath)) { continue }
 if (Test-Path -LiteralPath $tPath -PathType Leaf) {
@@ -6208,6 +6423,14 @@ $UltixSync.Logs.Enqueue("    [OK] Purged $ruleDeleted item(s) from $($rule.UIDis
 $UltixSync.Logs.Enqueue("    [OK] $($rule.UIDisplayName) is already clean.")
 }
 }
+}
+} catch {
+$totalWarnings++
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [!] Partial lock on $($rule.UIDisplayName): $($_.Exception.Message)")
+}
+}
+}
 } finally {
 foreach ($svcName in $stoppedServices) {
 if ($svcName -ne "TrustedInstaller") {
@@ -6221,14 +6444,6 @@ if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [!] Failed to restore service '$svcName': $($_.Exception.Message)")
 }
 }
-}
-}
-}
-}
-} catch {
-$totalWarnings++
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Partial lock on $($rule.UIDisplayName): $($_.Exception.Message)")
 }
 }
 }
@@ -7549,6 +7764,8 @@ if ($null -eq $svcKey) { continue }
 try {
 $svcType = $svcKey.GetValue("Type", $null)
 if ($null -ne $svcType -and (([int]$svcType -band 0x40) -ne 0)) { continue }
+$delFlag = $svcKey.GetValue("DeleteFlag", $null)
+if ($null -ne $delFlag -and [int]$delFlag -eq 1) { continue }
 $imagePath = [string]$svcKey.GetValue("ImagePath", "")
 } finally {
 $svcKey.Dispose()
@@ -7605,10 +7822,12 @@ param(
 if ($SelectedItems.Count -eq 0) { return }
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
 param([array]$Items)
-$total   = $Items.Count
-$current = 0
-$removed = 0
-$failed  = 0
+$total       = $Items.Count
+$current     = 0
+$removed     = 0
+$pendingBoot = 0
+$failed      = 0
+$hasDelSvc   = ($null -ne ([WinUltix.PrivilegeEnabler].GetMethod("DeleteServiceLive")))
 foreach ($item in $Items) {
 $current++
 if ($null -ne $UltixSync) {
@@ -7622,13 +7841,54 @@ $UltixSync.Logs.Enqueue("    [OK] Already absent: $($item.Name)")
 }
 continue
 }
+$handledByScm = $false
+if ($hasDelSvc) {
+Write-UltixExpertCommand -CommandText "[WinUltix.PrivilegeEnabler]::DeleteServiceLive('$($item.Name)')" -Module "Z1_Cleanup"
+$scmEc = [WinUltix.PrivilegeEnabler]::DeleteServiceLive([string]$item.Name)
+if ($scmEc -eq 0) {
+if (-not (Test-Path -LiteralPath $svcRegPath)) {
+Write-UltixExpertResult -OutputText "Deleted service '$($item.Name)' via live SCM" -ExitCode 0 -Module "Z1_Cleanup"
+$removed++
+$handledByScm = $true
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [OK] Purged via SCM: $($item.Name)")
+}
+} else {
+$delFlagVal = (Get-ItemProperty -LiteralPath $svcRegPath -Name "DeleteFlag" -ErrorAction SilentlyContinue).DeleteFlag
+if ($null -ne $delFlagVal -and [int]$delFlagVal -eq 1) {
+Write-UltixExpertResult -OutputText "Marked '$($item.Name)' for deletion on next reboot (DeleteFlag=1)" -ExitCode 0 -Module "Z1_Cleanup"
+$removed++
+$pendingBoot++
+$handledByScm = $true
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [OK] Marked for deletion by SCM (will purge on reboot): $($item.Name)")
+}
+} else {
+Write-UltixExpertResult -OutputText "SCM returned 0 but key remains without DeleteFlag; falling back to registry purge" -ExitCode 0 -Module "Z1_Cleanup"
+}
+}
+} elseif ($scmEc -eq 1072) {
+Write-UltixExpertResult -OutputText "Service '$($item.Name)' already marked for deletion by SCM (Win32: 1072)" -ExitCode 0 -Module "Z1_Cleanup"
+$removed++
+$pendingBoot++
+$handledByScm = $true
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [OK] Already marked for deletion by SCM (reboot required): $($item.Name)")
+}
+} elseif ($scmEc -eq 1060) {
+Write-UltixExpertResult -OutputText "Not registered in live SCM (Win32: 1060); falling back to direct registry purge" -ExitCode 0 -Module "Z1_Cleanup"
+} else {
+Write-UltixExpertResult -OutputText "SCM DeleteService failed (Win32: $scmEc); falling back to direct registry purge" -ExitCode 1 -Module "Z1_Cleanup"
+}
+}
+if ($handledByScm) { continue }
 try {
 try {
 Remove-UltixRegItem -Path $svcRegPath -IgnoreMissing -Module "Z1_Cleanup"
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-$aclGranted = Grant-UltixRegistryKeyAccess -RegistryPath $svcRegPath -PassThru
+} catch {
+$aclGranted = Grant-UltixRegistryKeyAccess -RegistryPath $svcRegPath -Recursive -PassThru
 if (-not $aclGranted) {
-throw [System.UnauthorizedAccessException]::new("ACL escalation failed on '$svcRegPath'.")
+throw [System.UnauthorizedAccessException]::new("Recursive ACL escalation failed on '$svcRegPath' (initial error: $($_.Exception.Message)).")
 }
 Remove-UltixRegItem -Path $svcRegPath -IgnoreMissing -Module "Z1_Cleanup"
 }
@@ -7655,8 +7915,9 @@ if ($removed -gt 0) {
 Set-UltixRebootRequired -Reason "Ghost Services"
 }
 return [PSCustomObject]@{
-Removed = $removed
-Failed  = $failed
+Removed     = $removed
+PendingBoot = $pendingBoot
+Failed      = $failed
 }
 } -OnComplete ({
 param($resObj)
@@ -7665,10 +7926,11 @@ if ($null -eq $resObj) {
 Write-GUI " -> Ghost services sweep completed.`n"
 return
 }
+$pendNote = if ($resObj.PendingBoot -gt 0) { " ($($resObj.PendingBoot) queued by SCM for next reboot)" } else { "" }
 if ($resObj.Removed -gt 0 -and $resObj.Failed -eq 0) {
-Write-GUI " -> [OK] Purged $($resObj.Removed) ghost service key(s) from registry. Reboot recommended to flush SCM cache.`n"
+Write-GUI " -> [OK] Purged $($resObj.Removed) ghost service key(s)$pendNote. Reboot recommended to flush SCM cache.`n"
 } elseif ($resObj.Removed -gt 0 -and $resObj.Failed -gt 0) {
-Write-GUI " -> [!] Partial purge: removed $($resObj.Removed) ghost service key(s), $($resObj.Failed) failed/locked. Reboot recommended to flush SCM cache.`n"
+Write-GUI " -> [!] Partial purge: removed $($resObj.Removed) ghost service key(s)$pendNote, $($resObj.Failed) failed/locked. Reboot recommended to flush SCM cache.`n"
 } elseif ($resObj.Failed -gt 0) {
 Write-GUI " -> [!] Failed to remove $($resObj.Failed) ghost service key(s) (locked by OS/ACL).`n"
 } else {
@@ -20215,6 +20477,7 @@ $global:infoBox.DetectUrls = $false
 $global:infoBox.ScrollBars = "Vertical"
 $global:infoBox.Font = $fntInfoBox
 $global:infoBox.Anchor = 'Top, Bottom, Left, Right'
+$global:infoBox.Add_HandleCreated({ [WinUltix.NativeMethods]::EnableDarkScrollbars($this.Handle) })
 Write-UltixSystemBanner -StatusMessage "Ready for deployment. Modular architecture loaded successfully." -ShowQuickGuide
 $global:tabControl = New-Object WinUltix.DarkTabControl
 $global:tabControl.Font = Get-UltixFont -Role "TabHeader"
@@ -20248,22 +20511,18 @@ $global:btnExpertConsole.FlatStyle = "Flat"
 $global:btnExpertConsole.Anchor = 'Bottom, Right'
 $global:btnExpertConsole.AccessibleName = "FooterButton"
 $global:btnExpertConsole.Font = Get-UltixFittedFont -Control $global:btnExpertConsole -Role "FooterButton"
-$global:btnExpertConsole.Add_MouseEnter({ Show-Description "Toggles the live Win32 Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." })
+[WinUltix.ExpertConsole]::BindHostButton($global:btnExpertConsole)
+$global:btnExpertConsole.Add_MouseEnter({ Show-Description "Toggles the dedicated live Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." })
 $global:btnExpertConsole.Add_MouseLeave({ Restore-Log })
 $global:btnExpertConsole.Add_Click({
+Initialize-WinUltixIcon
+if ($null -ne $global:UltixAppIcon) {
+[WinUltix.ExpertConsole]::SetIcon($global:UltixAppIcon)
+}
 $isNowOpen = [WinUltix.ExpertConsole]::Toggle()
 if ($isNowOpen) {
-$global:btnExpertConsole.Text = "[ Expert: ON ]"
-$global:btnExpertConsole.BackColor = [System.Drawing.Color]::FromArgb(255, 165, 85, 15)
-$global:btnExpertConsole.ForeColor = [System.Drawing.Color]::White
-$global:btnExpertConsole.Update()
-Write-UltixExpertCommand -CommandText "Expert Command & Output Stream attached (PID: $PID | Console Host Active)" -Module "SYSTEM"
-Write-UltixExpertResult -OutputText "[TIP] Drag to select + Enter/Ctrl+C to copy (QuickEdit pause disabled)." -ExitCode 0 -Module "SYSTEM"
-} else {
-$global:btnExpertConsole.Text = "[ Expert: OFF ]"
-$global:btnExpertConsole.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$global:btnExpertConsole.ForeColor = [System.Drawing.Color]::LightGray
-$global:btnExpertConsole.Update()
+Write-UltixExpertCommand -CommandText "Expert Command & Output Stream attached (PID: $PID | Dedicated STA Console Active)" -Module "SYSTEM"
+Write-UltixExpertResult -OutputText "[TIP] Closing [X] safely hides this window. Use toolbar for Clear, Copy All, Auto-Scroll, or On Top." -ExitCode 0 -Module "SYSTEM"
 }
 })
 $global:btnFontDec = New-Object System.Windows.Forms.Button
