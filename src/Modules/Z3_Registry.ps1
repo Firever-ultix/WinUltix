@@ -1378,7 +1378,7 @@ function Clear-StartMenu {
 
             & $ensureExplorerRunning 800
 
-            # Stage 6: Trigger native compilation via Core_Helpers [WinUltix.AppActivator] COM interop
+            # Stage 6: Trigger native compilation via Core_Runtime [WinUltix.AppActivator] COM interop
             if ($null -ne $UltixSync) { $UltixSync.Progress = 75 }
             & $logLine " -> [5/7] Invoking COM IApplicationActivationManager to compile clean start2.bin..."
             try {

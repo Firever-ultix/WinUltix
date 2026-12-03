@@ -2,7 +2,7 @@
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # CORE_ENGINE.PS1 - OS WRAPPERS, NETWORK DATA & RUNSPACE ENGINE
-# Zero-WMI OS/registry/service/process wrappers, Expert Console audit streamers, DNS/DoH catalog & active NIC resolver, and async Runspace dispatcher ().
+# Zero-WMI OS/registry/service/process wrappers, Expert Console audit streamers, DNS/DoH catalog & active NIC resolver, and async Runspace dispatcher ($UltixSync).
 # ==========================================
 
 # ------------------------------------------

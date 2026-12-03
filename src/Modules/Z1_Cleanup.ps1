@@ -206,7 +206,7 @@ function Get-CleanupState {
             @{ Name = "GOG Galaxy"; DetectDir = "$env:ProgramData\GOG.com\Galaxy"; Path = "$env:ProgramData\GOG.com\Galaxy\webcache" }
         )
 
-        # Dynamic profile resolution via Core_Helpers Get-UltixUserProfiles (Zero hardcoded C:\Users)
+        # Dynamic profile resolution via Core_Engine Get-UltixUserProfiles (Zero hardcoded C:\Users)
         foreach ($prof in (Get-UltixUserProfiles)) {
             $usr  = $prof.UserName
             $base = $prof.LocalPath
