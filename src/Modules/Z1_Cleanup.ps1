@@ -1,4 +1,4 @@
-﻿# ==========================================
+# ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # Z1_CLEANUP.PS1 - CLEANUP MODULE
@@ -115,7 +115,6 @@ function Get-CleanupState {
                 DetectDir = "AppData\Local\Opera Software\Opera Stable"
                 RelPaths  = @(
                     "AppData\Local\Opera Software\Opera Stable\Cache",
-                    "AppData\Local\Opera Software\Opera Stable\Cache\Cache_Data",
                     "AppData\Local\Opera Software\Opera Stable\Network\Cache",
                     "AppData\Local\Opera Software\Opera Stable\Code Cache",
                     "AppData\Local\Opera Software\Opera Stable\GPUCache"
@@ -126,7 +125,6 @@ function Get-CleanupState {
                 DetectDir = "AppData\Local\Opera Software\Opera GX Stable"
                 RelPaths  = @(
                     "AppData\Local\Opera Software\Opera GX Stable\Cache",
-                    "AppData\Local\Opera Software\Opera GX Stable\Cache\Cache_Data",
                     "AppData\Local\Opera Software\Opera GX Stable\Network\Cache",
                     "AppData\Local\Opera Software\Opera GX Stable\Code Cache",
                     "AppData\Local\Opera Software\Opera GX Stable\GPUCache"
@@ -137,7 +135,6 @@ function Get-CleanupState {
                 DetectDir = "AppData\Roaming\discord"
                 RelPaths  = @(
                     "AppData\Roaming\discord\Cache",
-                    "AppData\Roaming\discord\Cache\Cache_Data",
                     "AppData\Roaming\discord\Code Cache",
                     "AppData\Roaming\discord\GPUCache"
                 )
@@ -353,103 +350,6 @@ function Invoke-InteractiveCleanup {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
         param([array]$Items)
 
-        $purgeDirectory = {
-            param([string]$RootPath, [hashtable]$Stats)
-            $walkStack  = [System.Collections.Generic.Stack[string]]::new()
-            $dirsToTrim = [System.Collections.Generic.Stack[string]]::new()
-            $walkStack.Push($RootPath)
-
-            while ($walkStack.Count -gt 0) {
-                $curDir = $walkStack.Pop()
-
-                try {
-                    foreach ($fPath in [System.IO.Directory]::EnumerateFiles($curDir)) {
-                        try {
-                            $fAttr = [System.IO.File]::GetAttributes($fPath)
-                            if (($fAttr -band ([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System)) -ne 0) {
-                                [System.IO.File]::SetAttributes($fPath, [System.IO.FileAttributes]::Normal)
-                            }
-                        } catch { }
-                        try {
-                            [System.IO.File]::Delete($fPath)
-                            $Stats.Deleted++
-                        } catch {
-                            $Stats.Skipped++
-                            if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-                                $Stats.FirstError = $_.Exception.Message
-                            }
-                        }
-                    }
-                } catch {
-                    $Stats.Skipped++
-                    if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-                        $Stats.FirstError = $_.Exception.Message
-                    }
-                }
-
-                try {
-                    foreach ($subDir in [System.IO.Directory]::EnumerateDirectories($curDir)) {
-                        $isReparse = $false
-                        try {
-                            $dAttr = [System.IO.File]::GetAttributes($subDir)
-                            $isReparse = (($dAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-                        } catch { }
-
-                        if ($isReparse) {
-                            try {
-                                [System.IO.Directory]::Delete($subDir, $false)
-                                $Stats.Deleted++
-                            } catch {
-                                $Stats.Skipped++
-                                if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-                                    $Stats.FirstError = $_.Exception.Message
-                                }
-                            }
-                        } else {
-                            $walkStack.Push($subDir)
-                            $dirsToTrim.Push($subDir)
-                        }
-                    }
-                } catch {
-                    $Stats.Skipped++
-                    if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-                        $Stats.FirstError = $_.Exception.Message
-                    }
-                }
-            }
-
-            while ($dirsToTrim.Count -gt 0) {
-                $dirPath = $dirsToTrim.Pop()
-                try {
-                    $dAttr = [System.IO.File]::GetAttributes($dirPath)
-                    $stripMask = ([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System)
-                    if (($dAttr -band $stripMask) -ne 0) {
-                        $cleanAttr = ($dAttr -band (-bnot $stripMask))
-                        if ($cleanAttr -eq 0) { $cleanAttr = [System.IO.FileAttributes]::Directory }
-                        [System.IO.File]::SetAttributes($dirPath, $cleanAttr)
-                    }
-                } catch { }
-                try {
-                    [System.IO.Directory]::Delete($dirPath, $false)
-                    $Stats.Deleted++
-                } catch {
-                    $stillHasEntries = $false
-                    try {
-                        $enum = [System.IO.Directory]::EnumerateFileSystemEntries($dirPath).GetEnumerator()
-                        try { $stillHasEntries = $enum.MoveNext() } finally { $enum.Dispose() }
-                    } catch {
-                        $stillHasEntries = $false
-                    }
-                    if (-not $stillHasEntries) {
-                        $Stats.Skipped++
-                        if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-                            $Stats.FirstError = $_.Exception.Message
-                        }
-                    }
-                }
-            }
-        }
-
         $total            = $Items.Count
         $current          = 0
         $totalLockedItems = 0
@@ -488,8 +388,12 @@ function Invoke-InteractiveCleanup {
             foreach ($svcName in $servicesToManage) {
                 $svcObj = Get-Service -Name $svcName -ErrorAction SilentlyContinue
                 if ($null -ne $svcObj) {
-                    $isSvcRunning = ($svcObj.Status -eq 'Running' -or $svcObj.Status -eq 'StartPending')
-                    $svcObj.Dispose()
+                    $isSvcRunning = $false
+                    try {
+                        $isSvcRunning = ($svcObj.Status -eq 'Running' -or $svcObj.Status -eq 'StartPending')
+                    } finally {
+                        $svcObj.Dispose()
+                    }
                     if ($isSvcRunning) {
                         $svcStopped = Stop-UltixService -ServiceName $svcName -Module "Z1_Cleanup" -PassThru
                         if ($svcStopped) {
@@ -613,32 +517,18 @@ function Invoke-InteractiveCleanup {
                                 }
                             }
 
-                            $dirStats = @{ Deleted = 0; Skipped = 0; FirstError = "" }
-                            try {
-                                [void](Invoke-UltixStep -Command "Remove-Item -LiteralPath '$path\*' -Recurse -Force" -Action {
-                                    & $purgeDirectory $path $dirStats
-                                    if ($dirStats.Skipped -gt 0) {
-                                        throw "Partial purge ($path): deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError))"
-                                    }
-                                    if ($dirStats.Deleted -gt 0) {
-                                        "Purged $($dirStats.Deleted) item(s) from NTFS Recycle Bin: $path"
-                                    } else {
-                                        "NTFS Recycle Bin already empty: $path"
-                                    }
-                                } -Module "Z1_Cleanup")
-
-                                if ($null -ne $UltixSync) {
-                                    if ($dirStats.Deleted -gt 0) {
-                                        $UltixSync.Logs.Enqueue("    [OK] Purged $($dirStats.Deleted) item(s) from $path.")
-                                    } else {
-                                        $UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
-                                    }
-                                }
-                            } catch {
-                                $totalLockedItems += $dirStats.Skipped
+                            $dirRes = Remove-UltixDirectoryTree -Path $path -KeepRoot -Module "Z1_Cleanup"
+                            if ($dirRes.Skipped -gt 0) {
+                                $totalLockedItems += $dirRes.Skipped
                                 $totalWarnings++
                                 if ($null -ne $UltixSync) {
-                                    $UltixSync.Logs.Enqueue("    [!] Partial purge on ${path}: deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError)).")
+                                    $UltixSync.Logs.Enqueue("    [!] Partial purge on ${path}: deleted $($dirRes.Deleted), locked/skipped $($dirRes.Skipped) ($($dirRes.FirstError)).")
+                                }
+                            } elseif ($null -ne $UltixSync) {
+                                if ($dirRes.Deleted -gt 0) {
+                                    $UltixSync.Logs.Enqueue("    [OK] Purged $($dirRes.Deleted) item(s) from $path.")
+                                } else {
+                                    $UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
                                 }
                             }
                         }
@@ -664,24 +554,11 @@ function Invoke-InteractiveCleanup {
                                     if ([string]::IsNullOrEmpty($ruleFirstErr)) { $ruleFirstErr = $_.Exception.Message }
                                 }
                             } else {
-                                $dirStats = @{ Deleted = 0; Skipped = 0; FirstError = "" }
-                                try {
-                                    [void](Invoke-UltixStep -Command "Remove-Item -LiteralPath '$tPath\*' -Recurse -Force" -Action {
-                                        & $purgeDirectory $tPath $dirStats
-                                        if ($dirStats.Skipped -gt 0) {
-                                            throw "Partial purge ($tPath): deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError))"
-                                        }
-                                        if ($dirStats.Deleted -gt 0) {
-                                            "Emptied directory ($($dirStats.Deleted) item(s)): $tPath"
-                                        } else {
-                                            "Directory already empty: $tPath"
-                                        }
-                                    } -Module "Z1_Cleanup")
-                                    $ruleDeleted += $dirStats.Deleted
-                                } catch {
-                                    $ruleDeleted += $dirStats.Deleted
-                                    $ruleSkipped += $dirStats.Skipped
-                                    if ([string]::IsNullOrEmpty($ruleFirstErr)) { $ruleFirstErr = $dirStats.FirstError }
+                                $dirRes = Remove-UltixDirectoryTree -Path $tPath -KeepRoot -Module "Z1_Cleanup"
+                                $ruleDeleted += $dirRes.Deleted
+                                $ruleSkipped += $dirRes.Skipped
+                                if ($dirRes.Skipped -gt 0 -and [string]::IsNullOrEmpty($ruleFirstErr)) {
+                                    $ruleFirstErr = $dirRes.FirstError
                                 }
                             }
                         }
@@ -726,16 +603,18 @@ function Invoke-InteractiveCleanup {
         }
 
         return [PSCustomObject]@{
-            LockedItems = $totalLockedItems
-            Warnings    = $totalWarnings
+            UltixCleanupResult = $true
+            LockedItems        = $totalLockedItems
+            Warnings           = $totalWarnings
         }
     } -OnComplete {
-        param($resObj)
+        param($taskOut)
         Update-Progress 0
+        $resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixCleanupResult").Count -gt 0 }) | Select-Object -Last 1
         if ($null -ne $resObj -and ($resObj.LockedItems -gt 0 -or $resObj.Warnings -gt 0)) {
-            Write-GUI " -> Cleanup completed with warnings ($($resObj.LockedItems) locked/skipped item(s), $($resObj.Warnings) warning(s)).`n"
+            Write-GUI " -> [!] Cleanup finished with warnings ($($resObj.LockedItems) locked/skipped item(s), $($resObj.Warnings) warning(s)).`n"
         } else {
-            Write-GUI " -> Cleanup operation completed.`n"
+            Write-GUI " -> [OK] Cleanup operation completed.`n"
         }
     }
 }
@@ -760,19 +639,19 @@ function Get-DriverStoreOrphans_Worker {
 
     # 2. Fast native Win32 Registry traversal across HKLM\SYSTEM\CurrentControlSet\Enum (ROOT, SWD, USB, PCI, HID)
     $boundDeviceIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $enumRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
+    $enumRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
     if ($null -ne $enumRoot) {
         try {
             foreach ($busName in $enumRoot.GetSubKeyNames()) {
-                $busKey = $enumRoot.OpenSubKey($busName, $false)
+                $busKey = try { $enumRoot.OpenSubKey($busName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                 if ($null -eq $busKey) { continue }
                 try {
                     foreach ($devName in $busKey.GetSubKeyNames()) {
-                        $devKey = $busKey.OpenSubKey($devName, $false)
+                        $devKey = try { $busKey.OpenSubKey($devName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                         if ($null -eq $devKey) { continue }
                         try {
                             foreach ($instName in $devKey.GetSubKeyNames()) {
-                                $instKey = $devKey.OpenSubKey($instName, $false)
+                                $instKey = try { $devKey.OpenSubKey($instName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                                 if ($null -eq $instKey) { continue }
                                 try {
                                     $drvLink = [string]$instKey.GetValue("Driver", "")
@@ -803,17 +682,17 @@ function Get-DriverStoreOrphans_Worker {
     [void]$alwaysLockClasses.Add("{e2f84ce7-8efa-411c-aa69-97454ca4cb57}") # Extension INF Class
     [void]$alwaysLockClasses.Add("{5c4c3332-344d-483c-8739-259e934c9cc8}") # SoftwareComponent Class
 
-    $classRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
+    $classRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
     if ($null -ne $classRoot) {
         try {
             foreach ($clsGuid in $classRoot.GetSubKeyNames()) {
-                $clsKey = $classRoot.OpenSubKey($clsGuid, $false)
+                $clsKey = try { $classRoot.OpenSubKey($clsGuid, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                 if ($null -eq $clsKey) { continue }
                 try {
                     $isAlwaysLockedClass = $alwaysLockClasses.Contains($clsGuid)
                     foreach ($subName in $clsKey.GetSubKeyNames()) {
                         if ($subName -notmatch '^\d{4}$') { continue }
-                        $subKey = $clsKey.OpenSubKey($subName, $false)
+                        $subKey = try { $clsKey.OpenSubKey($subName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                         if ($null -eq $subKey) { continue }
                         try {
                             $infPath = [string]$subKey.GetValue("InfPath", "")
@@ -840,19 +719,19 @@ function Get-DriverStoreOrphans_Worker {
 
     # 3b. Protect active V3/V4 Print Subsystem drivers referenced under Control\Print\Environments
     $activePrintFolders = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $printEnvRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Print\Environments", $false)
+    $printEnvRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Print\Environments", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
     if ($null -ne $printEnvRoot) {
         try {
             foreach ($archName in $printEnvRoot.GetSubKeyNames()) {
-                $driversRoot = $printEnvRoot.OpenSubKey("$archName\Drivers", $false)
+                $driversRoot = try { $printEnvRoot.OpenSubKey("$archName\Drivers", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                 if ($null -eq $driversRoot) { continue }
                 try {
                     foreach ($verName in $driversRoot.GetSubKeyNames()) {
-                        $verKey = $driversRoot.OpenSubKey($verName, $false)
+                        $verKey = try { $driversRoot.OpenSubKey($verName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                         if ($null -eq $verKey) { continue }
                         try {
                             foreach ($prnDrvName in $verKey.GetSubKeyNames()) {
-                                $prnKey = $verKey.OpenSubKey($prnDrvName, $false)
+                                $prnKey = try { $verKey.OpenSubKey($prnDrvName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                                 if ($null -eq $prnKey) { continue }
                                 try {
                                     $pInf = [string]$prnKey.GetValue("InfPath", "")
@@ -884,12 +763,12 @@ function Get-DriverStoreOrphans_Worker {
     $repoBase  = "$env:SystemRoot\System32\DriverStore\FileRepository"
     $oemToRepo = @{}
 
-    $drvInfRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverInfFiles", $false)
+    $drvInfRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverInfFiles", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
     if ($null -ne $drvInfRoot) {
         try {
             foreach ($infKeyName in $drvInfRoot.GetSubKeyNames()) {
                 if ($infKeyName -notmatch '^(?i)(oem\d+\.inf)$') { continue }
-                $infKey = $drvInfRoot.OpenSubKey($infKeyName, $false)
+                $infKey = try { $drvInfRoot.OpenSubKey($infKeyName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                 if ($null -eq $infKey) { continue }
                 try {
                     $pkgFolder = [string]$infKey.GetValue("", "")
@@ -909,11 +788,11 @@ function Get-DriverStoreOrphans_Worker {
         }
     }
 
-    $drvDbRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverPackages", $false)
+    $drvDbRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverPackages", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
     if ($null -ne $drvDbRoot) {
         try {
             foreach ($pkgName in $drvDbRoot.GetSubKeyNames()) {
-                $pkgKey = $drvDbRoot.OpenSubKey($pkgName, $false)
+                $pkgKey = try { $drvDbRoot.OpenSubKey($pkgName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                 if ($null -eq $pkgKey) { continue }
                 try {
                     $oemVal = [string]$pkgKey.GetValue("", "")
@@ -1016,7 +895,7 @@ function Show-DriverStoreSweeper {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock $sb -OnComplete ({
         param($output)
         Update-Progress 0
-        [array]$allDrv = @($output | Where-Object { $null -ne $_ })
+        [array]$allDrv = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject -and $null -ne $_.PSObject.Properties["OemInf"] })
         $orphans = @($allDrv | Where-Object { -not $_.IsLocked })
         $totalOrphanMB = [math]::Round((($orphans | Measure-Object -Property SizeMB -Sum).Sum), 2)
 
@@ -1094,21 +973,29 @@ function Show-DriverStoreSweeper {
             }
 
             return [PSCustomObject]@{
-                ReclaimedMB = [math]::Round($freedMB, 2)
-                Removed     = $removedCount
-                RebootReq   = $rebootCount
-                Skipped     = $skippedCount
+                UltixDriverSweepResult = $true
+                ReclaimedMB            = [math]::Round($freedMB, 2)
+                Removed                = $removedCount
+                RebootReq              = $rebootCount
+                Skipped                = $skippedCount
             }
         } -OnComplete ({
-            param($resObj)
+            param($taskOut)
             Update-Progress 0
+            $resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixDriverSweepResult").Count -gt 0 }) | Select-Object -Last 1
             if ($null -eq $resObj) {
                 Write-GUI " -> DriverStore sweep completed.`n"
                 return
             }
             $rbNote = if ($resObj.RebootReq -gt 0) { " | Reboot required for $($resObj.RebootReq) package(s)" } else { "" }
             $skNote = if ($resObj.Skipped -gt 0) { " | Skipped: $($resObj.Skipped)" } else { "" }
-            Write-GUI " -> DriverStore sweep completed. Purged: $($resObj.Removed) ($($resObj.ReclaimedMB) MB reclaimed$skNote$rbNote).`n"
+            if ($resObj.Removed -eq 0 -and $resObj.Skipped -gt 0) {
+                Write-GUI " -> [!] DriverStore sweep finished: 0 purged ($($resObj.Skipped) protected/skipped$rbNote).`n"
+            } elseif ($resObj.Skipped -gt 0) {
+                Write-GUI " -> [!] DriverStore sweep finished with warnings: $($resObj.Removed) purged ($($resObj.ReclaimedMB) MB reclaimed$skNote$rbNote).`n"
+            } else {
+                Write-GUI " -> [OK] DriverStore sweep completed: $($resObj.Removed) purged ($($resObj.ReclaimedMB) MB reclaimed$rbNote).`n"
+            }
         }.GetNewClosure())
     }.GetNewClosure())
 }
@@ -1126,19 +1013,19 @@ function Get-InstallerOrphans_Worker {
     $patchLookup    = @{}
     $activePatchIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
-    $userDataRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData", $false)
+    $userDataRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
     if ($null -ne $userDataRoot) {
         try {
             foreach ($sidName in $userDataRoot.GetSubKeyNames()) {
-                $sidKey = $userDataRoot.OpenSubKey($sidName, $false)
+                $sidKey = try { $userDataRoot.OpenSubKey($sidName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                 if ($null -eq $sidKey) { continue }
                 try {
                     # Collect registered patches metadata first
-                    $patchesKey = $sidKey.OpenSubKey("Patches", $false)
+                    $patchesKey = try { $sidKey.OpenSubKey("Patches", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                     if ($null -ne $patchesKey) {
                         try {
                             foreach ($patchId in $patchesKey.GetSubKeyNames()) {
-                                $pKey = $patchesKey.OpenSubKey($patchId, $false)
+                                $pKey = try { $patchesKey.OpenSubKey($patchId, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                                 if ($null -eq $pKey) { continue }
                                 try {
                                     $lp = [string]$pKey.GetValue("LocalPackage", "")
@@ -1159,14 +1046,14 @@ function Get-InstallerOrphans_Worker {
                     }
 
                     # Collect installed products and their active patch bindings
-                    $prodsKey = $sidKey.OpenSubKey("Products", $false)
+                    $prodsKey = try { $sidKey.OpenSubKey("Products", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                     if ($null -ne $prodsKey) {
                         try {
                             foreach ($prodGuid in $prodsKey.GetSubKeyNames()) {
-                                $prodKey = $prodsKey.OpenSubKey($prodGuid, $false)
+                                $prodKey = try { $prodsKey.OpenSubKey($prodGuid, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                                 if ($null -eq $prodKey) { continue }
                                 try {
-                                    $instPropKey = $prodKey.OpenSubKey("InstallProperties", $false)
+                                    $instPropKey = try { $prodKey.OpenSubKey("InstallProperties", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                                     if ($null -ne $instPropKey) {
                                         try {
                                             $lp = [string]$instPropKey.GetValue("LocalPackage", "")
@@ -1184,7 +1071,7 @@ function Get-InstallerOrphans_Worker {
                                         }
                                     }
 
-                                    $prodPatchesKey = $prodKey.OpenSubKey("Patches", $false)
+                                    $prodPatchesKey = try { $prodKey.OpenSubKey("Patches", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                                     if ($null -ne $prodPatchesKey) {
                                         try {
                                             foreach ($boundPatchId in $prodPatchesKey.GetSubKeyNames()) {
@@ -1226,11 +1113,11 @@ function Get-InstallerOrphans_Worker {
 
     # Cross-check standard Uninstall keys (x64 & WOW6432Node) via native Registry API
     foreach ($uninstSubPath in @("SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) {
-        $uninstRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($uninstSubPath, $false)
+        $uninstRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($uninstSubPath, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
         if ($null -eq $uninstRoot) { continue }
         try {
             foreach ($uName in $uninstRoot.GetSubKeyNames()) {
-                $uKey = $uninstRoot.OpenSubKey($uName, $false)
+                $uKey = try { $uninstRoot.OpenSubKey($uName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                 if ($null -eq $uKey) { continue }
                 try {
                     $lp = [string]$uKey.GetValue("LocalPackage", "")
@@ -1258,11 +1145,11 @@ function Get-InstallerOrphans_Worker {
     foreach ($prof in (Get-UltixUserProfiles)) {
         if (-not $prof.IsHiveLoaded -or $prof.SID -notmatch '^S-1-5-21-') { continue }
         foreach ($uRel in @("Software\Microsoft\Windows\CurrentVersion\Uninstall", "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) {
-            $uUserRoot = [Microsoft.Win32.Registry]::Users.OpenSubKey("$($prof.SID)\$uRel", $false)
+            $uUserRoot = try { [Microsoft.Win32.Registry]::Users.OpenSubKey("$($prof.SID)\$uRel", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
             if ($null -eq $uUserRoot) { continue }
             try {
                 foreach ($uName in $uUserRoot.GetSubKeyNames()) {
-                    $uKey = $uUserRoot.OpenSubKey($uName, $false)
+                    $uKey = try { $uUserRoot.OpenSubKey($uName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
                     if ($null -eq $uKey) { continue }
                     try {
                         $lp = [string]$uKey.GetValue("LocalPackage", "")
@@ -1329,7 +1216,7 @@ function Get-InstallerOrphans_Worker {
                 } catch {
                 } finally {
                     if ($null -ne $sumInfo) {
-                        [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sumInfo)
+                        [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($sumInfo)
                     }
                 }
             }
@@ -1401,7 +1288,7 @@ function Show-InstallerSweeper {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock $sb -OnComplete ({
         param($output)
         Update-Progress 0
-        [array]$allItems = @($output | Where-Object { $null -ne $_ })
+        [array]$allItems = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject -and $null -ne $_.PSObject.Properties["FullPath"] })
         $orphans = @($allItems | Where-Object { -not $_.IsLocked })
         $totalOrphanMB = [math]::Round((($orphans | Measure-Object -Property SizeMB -Sum).Sum), 2)
 
@@ -1455,105 +1342,15 @@ function Show-InstallerSweeper {
                 $cmdClosed = $false
                 try {
                     if ($pkg.IsDirectory) {
-                        Write-UltixExpertCommand -CommandText "Remove-Item -LiteralPath '$($pkg.FullPath)\*' -Recurse -Force" -Module "Z1_Cleanup"
-                        $cmdLogged = $true
-
-                        $pcDeleted    = 0
-                        $pcSkipped    = 0
-                        [int64]$pcBytes = 0
-                        $pcFirstErr   = ""
-
-                        $walkStack  = [System.Collections.Generic.Stack[string]]::new()
-                        $dirsToTrim = [System.Collections.Generic.Stack[string]]::new()
-                        $walkStack.Push($pkg.FullPath)
-
-                        while ($walkStack.Count -gt 0) {
-                            $curDir = $walkStack.Pop()
-
-                            try {
-                                foreach ($fPath in [System.IO.Directory]::EnumerateFiles($curDir)) {
-                                    $fLen = [int64]0
-                                    try { $fLen = ([System.IO.FileInfo]::new($fPath)).Length } catch { }
-                                    try { [System.IO.File]::SetAttributes($fPath, [System.IO.FileAttributes]::Normal) } catch { }
-                                    try {
-                                        [System.IO.File]::Delete($fPath)
-                                        $pcDeleted++
-                                        $pcBytes += $fLen
-                                    } catch {
-                                        $pcSkipped++
-                                        if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-                                    }
-                                }
-                            } catch {
-                                $pcSkipped++
-                                if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-                            }
-
-                            try {
-                                foreach ($subDir in [System.IO.Directory]::EnumerateDirectories($curDir)) {
-                                    $isReparse = $false
-                                    try {
-                                        $isReparse = (([System.IO.File]::GetAttributes($subDir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-                                    } catch { }
-                                    if ($isReparse) {
-                                        try {
-                                            [System.IO.Directory]::Delete($subDir, $false)
-                                            $pcDeleted++
-                                        } catch {
-                                            $pcSkipped++
-                                            if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-                                        }
-                                    } else {
-                                        $walkStack.Push($subDir)
-                                        $dirsToTrim.Push($subDir)
-                                    }
-                                }
-                            } catch {
-                                $pcSkipped++
-                                if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-                            }
-                        }
-
-                        while ($dirsToTrim.Count -gt 0) {
-                            $dPath = $dirsToTrim.Pop()
-                            try {
-                                $dAttr = [System.IO.File]::GetAttributes($dPath)
-                                if (($dAttr -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-                                    $cleanAttr = ($dAttr -band (-bnot [System.IO.FileAttributes]::ReadOnly))
-                                    if ($cleanAttr -eq 0) { $cleanAttr = [System.IO.FileAttributes]::Directory }
-                                    [System.IO.File]::SetAttributes($dPath, $cleanAttr)
-                                }
-                            } catch { }
-                            try {
-                                [System.IO.Directory]::Delete($dPath, $false)
-                                $pcDeleted++
-                            } catch {
-                                $stillHasEntries = $false
-                                try {
-                                    $enum = [System.IO.Directory]::EnumerateFileSystemEntries($dPath).GetEnumerator()
-                                    try { $stillHasEntries = $enum.MoveNext() } finally { $enum.Dispose() }
-                                } catch {
-                                    $stillHasEntries = $false
-                                }
-                                if (-not $stillHasEntries) {
-                                    $pcSkipped++
-                                    if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-                                }
-                            }
-                        }
-
-                        $actualMB = [math]::Round($pcBytes / 1MB, 2)
+                        $dirRes   = Remove-UltixDirectoryTree -Path $pkg.FullPath -KeepRoot -Module "Z1_Cleanup"
+                        $actualMB = [math]::Round($dirRes.BytesFreed / 1MB, 2)
                         $freedMB += $actualMB
 
-                        if ($pcSkipped -gt 0) {
+                        if ($dirRes.Skipped -gt 0) {
                             $failedItems++
-                            Write-UltixExpertResult -OutputText "Partial purge ($($pkg.FullPath)): deleted $pcDeleted ($actualMB MB), locked/skipped $pcSkipped ($pcFirstErr)" -ExitCode 1 -Module "Z1_Cleanup"
-                            $cmdClosed = $true
-                            $UltixSync.Logs.Enqueue("    [!] Partial purge on Windows Installer `$PatchCache`$: deleted $pcDeleted item(s) ($actualMB MB), locked/skipped $pcSkipped ($pcFirstErr).")
+                            $UltixSync.Logs.Enqueue("    [!] Partial purge on Windows Installer `$PatchCache`$: deleted $($dirRes.Deleted) item(s) ($actualMB MB), locked/skipped $($dirRes.Skipped) ($($dirRes.FirstError)).")
                         } else {
-                            Write-UltixExpertResult -OutputText "Purged $($pkg.FullPath) ($pcDeleted item(s), $actualMB MB)" -ExitCode 0 -Module "Z1_Cleanup"
-                            $cmdClosed = $true
-                            $UltixSync.Logs.Enqueue("    [OK] Purged Windows Installer `$PatchCache`$ ($pcDeleted item(s), $actualMB MB reclaimed).")
+                            $UltixSync.Logs.Enqueue("    [OK] Purged Windows Installer `$PatchCache`$ ($($dirRes.Deleted) item(s), $actualMB MB reclaimed).")
                         }
                     } elseif (Test-Path -LiteralPath $pkg.FullPath -PathType Leaf) {
                         Write-UltixExpertCommand -CommandText "Remove-Item -LiteralPath '$($pkg.FullPath)' -Force" -Module "Z1_Cleanup"
@@ -1575,20 +1372,22 @@ function Show-InstallerSweeper {
             }
 
             return [PSCustomObject]@{
-                ReclaimedMB = [math]::Round($freedMB, 2)
-                FailedItems = $failedItems
+                UltixInstallerSweepResult = $true
+                ReclaimedMB               = [math]::Round($freedMB, 2)
+                FailedItems               = $failedItems
             }
         } -OnComplete ({
-            param($resObj)
+            param($taskOut)
             Update-Progress 0
+            $resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixInstallerSweepResult").Count -gt 0 }) | Select-Object -Last 1
             if ($null -eq $resObj) {
                 Write-GUI " -> Windows Installer sweep completed.`n"
                 return
             }
             if ($resObj.FailedItems -gt 0) {
-                Write-GUI " -> Windows Installer sweep completed with warnings. Reclaimed: $($resObj.ReclaimedMB) MB ($($resObj.FailedItems) item(s) locked/partial).`n"
+                Write-GUI " -> [!] Windows Installer sweep finished with warnings. Reclaimed: $($resObj.ReclaimedMB) MB ($($resObj.FailedItems) item(s) locked/partial).`n"
             } else {
-                Write-GUI " -> Windows Installer sweep completed. Reclaimed: $($resObj.ReclaimedMB) MB.`n"
+                Write-GUI " -> [OK] Windows Installer sweep completed. Reclaimed: $($resObj.ReclaimedMB) MB.`n"
             }
         }.GetNewClosure())
     }.GetNewClosure())
@@ -1784,8 +1583,13 @@ function Get-RegistryOrphans_Worker {
         if (-not (Test-Path -LiteralPath $apRoot)) { continue }
         foreach ($sub in (Get-ChildItem -LiteralPath $apRoot -ErrorAction SilentlyContinue)) {
             try {
-                $defVal = [string]$sub.GetValue("")
+                $defVal = [string]$sub.GetValue("", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
                 if ([string]::IsNullOrWhiteSpace($defVal)) { continue }
+                $defKind = try {
+                    if ($sub.GetValueKind("") -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) { "ExpandString" } else { "String" }
+                } catch {
+                    "String"
+                }
 
                 $exePath = [System.Environment]::ExpandEnvironmentVariables($defVal.Trim()).Trim()
                 if ($exePath -match '^"([^"]+)"') {
@@ -1800,7 +1604,27 @@ function Get-RegistryOrphans_Worker {
                     $extraProps = @{}
                     foreach ($pName in $sub.Property) {
                         if (-not [string]::IsNullOrEmpty($pName) -and $pName -ne "(Default)") {
-                            $extraProps[$pName] = [string]$sub.GetValue($pName)
+                            $rawSubVal = $sub.GetValue($pName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                            $subKind   = try { $sub.GetValueKind($pName) } catch { [Microsoft.Win32.RegistryValueKind]::String }
+                            $subKindStr = switch ($subKind) {
+                                ([Microsoft.Win32.RegistryValueKind]::ExpandString) { "ExpandString" }
+                                ([Microsoft.Win32.RegistryValueKind]::DWord)        { "DWord" }
+                                ([Microsoft.Win32.RegistryValueKind]::QWord)        { "QWord" }
+                                ([Microsoft.Win32.RegistryValueKind]::Binary)       { "Binary" }
+                                ([Microsoft.Win32.RegistryValueKind]::MultiString)  { "MultiString" }
+                                default                                             { "String" }
+                            }
+                            $serializedData = if ($subKindStr -eq "Binary" -and $rawSubVal -is [byte[]]) {
+                                [Convert]::ToBase64String($rawSubVal)
+                            } elseif ($subKindStr -eq "MultiString" -and $rawSubVal -is [System.Array]) {
+                                @($rawSubVal | ForEach-Object { [string]$_ })
+                            } else {
+                                [string]$rawSubVal
+                            }
+                            $extraProps[$pName] = [PSCustomObject]@{
+                                Kind = $subKindStr
+                                Data = $serializedData
+                            }
                         }
                     }
                     $cleanRegPath = $sub.PSPath -replace '^Microsoft\.PowerShell\.Core\\', ''
@@ -1812,13 +1636,14 @@ function Get-RegistryOrphans_Worker {
                         ValueName     = "(Default)"
                         RawValueData  = $defVal
                         SubValues     = $extraProps
-                        ValueKind     = "String"
+                        ValueKind     = $defKind
                         EntryType     = "SubKey"
                         IsDetected    = $true
                         UIDisplayName = "[App Paths] $($sub.PSChildName) -> $exePath"
                     })
                 }
             } catch {
+                $null = $_
             } finally {
                 $sub.Dispose()
             }
@@ -1848,7 +1673,7 @@ function Show-RegistryOrphanSweeper {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock $sb -OnComplete ({
         param($output)
         Update-Progress 0
-        [array]$orphans = @($output | Where-Object { $null -ne $_ })
+        [array]$orphans = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject -and $null -ne $_.PSObject.Properties["RegPath"] })
 
         if ($isAudit) {
             if ($orphans.Count -gt 0) {
@@ -1904,7 +1729,8 @@ function Show-RegistryOrphanSweeper {
             Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($selectedBackup) -ScriptBlock {
                 param([string]$BackupFile)
 
-                $bData    = @(Get-Content -LiteralPath $BackupFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+                $rawJson  = Get-Content -LiteralPath $BackupFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                $bData    = @(if ($null -ne $rawJson) { $rawJson })
                 $total    = [math]::Max(1, $bData.Count)
                 $cur      = 0
                 $restored = 0
@@ -1927,44 +1753,105 @@ function Show-RegistryOrphanSweeper {
                     try {
                         if ($entry.EntryType -eq "SubKey") {
                             $expertReported = $true
-                            try {
-                                Set-UltixRegValue -Path $entry.RegPath -Name "(Default)" -Value ([string]$entry.RawValueData) -Type String -Module "Z1_Cleanup"
-                            } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                                Grant-UltixRegistryKeyAccess -RegistryPath $entry.RegPath
-                                Set-UltixRegValue -Path $entry.RegPath -Name "(Default)" -Value ([string]$entry.RawValueData) -Type String -Module "Z1_Cleanup"
+                            New-UltixRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
+                            $expertReported = $false
+
+                            $wKey = Open-UltixWritableRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
+                            if ($null -eq $wKey) {
+                                throw [System.IO.IOException]::new("Unable to open writable registry handle for '$($entry.RegPath)'.")
                             }
 
-                            if ($entry.PSObject.Properties.Match("SubValues").Count -gt 0 -and $null -ne $entry.SubValues) {
-                                foreach ($sp in $entry.SubValues.PSObject.Properties) {
-                                    if ([string]::IsNullOrEmpty($sp.Name) -or $sp.Name -eq "(Default)") { continue }
-                                    Set-UltixRegValue -Path $entry.RegPath -Name $sp.Name -Value ([string]$sp.Value) -Type String -Module "Z1_Cleanup"
+                            try {
+                                $defKindEnum = if ($entry.PSObject.Properties.Match("ValueKind").Count -gt 0 -and [string]$entry.ValueKind -eq "ExpandString") {
+                                    [Microsoft.Win32.RegistryValueKind]::ExpandString
+                                } else {
+                                    [Microsoft.Win32.RegistryValueKind]::String
                                 }
+                                $expertReported = $true
+                                [void](Invoke-UltixStep -Command "Set-Item -LiteralPath '$($entry.RegPath)' -Value '$(([string]$entry.RawValueData).Replace("'", "''"))' -Force" -Action {
+                                    $wKey.SetValue("", [string]$entry.RawValueData, $defKindEnum)
+                                } -SuccessOutput "Restored (Default) ($defKindEnum)" -Module "Z1_Cleanup")
+
+                                if ($entry.PSObject.Properties.Match("SubValues").Count -gt 0 -and $null -ne $entry.SubValues) {
+                                    foreach ($sp in $entry.SubValues.PSObject.Properties) {
+                                        if ([string]::IsNullOrEmpty($sp.Name) -or $sp.Name -eq "(Default)") { continue }
+                                        $svKind = "String"
+                                        $svRaw  = $sp.Value
+                                        if ($null -ne $svRaw -and $svRaw -is [PSCustomObject] -and
+                                            $null -ne $svRaw.PSObject.Properties["Kind"] -and
+                                            $null -ne $svRaw.PSObject.Properties["Data"]) {
+                                            $svKind = [string]$svRaw.Kind
+                                            $svRaw  = $svRaw.Data
+                                        }
+
+                                        $svKindEnum = [Microsoft.Win32.RegistryValueKind]::String
+                                        $svTypedVal = [string]$svRaw
+                                        switch ($svKind) {
+                                            "ExpandString" {
+                                                $svKindEnum = [Microsoft.Win32.RegistryValueKind]::ExpandString
+                                                $svTypedVal = [string]$svRaw
+                                            }
+                                            "Binary" {
+                                                $svKindEnum = [Microsoft.Win32.RegistryValueKind]::Binary
+                                                if (-not [string]::IsNullOrWhiteSpace([string]$svRaw)) {
+                                                    $svTypedVal = [Convert]::FromBase64String([string]$svRaw)
+                                                } else {
+                                                    $svTypedVal = [byte[]]::new(0)
+                                                }
+                                            }
+                                            "DWord" {
+                                                $svKindEnum = [Microsoft.Win32.RegistryValueKind]::DWord
+                                                if ([string]$svRaw -match '^-?\d+$') {
+                                                    $p64 = [int64]$svRaw
+                                                    $svTypedVal = if ($p64 -gt [int]::MaxValue -and $p64 -le [uint32]::MaxValue) {
+                                                        [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$p64), 0)
+                                                    } else {
+                                                        [int]$p64
+                                                    }
+                                                } else {
+                                                    $svTypedVal = [int]0
+                                                }
+                                            }
+                                            "QWord" {
+                                                $svKindEnum = [Microsoft.Win32.RegistryValueKind]::QWord
+                                                $svTypedVal = if ([string]$svRaw -match '^-?\d+$') { [int64]$svRaw } else { [int64]0 }
+                                            }
+                                            "MultiString" {
+                                                $svKindEnum = [Microsoft.Win32.RegistryValueKind]::MultiString
+                                                if ($svRaw -is [System.Array]) {
+                                                    $strList = [System.Collections.Generic.List[string]]::new()
+                                                    foreach ($msEl in $svRaw) { $strList.Add([string]$msEl) }
+                                                    $svTypedVal = $strList.ToArray()
+                                                } else {
+                                                    $svTypedVal = [string[]]@([string]$svRaw)
+                                                }
+                                            }
+                                            default {
+                                                $svKind     = "String"
+                                                $svKindEnum = [Microsoft.Win32.RegistryValueKind]::String
+                                                $svTypedVal = [string]$svRaw
+                                            }
+                                        }
+
+                                        $expertReported = $true
+                                        [void](Invoke-UltixStep -Command "Set-ItemProperty -LiteralPath '$($entry.RegPath)' -Name '$($sp.Name)' -Type $svKind -Force" -Action {
+                                            $wKey.SetValue([string]$sp.Name, $svTypedVal, $svKindEnum)
+                                        } -SuccessOutput "Restored $svKind value '$($sp.Name)'" -Module "Z1_Cleanup")
+                                    }
+                                }
+                                $restored++
+                            } finally {
+                                $wKey.Dispose()
                             }
-                            $restored++
                         } else {
                             if (-not (Test-Path -LiteralPath $entry.RegPath)) {
                                 $expertReported = $true
-                                [void](Invoke-UltixStep -Command "New-Item -Path '$($entry.RegPath)' -Force" -Action {
-                                    New-Item -Path $entry.RegPath -Force -ErrorAction Stop | Out-Null
-                                } -SuccessOutput "Created key: $($entry.RegPath)" -Module "Z1_Cleanup")
+                                New-UltixRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
                                 $expertReported = $false
                             }
 
-                            $kind    = if ($entry.PSObject.Properties.Match("ValueKind").Count -gt 0 -and $entry.ValueKind) { [string]$entry.ValueKind } else { "String" }
-                            $regItem = $null
-                            $wKey    = $null
-                            try {
-                                $regItem = Get-Item -LiteralPath $entry.RegPath -ErrorAction Stop
-                                $wKey    = $regItem.OpenSubKey("", $true)
-                            } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                                if ($null -ne $regItem) { $regItem.Dispose(); $regItem = $null }
-                                Grant-UltixRegistryKeyAccess -RegistryPath $entry.RegPath
-                                $regItem = Get-Item -LiteralPath $entry.RegPath -ErrorAction Stop
-                                $wKey    = $regItem.OpenSubKey("", $true)
-                            } finally {
-                                if ($null -ne $regItem) { $regItem.Dispose() }
-                            }
-
+                            $kind = if ($entry.PSObject.Properties.Match("ValueKind").Count -gt 0 -and $entry.ValueKind) { [string]$entry.ValueKind } else { "String" }
+                            $wKey = Open-UltixWritableRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
                             if ($null -eq $wKey) {
                                 throw [System.IO.IOException]::new("Unable to open writable registry handle for '$($entry.RegPath)'.")
                             }
@@ -2014,13 +1901,15 @@ function Show-RegistryOrphanSweeper {
                 }
 
                 return [PSCustomObject]@{
-                    RestoredCount = $restored
-                    SkippedCount  = $skipped
-                    BackupPath    = $BackupFile
+                    UltixRegRestoreResult = $true
+                    RestoredCount         = $restored
+                    SkippedCount          = $skipped
+                    BackupPath            = $BackupFile
                 }
             } -OnComplete ({
-                param($resObj)
+                param($taskOut)
                 Update-Progress 0
+                $resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixRegRestoreResult").Count -gt 0 }) | Select-Object -Last 1
                 if ($null -eq $resObj) { return }
                 if ($resObj.SkippedCount -gt 0) {
                     Write-GUI " -> [!] Partial restore: restored $($resObj.RestoredCount) entry(s), skipped $($resObj.SkippedCount) locked/invalid entry(s) from: $($resObj.BackupPath)`n"
@@ -2060,13 +1949,21 @@ function Show-RegistryOrphanSweeper {
                 New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
             }
 
-            $jsonPayload = @($Selected) | ConvertTo-Json -Depth 4
+            $jsonPayload = @($Selected) | ConvertTo-Json -Depth 6
             $jsonPayload | Set-Content -LiteralPath $BackupPath -Encoding UTF8 -Force -ErrorAction Stop
 
             # Maintain shadow copy in AppData\Local\WinUltix as emergency fallback
-            $shadowDir = "$env:LOCALAPPDATA\WinUltix"
-            if (-not (Test-Path -LiteralPath $shadowDir)) { New-Item -Path $shadowDir -ItemType Directory -Force | Out-Null }
-            $jsonPayload | Set-Content -LiteralPath "$shadowDir\RegOrphans_LastBackup.json" -Encoding UTF8 -Force -ErrorAction SilentlyContinue
+            try {
+                $shadowDir = "$env:LOCALAPPDATA\WinUltix"
+                if (-not (Test-Path -LiteralPath $shadowDir)) {
+                    New-Item -Path $shadowDir -ItemType Directory -Force -ErrorAction Stop | Out-Null
+                }
+                $jsonPayload | Set-Content -LiteralPath "$shadowDir\RegOrphans_LastBackup.json" -Encoding UTF8 -Force -ErrorAction Stop
+            } catch {
+                if ($null -ne $UltixSync) {
+                    $UltixSync.Logs.Enqueue("    [!] Failed to write shadow backup ($env:LOCALAPPDATA\WinUltix\RegOrphans_LastBackup.json): $($_.Exception.Message)")
+                }
+            }
 
             $total   = $Selected.Count
             $cur     = 0
@@ -2093,20 +1990,7 @@ function Show-RegistryOrphanSweeper {
                             $removed++
                         }
                     } else {
-                        $regItem = $null
-                        $wKey    = $null
-                        try {
-                            $regItem = Get-Item -LiteralPath $item.RegPath -ErrorAction Stop
-                            $wKey    = $regItem.OpenSubKey("", $true)
-                        } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                            if ($null -ne $regItem) { $regItem.Dispose(); $regItem = $null }
-                            Grant-UltixRegistryKeyAccess -RegistryPath $item.RegPath
-                            $regItem = Get-Item -LiteralPath $item.RegPath -ErrorAction Stop
-                            $wKey    = $regItem.OpenSubKey("", $true)
-                        } finally {
-                            if ($null -ne $regItem) { $regItem.Dispose() }
-                        }
-
+                        $wKey = Open-UltixWritableRegKey -Path $item.RegPath -EscalateAcl -Module "Z1_Cleanup"
                         if ($null -eq $wKey) {
                             throw [System.IO.IOException]::new("Unable to open writable registry handle for '$($item.RegPath)'.")
                         }
@@ -2133,13 +2017,15 @@ function Show-RegistryOrphanSweeper {
                 }
             }
             return [PSCustomObject]@{
-                RemovedCount = $removed
-                SkippedCount = $skipped
-                SavedPath    = $BackupPath
+                UltixRegPurgeResult = $true
+                RemovedCount        = $removed
+                SkippedCount        = $skipped
+                SavedPath           = $BackupPath
             }
         } -OnComplete ({
-            param($resObj)
+            param($taskOut)
             Update-Progress 0
+            $resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixRegPurgeResult").Count -gt 0 }) | Select-Object -Last 1
             if ($null -ne $resObj) {
                 if ($resObj.SkippedCount -gt 0) {
                     Write-GUI " -> [!] Partial purge: removed $($resObj.RemovedCount) orphaned reference(s), skipped $($resObj.SkippedCount) locked entry(s). Backup saved to: $($resObj.SavedPath)`n"
@@ -2307,7 +2193,7 @@ function Remove-GhostServices {
             $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($item.Name)"
             if (-not (Test-Path -LiteralPath $svcRegPath)) {
                 if ($null -ne $UltixSync) {
-                    $UltixSync.Logs.Enqueue("    [OK] Already absent: $($item.Name)")
+                    $UltixSync.Logs.Enqueue("    [SKIPPED] Already absent: $($item.Name)")
                 }
                 continue
             }
@@ -2377,6 +2263,7 @@ function Remove-GhostServices {
                     }
                 } else {
                     $failed++
+                    Write-UltixExpertCommand -CommandText "Test-Path -LiteralPath '$svcRegPath'" -Module "Z1_Cleanup"
                     Write-UltixExpertResult -OutputText "Registry key still present after delete: $svcRegPath" -ExitCode 1 -Module "Z1_Cleanup"
                     if ($null -ne $UltixSync) {
                         $UltixSync.Logs.Enqueue("    [!] Registry key still present after deletion attempt: $($item.Name)")
@@ -2395,13 +2282,15 @@ function Remove-GhostServices {
         }
 
         return [PSCustomObject]@{
-            Removed     = $removed
-            PendingBoot = $pendingBoot
-            Failed      = $failed
+            UltixGhostSvcResult = $true
+            Removed             = $removed
+            PendingBoot         = $pendingBoot
+            Failed              = $failed
         }
     } -OnComplete ({
-        param($resObj)
+        param($taskOut)
         Update-Progress 0
+        $resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixGhostSvcResult").Count -gt 0 }) | Select-Object -Last 1
         if ($null -eq $resObj) {
             Write-GUI " -> Ghost services sweep completed.`n"
             return
@@ -2414,7 +2303,7 @@ function Remove-GhostServices {
         } elseif ($resObj.Failed -gt 0) {
             Write-GUI " -> [!] Failed to remove $($resObj.Failed) ghost service key(s) (locked by OS/ACL).`n"
         } else {
-            Write-GUI " -> No ghost service keys were modified.`n"
+            Write-GUI " -> [SKIPPED] No ghost service keys were modified (already absent).`n"
         }
     }.GetNewClosure())
 }

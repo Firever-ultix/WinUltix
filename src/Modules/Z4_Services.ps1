@@ -1,4 +1,4 @@
-﻿# ==========================================
+# ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # Z4_SERVICES.PS1 - SERVICES & SYSTEM MODULE
@@ -108,7 +108,10 @@ function Test-UltixTaskAdminWritable {
                 $treeKey.Dispose()
             }
         }
-    } catch { }
+    } catch {
+        # Fail-closed on SecurityException / UnauthorizedAccessException or malformed SD read
+        return $false
+    }
 
     return $true
 }
@@ -334,7 +337,7 @@ function Invoke-ApplyTasks {
                 } catch {
                     $failCount++
                     if ($null -ne $UltixSync) {
-                        $UltixSync.Logs.Enqueue("    [!] Failed on ${fullTaskId}: $($_.Exception.Message)")
+                        $UltixSync.Logs.Enqueue("    [ERROR] Failed on ${fullTaskId}: $($_.Exception.Message)")
                     }
                 }
             }
@@ -352,7 +355,7 @@ function Invoke-ApplyTasks {
                 } elseif ($failCount -gt 0) {
                     $UltixSync.Logs.Enqueue("    [!] Failed $failCount task(s) in $($taskRule.TaskPath)$tiNote")
                 } elseif ($tiSkippedCount -gt 0) {
-                    $UltixSync.Logs.Enqueue("    [*] Skipped $tiSkippedCount OS-protected task(s) in $($taskRule.TaskPath)")
+                    $UltixSync.Logs.Enqueue("    [SKIPPED] $tiSkippedCount OS-protected task(s) in $($taskRule.TaskPath)")
                 }
             }
         }
@@ -366,18 +369,119 @@ function Invoke-ApplyTasks {
     } -OnComplete ({
         param($taskOut)
         Update-Progress 0
-        $sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixApplyTasksSummary").Count -gt 0 }) | Select-Object -Last 1
+        $trail = if ($null -eq $UltixSync) { "`n" } else { "" }
+        $sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixApplyTasksSummary"
         if ($null -ne $sum) {
             $skipPart = if ($sum.TiSkip -gt 0) { ", $($sum.TiSkip) TI-skipped" } else { "" }
             if ($sum.Failed -gt 0) {
-                Write-GUI " -> [!] Telemetry tasks lockdown finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart.`n"
+                Write-GUI " -> [!] Telemetry tasks lockdown finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart.$trail"
+            } elseif ($sum.Ok -eq 0 -and $sum.TiSkip -gt 0) {
+                Write-GUI " -> [SKIPPED] Telemetry tasks lockdown finished ($Operation): 0 updated$skipPart.$trail"
             } else {
-                Write-GUI " -> [OK] Telemetry tasks lockdown completed ($Operation): $($sum.Ok) updated$skipPart.`n"
+                Write-GUI " -> [OK] Telemetry tasks lockdown completed ($Operation): $($sum.Ok) updated$skipPart.$trail"
             }
         } else {
-            Write-GUI " -> Telemetry tasks lockdown completed ($Operation).`n"
+            Write-GUI " -> Telemetry tasks lockdown completed ($Operation).$trail"
         }
     }.GetNewClosure())
+}
+
+function Set-UltixServiceStartConfig {
+    param(
+        [Parameter(Mandatory=$true)][string]$ServiceName,
+        [Parameter(Mandatory=$true)][int]$TargetStart,
+        [switch]$StartService,
+        [switch]$StopService,
+        [switch]$ClearDelayedAutostart,
+        [string]$Module = "Z4_Services"
+    )
+
+    $baseSvcName = if ($ServiceName -match '^(.+)_[0-9a-fA-F]{2,}$') { $matches[1] } else { $ServiceName }
+    $baseRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$baseSvcName"
+    $hasBaseKey  = Test-Path -LiteralPath $baseRegPath
+    $svcType     = if ($hasBaseKey) {
+        (Get-ItemProperty -LiteralPath $baseRegPath -Name "Type" -ErrorAction SilentlyContinue).Type
+    } else {
+        $null
+    }
+    $isPerUserTemplate = ($null -ne $svcType -and (([int]$svcType -band 0x40) -ne 0))
+    $isTemplateTarget  = ($isPerUserTemplate -and $baseSvcName -eq $ServiceName)
+    $isPplService      = ($baseSvcName -match '^(?i)(WaaSMedicSvc|DoSvc)$')
+    $hadSubError       = $false
+    $stopped           = $true
+    $rebootFlagged     = $false
+
+    # When enabling/unlocking, restore UserServiceFlags=3 before SCM sync so Per-User templates can spawn instances
+    if ($isPerUserTemplate -and $TargetStart -ne 4 -and $hasBaseKey) {
+        try {
+            Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value 3 -Type DWord -Module $Module
+        } catch {
+            $hadSubError = $true
+            Write-GUI "    [ERROR] Failed to restore UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)"
+        }
+    }
+
+    # Update Per-User base template first (never pass -StartService directly to a 0x40 template)
+    if ($baseSvcName -ne $ServiceName -and $hasBaseKey) {
+        Set-ProtectedServiceStart -ServiceName $baseSvcName -StartValue $TargetStart -Module $Module
+    }
+
+    $shouldStartTarget = ($StartService.IsPresent -and $TargetStart -ne 4 -and -not $isTemplateTarget)
+    Set-ProtectedServiceStart -ServiceName $ServiceName -StartValue $TargetStart -StartService:$shouldStartTarget -Module $Module
+
+    # When disabling, clear UserServiceFlags=0 after Start=4 to block new per-session spawns
+    if ($isPerUserTemplate -and $TargetStart -eq 4 -and $hasBaseKey) {
+        try {
+            Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value 0 -Type DWord -Module $Module
+        } catch {
+            $hadSubError = $true
+            Write-GUI "    [ERROR] Failed to clear UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)"
+        }
+    }
+
+    if ($ClearDelayedAutostart.IsPresent -and $TargetStart -in @(3, 4) -and $hasBaseKey) {
+        try {
+            Remove-UltixRegItem -Path $baseRegPath -Name "DelayedAutostart" -IgnoreMissing -Module $Module
+        } catch {
+            $hadSubError = $true
+            Write-GUI "    [ERROR] Failed to remove DelayedAutostart on ${baseSvcName}: $($_.Exception.Message)"
+        }
+    }
+
+    # Propagate Start value to active per-session instances (${baseSvcName}_*)
+    if ($isPerUserTemplate) {
+        $subSvcs = @(Get-Service -Name "${baseSvcName}_*" -ErrorAction SilentlyContinue)
+        try {
+            foreach ($sub in $subSvcs) {
+                if ($sub.Name -ne $ServiceName) {
+                    Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue $TargetStart -Module $Module
+                }
+            }
+        } finally {
+            foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
+        }
+    }
+
+    if ($StopService.IsPresent) {
+        $stopped = Stop-UltixService -ServiceName $baseSvcName -IncludePerUserInstances:($isPerUserTemplate -or $baseSvcName -ne $ServiceName) -Module $Module -PassThru
+        if (-not $stopped -and $isPplService) {
+            Set-UltixRebootRequired -Reason "Services (TI)"
+            $rebootFlagged = $true
+        }
+    } elseif ($isPplService) {
+        Set-UltixRebootRequired -Reason "Services (TI)"
+        $rebootFlagged = $true
+    }
+
+    return [PSCustomObject]@{
+        BaseServiceName   = $baseSvcName
+        IsPerUserTemplate = $isPerUserTemplate
+        IsTemplateTarget  = $isTemplateTarget
+        IsPplService      = $isPplService
+        Stopped           = $stopped
+        RebootFlagged     = $rebootFlagged
+        HadSubError       = $hadSubError
+    }
 }
 
 function Invoke-ApplyServices {
@@ -411,7 +515,7 @@ function Invoke-ApplyServices {
             $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($svc.Name)"
 
             if (-not (Test-Path -LiteralPath $svcRegPath)) {
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> Skipping absent service: $($svc.Name)") }
+                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> [SKIPPED] Absent service: $($svc.Name)") }
                 $skipCount++
                 continue
             }
@@ -426,72 +530,27 @@ function Invoke-ApplyServices {
             }
 
             try {
-                $svcType = (Get-ItemProperty -LiteralPath $svcRegPath -Name "Type" -ErrorAction SilentlyContinue).Type
-                $isPerUserTemplate = ($null -ne $svcType -and (([int]$svcType -band 0x40) -ne 0))
-                $isPplService      = ($svc.Name -match '^(?i)(WaaSMedicSvc|DoSvc)$')
+                $wantStart = ($Op -eq 'Revert' -and $targetValue -eq 2)
+                $wantStop  = ($Op -eq 'Apply')
+                $cfgRes = Set-UltixServiceStartConfig -ServiceName $svc.Name -TargetStart $targetValue -StartService:$wantStart -StopService:$wantStop -Module "Z4_Services"
 
-                # On Revert, restore UserServiceFlags=3 before SCM config sync so Per-User templates can spawn instances
-                if ($isPerUserTemplate -and $Op -eq 'Revert') {
-                    try {
-                        Set-UltixRegValue -Path $svcRegPath -Name "UserServiceFlags" -Value 3 -Type DWord -Module "Z4_Services"
-                    } catch {
+                if ($wantStop -and -not $cfgRes.Stopped) {
+                    $livePending++
+                    if ($cfgRes.IsPplService) {
                         if ($null -ne $UltixSync) {
-                            $UltixSync.Logs.Enqueue("    [!] Failed to restore UserServiceFlags on $($svc.Name): $($_.Exception.Message)")
+                            $UltixSync.Logs.Enqueue("    [!] $($svc.Name) is PPL-protected and could not be stopped live; registry Start=$targetValue saved (reboot required).")
                         }
-                    }
-                }
-
-                # Never pass -StartService for 0x40 Per-User templates (SCM does not start templates directly)
-                $shouldAutoStart = ($Op -eq 'Revert' -and $targetValue -eq 2 -and -not $isPerUserTemplate)
-                Set-ProtectedServiceStart -ServiceName $svc.Name -StartValue $targetValue -StartService:$shouldAutoStart -Module "Z4_Services"
-
-                if ($Op -eq 'Revert' -and $isPplService) {
-                    Set-UltixRebootRequired -Reason "Services (TI)"
-                }
-
-                # On Apply, lock UserServiceFlags=0 after Start=4 to prevent new per-session spawns
-                if ($isPerUserTemplate -and $Op -eq 'Apply') {
-                    try {
-                        Set-UltixRegValue -Path $svcRegPath -Name "UserServiceFlags" -Value 0 -Type DWord -Module "Z4_Services"
-                    } catch {
+                    } else {
                         if ($null -ne $UltixSync) {
-                            $UltixSync.Logs.Enqueue("    [!] Failed to clear UserServiceFlags on $($svc.Name): $($_.Exception.Message)")
+                            $UltixSync.Logs.Enqueue("    [!] $($svc.Name) could not be stopped live; registry Start=$targetValue saved.")
                         }
                     }
                 }
-
-                if ($isPerUserTemplate) {
-                    $subSvcs = @(Get-Service -Name "$($svc.Name)_*" -ErrorAction SilentlyContinue)
-                    try {
-                        foreach ($sub in $subSvcs) {
-                            Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue $targetValue -Module "Z4_Services"
-                        }
-                    } finally {
-                        foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
-                    }
-                }
-
-                if ($Op -eq 'Apply') {
-                    $stopped = Stop-UltixService -ServiceName $svc.Name -IncludePerUserInstances:$isPerUserTemplate -Module "Z4_Services" -PassThru
-                    if (-not $stopped) {
-                        $livePending++
-                        if ($isPplService) {
-                            Set-UltixRebootRequired -Reason "Services (TI)"
-                            if ($null -ne $UltixSync) {
-                                $UltixSync.Logs.Enqueue("    [!] $($svc.Name) is PPL-protected and could not be stopped live; registry Start=$targetValue saved (reboot required).")
-                            }
-                        } else {
-                            if ($null -ne $UltixSync) {
-                                $UltixSync.Logs.Enqueue("    [!] $($svc.Name) could not be stopped live; registry Start=$targetValue saved.")
-                            }
-                        }
-                    }
-                }
-                $okCount++
+                if ($cfgRes.HadSubError) { $failCount++ } else { $okCount++ }
             } catch {
                 $failCount++
                 if ($null -ne $UltixSync) {
-                    $UltixSync.Logs.Enqueue("    [!] Failed to modify service $($svc.Name): $($_.Exception.Message)")
+                    $UltixSync.Logs.Enqueue("    [ERROR] Failed to modify service $($svc.Name): $($_.Exception.Message)")
                 }
             }
         }
@@ -506,17 +565,20 @@ function Invoke-ApplyServices {
     } -OnComplete ({
         param($taskOut)
         Update-Progress 0
-        $sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixApplyServicesSummary").Count -gt 0 }) | Select-Object -Last 1
+        $trail = if ($null -eq $UltixSync) { "`n" } else { "" }
+        $sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixApplyServicesSummary"
         if ($null -ne $sum) {
             $skipPart = if ($sum.Skipped -gt 0) { ", $($sum.Skipped) skipped" } else { "" }
             $pendPart = if ($sum.LivePending -gt 0) { ", $($sum.LivePending) active until reboot" } else { "" }
             if ($sum.Failed -gt 0) {
-                Write-GUI " -> [!] $ProfileName services enforcement finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart$pendPart.`n"
+                Write-GUI " -> [!] $ProfileName services enforcement finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart$pendPart.$trail"
+            } elseif ($sum.Ok -eq 0 -and $sum.Skipped -gt 0) {
+                Write-GUI " -> [SKIPPED] $ProfileName services enforcement finished ($Operation): 0 updated$skipPart$pendPart.$trail"
             } else {
-                Write-GUI " -> [OK] $ProfileName services enforcement completed ($Operation): $($sum.Ok) updated$skipPart$pendPart.`n"
+                Write-GUI " -> [OK] $ProfileName services enforcement completed ($Operation): $($sum.Ok) updated$skipPart$pendPart.$trail"
             }
         } else {
-            Write-GUI " -> $ProfileName services enforcement completed ($Operation).`n"
+            Write-GUI " -> $ProfileName services enforcement completed ($Operation).$trail"
         }
     }.GetNewClosure())
 }
@@ -529,13 +591,17 @@ function Get-SystemServicesTable_Worker {
     $criticalServices = "^(?i)(RpcSs|DcomLaunch|RpcEptMapper|LSM|SamSs|PlugPlay|EventLog|BFE|mpssvc|nsi|ProfSvc|gpsvc|CryptSvc|TrustedInstaller|WinDefend|WdNisSvc|MpDefenderCoreService|SecurityHealthService|wscsvc|Dhcp|Dnscache|Winmgmt|Schedule|UserManager|CoreMessagingRegistrar|SystemEventsBroker|Power|BrokerInfrastructure|Appinfo|AppXSvc|StateRepository|TextInputManagementService|TimeBrokerSvc|ClipSVC|AppIDSvc|KeyIso|VaultSvc|Netlogon|LanmanWorkstation|LanmanServer|Wcmsvc|NlaSvc|AudioSrv|AudioEndpointBuilder|MMCSS|FontCache|StorSvc|vds|volmgr|partmgr|mountmgr|stornvme|storahci|Ntfs|FltMgr|Tcpip|AFD)$"
     $tiScmProtected   = "^(?i)(WaaSMedicSvc|DoSvc|UsoSvc|wuauserv|BITS|uhssvc)$"
 
-    $svcRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services", $false)
-    $rawServices = @(Get-Service -ErrorAction SilentlyContinue)
-    $total = [math]::Max(1, $rawServices.Count)
-    $idx = 0
-    $svcs = [System.Collections.Generic.List[PSCustomObject]]::new($total)
+    $svcRoot     = $null
+    $rawServices = @()
+    $svcs        = [System.Collections.Generic.List[PSCustomObject]]::new()
 
     try {
+        $svcRoot     = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services", $false)
+        $rawServices = @(Get-Service -ErrorAction SilentlyContinue)
+        $total       = [math]::Max(1, $rawServices.Count)
+        $idx         = 0
+        $svcs.Capacity = $total
+
         foreach ($s in $rawServices) {
             $idx++
             if ($null -ne $UltixSync -and ($idx % 40 -eq 0 -or $idx -eq $total)) {
@@ -611,16 +677,7 @@ function Show-ServicesGrid {
         Update-Progress 0
         [array]$initialSvcs = @($output | Where-Object { $null -ne $_ })
 
-        $modal = New-Object System.Windows.Forms.Form
-        $modal.Text = "WinUltix - System Services Manager"
-        $modal.Size = New-Object System.Drawing.Size(980, 700)
-        $modal.MinimumSize = New-Object System.Drawing.Size(980, 580)
-        $modal.StartPosition = "CenterParent"
-        $modal.FormBorderStyle = "Sizable"
-        $modal.KeyPreview = $true
-        $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-        $modal.ForeColor = [System.Drawing.Color]::White
-        $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+        $modal = New-UltixModalDialog -Title "WinUltix - System Services Manager" -Width 980 -Height 700 -MinWidth 980 -MinHeight 580
 
         $lblDesc = New-Object System.Windows.Forms.Label
         $lblDesc.Text = "Full live control over Windows Services. 'Start' unlocks Disabled services (TI-Protected services like WaaSMedicSvc/DoSvc require a reboot after re-enabling). Critical OS services (Red) are locked."
@@ -631,17 +688,12 @@ function Show-ServicesGrid {
         $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
         $lblDesc.Anchor = 'Top, Left, Right'
 
-        $localFonts   = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-        $fntSearchLbl = New-Object System.Drawing.Font("Segoe UI", 10.0, [System.Drawing.FontStyle]::Bold)
-        $fntSearchTxt = New-Object System.Drawing.Font("Segoe UI", 10.5)
-        $fntCountLbl  = New-Object System.Drawing.Font("Consolas", 10.0, [System.Drawing.FontStyle]::Bold)
-        $localFonts.AddRange([System.Drawing.Font[]]@($fntSearchLbl, $fntSearchTxt, $fntCountLbl))
-
         $lblSearch = New-Object System.Windows.Forms.Label
         $lblSearch.Text = "Filter:"
+        $lblSearch.UseMnemonic = $false
         $lblSearch.Location = New-Object System.Drawing.Point(15, 55)
         $lblSearch.Size = New-Object System.Drawing.Size(52, 22)
-        $lblSearch.Font = $fntSearchLbl
+        $lblSearch.Font = Get-UltixFont -Role "ModalLabel"
         $lblSearch.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
         $txtSearch = New-Object System.Windows.Forms.TextBox
@@ -650,7 +702,7 @@ function Show-ServicesGrid {
         $txtSearch.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
         $txtSearch.ForeColor = [System.Drawing.Color]::White
         $txtSearch.BorderStyle = "FixedSingle"
-        $txtSearch.Font = $fntSearchTxt
+        $txtSearch.Font = Get-UltixFont -Role "ModalInput"
 
         $btnSelVis = New-Object System.Windows.Forms.Button
         $btnSelVis.Text = "Select Visible"
@@ -685,14 +737,14 @@ function Show-ServicesGrid {
         $lblCount = New-Object System.Windows.Forms.Label
         $lblCount.Location = New-Object System.Drawing.Point(710, 55)
         $lblCount.Size = New-Object System.Drawing.Size(240, 22)
-        $lblCount.Font = $fntCountLbl
+        $lblCount.Font = Get-UltixFont -Role "ModalMonoBold"
         $lblCount.ForeColor = [System.Drawing.Color]::LightGray
         $lblCount.TextAlign = "MiddleRight"
         $lblCount.Anchor = 'Top, Right'
 
         $listView = New-Object System.Windows.Forms.ListView
         $listView.Location = New-Object System.Drawing.Point(15, 88)
-        $listView.Size = New-Object System.Drawing.Point(935, 500)
+        $listView.Size = New-Object System.Drawing.Size(935, 500)
         $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
         $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
         $listView.BorderStyle = "FixedSingle"
@@ -935,8 +987,11 @@ function Show-ServicesGrid {
                     }
                 }
 
-                $total   = $Selected.Count
-                $current = 0
+                $total       = $Selected.Count
+                $current     = 0
+                $okCount     = 0
+                $failCount   = 0
+                $livePending = 0
 
                 foreach ($svc in $Selected) {
                     $current++
@@ -948,6 +1003,7 @@ function Show-ServicesGrid {
                     $svcRegPath  = "HKLM:\SYSTEM\CurrentControlSet\Services\$sName"
                     $baseRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$baseSvcName"
                     $isPplSvc    = ($baseSvcName -match '^(?i)(WaaSMedicSvc|DoSvc)$')
+                    $hadSubError = $false
 
                     $svcType = if (Test-Path -LiteralPath $baseRegPath) {
                         (Get-ItemProperty -LiteralPath $baseRegPath -Name "Type" -ErrorAction SilentlyContinue).Type
@@ -964,32 +1020,10 @@ function Show-ServicesGrid {
 
                                 if ($curStart -eq 4 -or $baseStart -eq 4) {
                                     $UltixSync.Logs.Enqueue(" -> Auto-unlocking Disabled service '$sName' to Manual (Start=3) & Starting...")
-                                    if ($isPplSvc) {
-                                        Set-UltixRebootRequired -Reason "Services (TI)"
-                                    }
-                                    if ($isPerUserTemplate) {
-                                        try {
-                                            Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value 3 -Type DWord -Module "Z4_Services"
-                                        } catch {
-                                            $UltixSync.Logs.Enqueue("    [!] Failed to restore UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)")
-                                        }
-                                    }
-                                    if ($baseSvcName -ne $sName -and (Test-Path -LiteralPath $baseRegPath)) {
-                                        # Unlock Per-User template without calling StartService directly on the template
-                                        Set-ProtectedServiceStart -ServiceName $baseSvcName -StartValue 3 -Module "Z4_Services"
-                                    }
-                                    Set-ProtectedServiceStart -ServiceName $sName -StartValue 3 -StartService:(-not ($isPerUserTemplate -and $baseSvcName -eq $sName)) -Module "Z4_Services"
-                                    if ($isPerUserTemplate -and $baseSvcName -eq $sName) {
-                                        $subSvcs = @(Get-Service -Name "${baseSvcName}_*" -ErrorAction SilentlyContinue)
-                                        try {
-                                            foreach ($sub in $subSvcs) {
-                                                Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue 3 -Module "Z4_Services"
-                                            }
-                                        } finally {
-                                            foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
-                                        }
-                                    }
+                                    $cfgRes = Set-UltixServiceStartConfig -ServiceName $sName -TargetStart 3 -StartService -Module "Z4_Services"
+                                    if ($cfgRes.HadSubError) { $hadSubError = $true }
                                 } elseif ($isPerUserTemplate -and $baseSvcName -eq $sName) {
+                                    $failCount++
                                     $UltixSync.Logs.Enqueue("    [!] ${sName} is a Per-User template (0x40) and cannot be started directly; start its per-session instance instead.")
                                     continue
                                 } else {
@@ -1008,9 +1042,12 @@ function Show-ServicesGrid {
                                 $curStatus = Get-LocalServiceStatus -Name $sName
                                 if ($isPerUserTemplate -and $baseSvcName -eq $sName) {
                                     $UltixSync.Logs.Enqueue("    [OK] ${sName} (Per-User template) unlocked (Status: $curStatus; session instances spawn on demand).")
+                                    if ($hadSubError) { $failCount++ } else { $okCount++ }
                                 } elseif ($curStatus -in @("Running", "StartPending")) {
                                     $UltixSync.Logs.Enqueue("    [OK] ${sName} -> Status: $curStatus.")
+                                    if ($hadSubError) { $failCount++ } else { $okCount++ }
                                 } else {
+                                    $failCount++
                                     $UltixSync.Logs.Enqueue("    [!] ${sName} did not reach Running state (Status: $curStatus).")
                                 }
                             }
@@ -1019,10 +1056,13 @@ function Show-ServicesGrid {
                                 $stopped = Stop-UltixService -ServiceName $sName -IncludePerUserInstances:($isPerUserTemplate -and $baseSvcName -eq $sName) -Module "Z4_Services" -PassThru
                                 $afterStop = Get-LocalServiceStatus -Name $sName
                                 if ($stopped -and $afterStop -eq "Stopped") {
+                                    $okCount++
                                     $UltixSync.Logs.Enqueue("    [OK] ${sName} -> Status: $afterStop.")
                                 } elseif ($isPplSvc) {
+                                    $failCount++
                                     $UltixSync.Logs.Enqueue("    [!] ${sName} is PPL-protected and cannot be stopped live (Status: $afterStop). Use 'Set Disabled' and reboot to stop it.")
                                 } else {
+                                    $failCount++
                                     $UltixSync.Logs.Enqueue("    [!] ${sName} could not be stopped live (Status: $afterStop).")
                                 }
                             }
@@ -1032,79 +1072,58 @@ function Show-ServicesGrid {
                                     "Manual"   { 3 }
                                     "Disabled" { 4 }
                                 }
-                                $flagVal   = if ($targetStart -eq 4) { 0 } else { 3 }
                                 $modeLabel = if ($targetStart -eq 2) { "Automatic (2)" } elseif ($targetStart -eq 3) { "Manual (3)" } else { "Disabled (4)" }
 
                                 $UltixSync.Logs.Enqueue(" -> Setting StartType [$modeLabel]: $sName ($($svc.DisplayName))")
 
-                                if ($isPerUserTemplate -and $targetStart -ne 4 -and (Test-Path -LiteralPath $baseRegPath)) {
-                                    try {
-                                        Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value $flagVal -Type DWord -Module "Z4_Services"
-                                    } catch {
-                                        $UltixSync.Logs.Enqueue("    [!] Failed to restore UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)")
-                                    }
-                                }
-
-                                Set-ProtectedServiceStart -ServiceName $sName -StartValue $targetStart -Module "Z4_Services"
-
-                                if (Test-Path -LiteralPath $baseRegPath) {
-                                    if ($baseSvcName -ne $sName) {
-                                        Set-ProtectedServiceStart -ServiceName $baseSvcName -StartValue $targetStart -Module "Z4_Services"
-                                    }
-                                    if ($isPerUserTemplate -and $targetStart -eq 4) {
-                                        try {
-                                            Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value $flagVal -Type DWord -Module "Z4_Services"
-                                        } catch {
-                                            $UltixSync.Logs.Enqueue("    [!] Failed to clear UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)")
-                                        }
-                                    }
-                                    if ($targetStart -in @(3, 4)) {
-                                        try {
-                                            Remove-UltixRegItem -Path $baseRegPath -Name "DelayedAutostart" -IgnoreMissing -Module "Z4_Services"
-                                        } catch {
-                                            $UltixSync.Logs.Enqueue("    [!] Failed to remove DelayedAutostart on ${baseSvcName}: $($_.Exception.Message)")
-                                        }
-                                    }
-                                }
-
-                                if ($isPerUserTemplate) {
-                                    $subSvcs = @(Get-Service -Name "${baseSvcName}_*" -ErrorAction SilentlyContinue)
-                                    try {
-                                        foreach ($sub in $subSvcs) {
-                                            if ($sub.Name -ne $sName) {
-                                                Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue $targetStart -Module "Z4_Services"
-                                            }
-                                        }
-                                    } finally {
-                                        foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
-                                    }
-                                }
+                                $cfgRes = Set-UltixServiceStartConfig -ServiceName $sName -TargetStart $targetStart -StopService:($targetStart -eq 4) -ClearDelayedAutostart -Module "Z4_Services"
+                                if ($cfgRes.HadSubError) { $hadSubError = $true }
 
                                 if ($targetStart -eq 4) {
-                                    $stopped = Stop-UltixService -ServiceName $baseSvcName -IncludePerUserInstances:($isPerUserTemplate -or $baseSvcName -ne $sName) -Module "Z4_Services" -PassThru
                                     $afterDis = Get-LocalServiceStatus -Name $sName
-                                    if ($stopped -and ($afterDis -eq "Stopped" -or $afterDis -eq "Unknown")) {
+                                    if ($cfgRes.Stopped -and ($afterDis -eq "Stopped" -or $afterDis -eq "Unknown")) {
                                         $UltixSync.Logs.Enqueue("    [OK] $sName locked to Disabled (Start=4) and stopped.")
-                                    } elseif ($isPplSvc) {
-                                        Set-UltixRebootRequired -Reason "Services (TI)"
+                                        if ($hadSubError) { $failCount++ } else { $okCount++ }
+                                    } elseif ($cfgRes.IsPplService) {
+                                        $livePending++
+                                        if (-not $cfgRes.RebootFlagged) { Set-UltixRebootRequired -Reason "Services (TI)" }
                                         $UltixSync.Logs.Enqueue("    [!] $sName locked to Disabled (Start=4), but PPL service is still active (Status: $afterDis; reboot required).")
+                                        if ($hadSubError) { $failCount++ } else { $okCount++ }
                                     } else {
+                                        $livePending++
                                         $UltixSync.Logs.Enqueue("    [!] $sName locked to Disabled (Start=4), but could not be stopped live (Status: $afterDis).")
+                                        if ($hadSubError) { $failCount++ } else { $okCount++ }
                                     }
                                 } else {
-                                    if ($isPplSvc) {
-                                        Set-UltixRebootRequired -Reason "Services (TI)"
-                                    }
                                     $UltixSync.Logs.Enqueue("    [OK] $sName StartType updated to $modeLabel in Registry & live SCM.")
+                                    if ($hadSubError) { $failCount++ } else { $okCount++ }
                                 }
                             }
                         }
                     } catch {
-                        $UltixSync.Logs.Enqueue("    [!] Failed on ${sName}: $($_.Exception.Message)")
+                        $failCount++
+                        $UltixSync.Logs.Enqueue("    [ERROR] Failed on ${sName}: $($_.Exception.Message)")
                     }
                 }
+
+                return [PSCustomObject]@{
+                    UltixSvcGridSummary = $true
+                    Mode        = $OpMode
+                    Ok          = $okCount
+                    Failed      = $failCount
+                    LivePending = $livePending
+                }
             } -OnComplete ({
-                param($nullOut)
+                param($taskOut)
+                $sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixSvcGridSummary"
+                if ($null -ne $sum) {
+                    $pendPart = if ($sum.LivePending -gt 0) { ", $($sum.LivePending) active until reboot" } else { "" }
+                    if ($sum.Failed -gt 0) {
+                        Write-GUI " -> [!] Services Manager ($($sum.Mode)) finished with errors: $($sum.Ok) succeeded, $($sum.Failed) failed$pendPart.`n"
+                    } else {
+                        Write-GUI " -> [OK] Services Manager ($($sum.Mode)) completed: $($sum.Ok) succeeded, 0 failed$pendPart.`n"
+                    }
+                }
                 if ($st.Modal.IsDisposed -or $st.ListView.IsDisposed) {
                     Update-Progress 0
                     return
@@ -1184,7 +1203,11 @@ function Show-ServicesGrid {
                 $buf.Add("$($sel.Text) | $($sel.SubItems[1].Text) | $($sel.SubItems[2].Text) | $($sel.SubItems[3].Text)")
             }
             if ($buf.Count -gt 0) {
-                try { [System.Windows.Forms.Clipboard]::SetText($buf -join "`r`n") } catch { }
+                try {
+                    [System.Windows.Forms.Clipboard]::SetText($buf -join "`r`n")
+                } catch {
+                    Write-GUI " -> [!] Failed to copy selected service row(s) to clipboard: $($_.Exception.Message)"
+                }
             }
         }.GetNewClosure())
 
@@ -1194,7 +1217,11 @@ function Show-ServicesGrid {
         $miCopySvcName = $svcCtxMenu.Items.Add("Copy Service Name")
         $miCopySvcName.Add_Click({
             if ($state.ListView.SelectedItems.Count -gt 0) {
-                try { [System.Windows.Forms.Clipboard]::SetText([string]$state.ListView.SelectedItems[0].Text) } catch { }
+                try {
+                    [System.Windows.Forms.Clipboard]::SetText([string]$state.ListView.SelectedItems[0].Text)
+                } catch {
+                    Write-GUI " -> [!] Failed to copy service name to clipboard: $($_.Exception.Message)"
+                }
             }
         }.GetNewClosure())
         $svcCtxMenu.Add_Opening({
@@ -1263,13 +1290,10 @@ function Show-ServicesGrid {
         $modal.CancelButton = $btnClose
 
         try {
-            [void]$modal.ShowDialog($global:form)
+            [void](Show-UltixModalDialog -Form $modal)
         } finally {
             $svcCtxMenu.Dispose()
             $modal.Dispose()
-            foreach ($f in $localFonts) {
-                if ($null -ne $f) { $f.Dispose() }
-            }
         }
     }.GetNewClosure())
 }
@@ -1283,24 +1307,15 @@ function Get-StartupState_Worker {
         if ([string]::IsNullOrWhiteSpace($ApprovedRegPath)) { return "Enabled" }
 
         if (-not $approvedCache.ContainsKey($ApprovedRegPath)) {
-            $valMap = @{}
-            if (Test-Path -LiteralPath $ApprovedRegPath) {
-                $key = Get-Item -LiteralPath $ApprovedRegPath -ErrorAction SilentlyContinue
-                if ($null -ne $key) {
-                    try {
-                        foreach ($vName in $key.Property) {
-                            $valMap[$vName] = $key.GetValue($vName, $null)
-                        }
-                    } finally {
-                        $key.Dispose()
-                    }
-                }
+            $approvedCache[$ApprovedRegPath] = try {
+                Get-UltixRegValueMap -Path $ApprovedRegPath
+            } catch {
+                [ordered]@{}
             }
-            $approvedCache[$ApprovedRegPath] = $valMap
         }
 
         $cachedMap = $approvedCache[$ApprovedRegPath]
-        if (-not $cachedMap.ContainsKey($EntryName)) { return "Enabled" }
+        if (-not $cachedMap.Contains($EntryName)) { return "Enabled" }
 
         [byte[]]$bin = $cachedMap[$EntryName]
         if ($null -eq $bin -or $bin.Length -lt 1) { return "Enabled" }
@@ -1317,7 +1332,10 @@ function Get-StartupState_Worker {
                         $dt = [DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToString("yyyy-MM-dd")
                         return "Disabled ($dt)"
                     }
-                } catch { }
+                } catch {
+                    # Malformed FileTime payload; fall back to generic Disabled label below
+                    $null = $_
+                }
             }
             return "Disabled (TaskMgr)"
         }
@@ -1358,32 +1376,24 @@ function Get-StartupState_Worker {
     }
 
     foreach ($reg in $regTargets) {
-        if (Test-Path -LiteralPath $reg.Path) {
-            $keyObj = Get-Item -LiteralPath $reg.Path -ErrorAction SilentlyContinue
-            if ($null -ne $keyObj) {
-                try {
-                    foreach ($valName in $keyObj.Property) {
-                        $lookupName = if ($valName -eq "(Default)") { "" } else { $valName }
-                        $valData    = [string]$keyObj.GetValue($lookupName, "")
-                        $state = if ($reg.Approved -ne "") {
-                            Resolve-StartupApprovedState -ApprovedRegPath $reg.Approved -EntryName $valName
-                        } else {
-                            "Enabled (Always)"
-                        }
-                        $startupItems.Add([PSCustomObject]@{
-                            Name         = $valName
-                            State        = $state
-                            Location     = $reg.Label
-                            Command      = $valData
-                            RegPath      = $reg.Path
-                            ApprovedPath = $reg.Approved
-                            Type         = "Registry"
-                        })
-                    }
-                } finally {
-                    $keyObj.Dispose()
-                }
+        $valMap = try { Get-UltixRegValueMap -Path $reg.Path } catch { [ordered]@{} }
+        foreach ($entry in $valMap.GetEnumerator()) {
+            $valName = if ([string]::IsNullOrEmpty([string]$entry.Key)) { "(Default)" } else { [string]$entry.Key }
+            $valData = if ($null -ne $entry.Value) { [string]$entry.Value } else { "" }
+            $state = if ($reg.Approved -ne "") {
+                Resolve-StartupApprovedState -ApprovedRegPath $reg.Approved -EntryName $valName
+            } else {
+                "Enabled (Always)"
             }
+            $startupItems.Add([PSCustomObject]@{
+                Name         = $valName
+                State        = $state
+                Location     = $reg.Label
+                Command      = $valData
+                RegPath      = $reg.Path
+                ApprovedPath = $reg.Approved
+                Type         = "Registry"
+            })
         }
     }
 
@@ -1509,13 +1519,13 @@ function Show-StartupGrid {
         } -OnComplete ({
             param($taskOut)
             Update-Progress 0
-            $sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixStartupSummary").Count -gt 0 }) | Select-Object -Last 1
+            $sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixStartupSummary"
             if ($null -ne $sum) {
                 $skipNote = if ($sum.Skipped -gt 0) { ", $($sum.Skipped) unsupported/skipped" } else { "" }
                 if ($sum.Failed -gt 0) {
                     Write-GUI " -> [!] Startup configuration finished with errors ($($sum.Ok) succeeded, $($sum.Failed) failed$skipNote).`n"
                 } elseif ($sum.Ok -eq 0 -and $sum.Skipped -gt 0) {
-                    Write-GUI " -> [*] Startup configuration completed with no changes ($($sum.Skipped) unsupported/skipped).`n"
+                    Write-GUI " -> [SKIPPED] Startup configuration finished with no changes ($($sum.Skipped) unsupported/skipped).`n"
                 } else {
                     Write-GUI " -> [OK] Startup configuration updated ($($sum.Ok) succeeded$skipNote).`n"
                 }
@@ -1820,7 +1830,7 @@ function Show-TasksGrid {
         } -OnComplete ({
             param($taskOut)
             Update-Progress 0
-            $sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixTasksSummary").Count -gt 0 }) | Select-Object -Last 1
+            $sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixTasksSummary"
             if ($null -ne $sum) {
                 if ($sum.Failed -gt 0) {
                     Write-GUI " -> [!] Scheduled Tasks operations finished with errors ($($sum.Ok) succeeded, $($sum.Failed) failed).`n"

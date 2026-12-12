@@ -36,9 +36,10 @@ function Get-KernelInterruptSnapshot {
     $hasValidDelta = ($null -ne $PreviousCounts -and $PreviousCounts.Count -eq $currentCounts.Count)
 
     for ($i = 0; $i -lt $currentCounts.Count; $i++) {
-        $threadBit = ([int64]1 -shl $i)
-        $isCore0Thread = (($core0Mask -band $threadBit) -ne 0)
-        $curVal = [uint64]$currentCounts[$i]
+        $inGroup0      = ($i -lt 64)
+        $threadBit     = if ($inGroup0) { ([int64]1 -shl $i) } else { [int64]0 }
+        $isCore0Thread = ($inGroup0 -and (($core0Mask -band $threadBit) -ne 0))
+        $curVal        = [uint64]$currentCounts[$i]
 
         $bootTotal += $curVal
         if ($isCore0Thread) { $bootCore0 += $curVal }
@@ -50,7 +51,11 @@ function Get-KernelInterruptSnapshot {
         [uint64]$diff = 0
         if ($hasValidDelta) {
             $prevVal = [uint64]$PreviousCounts[$i]
-            $diff = if ($curVal -ge $prevVal) { $curVal - $prevVal } else { 0 }
+            $diff = if ($curVal -ge $prevVal) {
+                $curVal - $prevVal
+            } else {
+                ([uint64]0x100000000 - $prevVal) + $curVal
+            }
             $deltaTotal += $diff
             if ($isCore0Thread) { $deltaCore0 += $diff }
             if ($diff -gt $deltaPeakVal) {
@@ -59,11 +64,13 @@ function Get-KernelInterruptSnapshot {
             }
         }
 
-        for ($c = 0; $c -lt $coreCount; $c++) {
-            if (($coreMasks[$c] -band $threadBit) -ne 0) {
-                $bootByCore[$c] += $curVal
-                if ($hasValidDelta) { $deltaByCore[$c] += $diff }
-                break
+        if ($inGroup0) {
+            for ($c = 0; $c -lt $coreCount; $c++) {
+                if (($coreMasks[$c] -band $threadBit) -ne 0) {
+                    $bootByCore[$c] += $curVal
+                    if ($hasValidDelta) { $deltaByCore[$c] += $diff }
+                    break
+                }
             }
         }
     }
@@ -173,34 +180,63 @@ function Update-UltixDpcMonitorUI {
 function Write-UltixDpcReport {
     param([PSCustomObject]$Snapshot = $null)
 
+    $emitReport = {
+        param([PSCustomObject]$Snap)
+        if ($null -eq $Snap) { return }
+
+        [int64[]]$masks = Get-UltixPhysicalCoreMasks
+        Write-GUI "=== KERNEL DPC & INTERRUPT DISTRIBUTION REPORT ==="
+        Write-GUI " -> Global DPC Rate (1s) : $($Snap.DpcRatePerSec) DPC/s (Boot: $($Snap.BootTotalDpc.ToString('N0')))"
+        Write-GUI " -> Physical Core 0 Load : $($Snap.Core0SharePct)% Live | $($Snap.BootCore0Pct)% Boot Avg"
+        Write-GUI " -> Hottest Thread       : LP#$($Snap.HotThread) ($($Snap.HotThreadPct)% Live | Boot Peak: LP#$($Snap.BootPeakThread))"
+        Write-GUI " -> Per-Core Map (C# = Physical Core | LP# = Logical Threads):"
+
+        for ($c = 0; $c -lt $Snap.CoreCount; $c++) {
+            $m = if ($c -lt $masks.Count) { $masks[$c] } else { [int64]0 }
+            $lpNums = [System.Collections.Generic.List[string]]::new()
+            for ($b = 0; $b -lt 64; $b++) {
+                if (($m -band ([int64]1 -shl $b)) -ne 0) { $lpNums.Add(("{0:D2}" -f $b)) }
+            }
+            $lpStr = "LP#" + ($lpNums -join ",")
+            $roleTag = if ($c -eq 0) { "[OS Timer / Default IRQ]" } elseif ($c -eq 1) { "[Core 0 Offload Target]" } else { "[Prime Gaming Core]" }
+            Write-GUI ("  * C{0} ({1,-8}) | 1s:{2,5:0.0}% | Boot:{3,5:0.0}% {4}" -f $c, $lpStr, $Snap.LiveCorePcts[$c], $Snap.BootCorePcts[$c], $roleTag)
+        }
+
+        Write-GUI " -> [LEGEND]: Green (<30% C0) = Optimal | Yellow (30-54%) = Moderate"
+        Write-GUI "    Red (>=55% C0) = Bottleneck (Offload $([char]0x2605) GPU/NIC to C1 in MSI Modal)`n"
+    }
+
     if ($null -eq $Snapshot -or -not $Snapshot.HasLiveDelta) {
         Write-GUI " -> Sampling kernel interrupt counters over a 1000ms window..."
-        $s1 = Get-KernelInterruptSnapshot
-        Start-Sleep -Milliseconds 1000
-        $Snapshot = Get-KernelInterruptSnapshot -PreviousCounts $s1.RawCounts
-    }
-    if ($null -eq $Snapshot) { return }
-
-    [int64[]]$masks = Get-UltixPhysicalCoreMasks
-    Write-GUI "=== KERNEL DPC & INTERRUPT DISTRIBUTION REPORT ==="
-    Write-GUI " -> Global DPC Rate (1s) : $($Snapshot.DpcRatePerSec) DPC/s (Boot: $($Snapshot.BootTotalDpc.ToString('N0')))"
-    Write-GUI " -> Physical Core 0 Load : $($Snapshot.Core0SharePct)% Live | $($Snapshot.BootCore0Pct)% Boot Avg"
-    Write-GUI " -> Hottest Thread       : LP#$($Snapshot.HotThread) ($($Snapshot.HotThreadPct)% Live | Boot Peak: LP#$($Snapshot.BootPeakThread))"
-    Write-GUI " -> Per-Core Map (C# = Physical Core | LP# = Logical Threads):"
-
-    for ($c = 0; $c -lt $Snapshot.CoreCount; $c++) {
-        $m = $masks[$c]
-        $lpNums = [System.Collections.Generic.List[string]]::new()
-        for ($b = 0; $b -lt 64; $b++) {
-            if (($m -band ([int64]1 -shl $b)) -ne 0) { $lpNums.Add(("{0:D2}" -f $b)) }
+        $sampleTask = {
+            $s1 = Get-KernelInterruptSnapshot
+            if ($null -eq $s1 -or $null -eq $s1.RawCounts) {
+                return $null
+            }
+            Start-Sleep -Milliseconds 1000
+            return (Get-KernelInterruptSnapshot -PreviousCounts $s1.RawCounts)
         }
-        $lpStr = "LP#" + ($lpNums -join ",")
-        $roleTag = if ($c -eq 0) { "[OS Timer / Default IRQ]" } elseif ($c -eq 1) { "[Core 0 Offload Target]" } else { "[Prime Gaming Core]" }
-        Write-GUI ("  * C{0} ({1,-8}) | 1s:{2,5:0.0}% | Boot:{3,5:0.0}% {4}" -f $c, $lpStr, $Snapshot.LiveCorePcts[$c], $Snapshot.BootCorePcts[$c], $roleTag)
+        $onSampleComplete = ({
+            param($output)
+            Update-Progress 0
+            $liveSnap = @($output | Where-Object { $null -ne $_ }) | Select-Object -First 1
+            if ($null -eq $liveSnap) {
+                Write-GUI "    [!] Kernel interrupt telemetry unavailable (GetProcessorDpcCounts returned no data).`n"
+                return
+            }
+            & $emitReport $liveSnap
+        }.GetNewClosure())
+        $onSampleError = ({
+            param([string]$ErrMsg)
+            Update-Progress 0
+            Write-GUI "    [!] Failed to sample kernel interrupt counters: $ErrMsg`n"
+        }.GetNewClosure())
+
+        Invoke-AsyncTask -ScriptBlock $sampleTask -OnComplete $onSampleComplete -OnError $onSampleError
+        return
     }
 
-    Write-GUI " -> [LEGEND]: Green (<30% C0) = Optimal | Yellow (30-54%) = Moderate"
-    Write-GUI "    Red (>=55% C0) = Bottleneck (Offload $([char]0x2605) GPU/NIC to C1 in MSI Modal)`n"
+    & $emitReport $Snapshot
 }
 
 # ------------------------------------------
@@ -210,20 +246,7 @@ function Get-HardwareState_WHEA {
     if ($null -ne $UltixSync) { $UltixSync.Progress = 10 }
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
 
-    # Self-contained physical core mask resolution (safe inside background Runspaces)
-    $nativeCores = @([WinUltix.CpuTopology]::GetProcessorCores())
-    [int64[]]$coreMasks = if ($nativeCores.Count -gt 0) {
-        @($nativeCores | ForEach-Object { [int64]$_.Mask })
-    } else {
-        $lpTotal = [Environment]::ProcessorCount
-        $fbList = [System.Collections.Generic.List[int64]]::new()
-        for ($i = 0; $i -lt $lpTotal; $i += 2) {
-            $m = ([int64]1 -shl $i)
-            if (($i + 1) -lt $lpTotal) { $m = $m -bor ([int64]1 -shl ($i + 1)) }
-            $fbList.Add($m)
-        }
-        @($fbList)
-    }
+    [int64[]]$coreMasks = @(Get-UltixPhysicalCoreMasks)
     $coreCount = $coreMasks.Count
 
     # Build exact hardware APIC ID -> Windows Logical Processor index map from kernel HAL registry
@@ -252,33 +275,52 @@ function Get-HardwareState_WHEA {
         }
     }
 
+    $events = @()
     try {
         if ($null -ne $UltixSync) { $UltixSync.Progress = 25 }
         $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'} -MaxEvents 500 -ErrorAction Stop)
-        $totalEvents = $events.Count
-        $idx = 0
+    } catch {
+        $errId = [string]$_.FullyQualifiedErrorId
+        $isNoEvents = (
+            $errId -like 'NoMatchingEventsFound,*' -or
+            ($null -ne $_.Exception -and $_.Exception.Message -match 'No events were found')
+        )
+        if (-not $isNoEvents) {
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+            throw
+        }
+        $events = @()
+    }
 
-        foreach ($evt in $events) {
-            $idx++
-            if ($null -ne $UltixSync -and $totalEvents -gt 0 -and ($idx % 10 -eq 0 -or $idx -eq $totalEvents)) {
-                $UltixSync.Progress = 25 + [int](($idx / $totalEvents) * 75)
-            }
+    $totalEvents     = $events.Count
+    $idx             = 0
+    $xmlParseFailCnt = 0
+    $lastXmlParseErr = ""
 
-            $apicId   = "N/A"
-            $coreInfo = ""
-            $msg      = $evt.Message
-            $id       = $evt.Id
+    foreach ($evt in $events) {
+        $idx++
+        if ($null -ne $UltixSync -and $totalEvents -gt 0 -and ($idx % 10 -eq 0 -or $idx -eq $totalEvents)) {
+            $UltixSync.Progress = 25 + [int](($idx / $totalEvents) * 75)
+        }
 
-            try {
-                $xml = [xml]$evt.ToXml()
-                $xmlApic = ($xml.Event.EventData.Data | Where-Object { $_.Name -match '^(APICId|ProcessorId)$' } | Select-Object -First 1).'#text'
-                if ($xmlApic -match '^\d+$') { $apicId = $xmlApic }
-                elseif ($xmlApic -match '^0x([0-9a-fA-F]+)$') { $apicId = [convert]::ToInt32($matches[1], 16).ToString() }
-            } catch {}
+        $apicId   = "N/A"
+        $coreInfo = ""
+        $msg      = $evt.Message
+        $id       = $evt.Id
 
-            if ($apicId -eq "N/A" -and $msg -match "APIC ID:\s*(\d+)") { 
-                $apicId = $matches[1]
-            }
+        try {
+            $xml = [xml]$evt.ToXml()
+            $xmlApic = ($xml.Event.EventData.Data | Where-Object { $_.Name -match '^(APICId|ProcessorId)$' } | Select-Object -First 1).'#text'
+            if ($xmlApic -match '^\d+$') { $apicId = $xmlApic }
+            elseif ($xmlApic -match '^0x([0-9a-fA-F]+)$') { $apicId = [convert]::ToInt32($matches[1], 16).ToString() }
+        } catch {
+            $xmlParseFailCnt++
+            $lastXmlParseErr = $_.Exception.Message
+        }
+
+        if ($apicId -eq "N/A" -and $msg -match "APIC ID:\s*(\d+)") { 
+            $apicId = $matches[1]
+        }
 
             if ($apicId -match '^\d+$') {
                 $rawApic = [int]$apicId
@@ -316,16 +358,19 @@ function Get-HardwareState_WHEA {
             $time = $evt.TimeCreated.ToString("yyyy-MM-dd HH:mm:ss")
 
             $results.Add([PSCustomObject]@{
-                UIDisplayName = "WHEA ID $id | APIC: $apicId"
-                IsDetected    = $true
-                Time          = $time
-                EventID       = $id
-                ApicID        = "$apicId $coreInfo".Trim()
-                ErrorType     = $humanReadable
-                RawMessage    = $msg
-            })
-        }
-    } catch {}
+            UIDisplayName = "WHEA ID $id | APIC: $apicId"
+            IsDetected    = $true
+            Time          = $time
+            EventID       = $id
+            ApicID        = "$apicId $coreInfo".Trim()
+            ErrorType     = $humanReadable
+            RawMessage    = $msg
+        })
+    }
+
+    if ($xmlParseFailCnt -gt 0 -and (Get-Command -Name Write-GUI -ErrorAction SilentlyContinue)) {
+        Write-GUI "    [!] WHEA XML decode failed on $xmlParseFailCnt event(s); used message regex fallback (last error: $lastXmlParseErr)."
+    }
     if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
     return $results
 }
@@ -333,7 +378,7 @@ function Get-HardwareState_WHEA {
 function Clear-WHEALogs {
     Write-GUI " -> Clearing System Event Log (WHEA Records)..."
     try {
-        $ec = Invoke-UltixExe -FilePath "wevtutil.exe" -Arguments @("cl", "System") -Module "Z7_Hardware"
+        $ec = Invoke-UltixExe -FilePath "wevtutil.exe" -Arguments @("cl", "System") -Module "Z7B_Diag"
         if ($ec -ne 0) { throw "wevtutil exited with code $ec" }
         Write-GUI "    [OK] System log successfully wiped."
         return $true
@@ -345,19 +390,18 @@ function Clear-WHEALogs {
 
 function Show-WHEAModal {
     param ([string]$Title, [string]$Description)
-    
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(900, 640); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.KeyPreview = $true; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.MinimumSize = New-Object System.Drawing.Size(860, 560)
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-    $fList      = New-Object System.Drawing.Font("Consolas", 10); [void]$localFonts.Add($fList)
-    $fRawHdr    = New-Object System.Drawing.Font("Segoe UI", 9.0, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fRawHdr)
-    $fRawBox    = New-Object System.Drawing.Font("Consolas", 9.0); [void]$localFonts.Add($fRawBox)
+    $wheaEngNote = "WHEA ID 18 = Core/Cache Vcore or Curve Optimizer | ID 19 = FCLK/VSOC/VDDG interconnect | ID 47 = RAM/IMC timings | ID 1/17 = PCIe link/ASPM. APIC IDs are mapped to physical cores via kernel HAL registry."
+    $modal = New-UltixModalDialog -Title $Title -Width 900 -Height 714 -MinWidth 860 -MinHeight 630 -EngineeringNote $wheaEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
 
-    $lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(725, 40); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
+    $lblDesc = New-Object System.Windows.Forms.Label
+    $lblDesc.Text = $Description
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+    $lblDesc.Size = New-Object System.Drawing.Size(725, 42)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Anchor = 'Top, Left, Right'
 
     $btnRefresh = New-UltixButton -Parent $modal -Text "Scan Now" -X 755 -Y 15 -Width 115 -Height 35 -RGB @(60, 100, 150)
     $btnRefresh.Anchor = 'Top, Right'
@@ -368,7 +412,7 @@ function Show-WHEAModal {
     $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
     $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
     $listView.BorderStyle = "FixedSingle"
-    $listView.Font = $fList
+    $listView.Font = Get-UltixFont -Role "GridMono"
     $listView.Anchor = 'Top, Bottom, Left, Right'
     $listView.View = [System.Windows.Forms.View]::Details
     $listView.FullRowSelect = $true
@@ -383,9 +427,10 @@ function Show-WHEAModal {
 
     $lblRawHdr = New-Object System.Windows.Forms.Label
     $lblRawHdr.Text = "Raw WHEA Event Details (MCA Bank / Transaction Type / Error Source):"
+    $lblRawHdr.UseMnemonic = $false
     $lblRawHdr.Location = New-Object System.Drawing.Point(15, 358)
     $lblRawHdr.Size = New-Object System.Drawing.Size(855, 20)
-    $lblRawHdr.Font = $fRawHdr
+    $lblRawHdr.Font = Get-UltixFont -Role "ModalLabel"
     $lblRawHdr.ForeColor = [System.Drawing.Color]::LightSkyBlue
     $lblRawHdr.Anchor = 'Bottom, Left, Right'
 
@@ -399,7 +444,7 @@ function Show-WHEAModal {
     $txtRawWhea.ReadOnly = $true
     $txtRawWhea.WordWrap = $true
     $txtRawWhea.ScrollBars = "Vertical"
-    $txtRawWhea.Font = $fRawBox
+    $txtRawWhea.Font = Get-UltixFont -Role "ModalMono"
     $txtRawWhea.Text = "Click any WHEA record above to inspect full raw Event Viewer payload (Ctrl+C to copy)."
     $txtRawWhea.Anchor = 'Bottom, Left, Right'
 
@@ -418,7 +463,12 @@ function Show-WHEAModal {
     $btnCopyRaw.Anchor = 'Bottom, Left'
     $btnCopyRaw.Add_Click({
         if (-not [string]::IsNullOrWhiteSpace($txtRawWhea.Text)) {
-            try { [System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text) } catch { }
+            try {
+                [System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text)
+            } catch {
+                Write-GUI "    [!] Failed to copy WHEA raw log to clipboard: $($_.Exception.Message)"
+                [void][System.Windows.Forms.MessageBox]::Show("Failed to copy WHEA raw log to clipboard (it may be locked by another process).`r`n`r`nError: $($_.Exception.Message)", "Clipboard Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            }
         }
     }.GetNewClosure())
 
@@ -430,7 +480,12 @@ function Show-WHEAModal {
     $modal.Add_KeyDown({
         param($src, $e)
         if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::C -and $listView.Focused -and -not [string]::IsNullOrWhiteSpace($txtRawWhea.Text)) {
-            try { [System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text) } catch { }
+            try {
+                [System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text)
+            } catch {
+                Write-GUI "    [!] Failed to copy WHEA raw log to clipboard (Ctrl+C): $($_.Exception.Message)"
+                [void][System.Windows.Forms.MessageBox]::Show("Failed to copy WHEA raw log to clipboard (it may be locked by another process).`r`n`r`nError: $($_.Exception.Message)", "Clipboard Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            }
             $e.SuppressKeyPress = $true
         }
     }.GetNewClosure())
@@ -456,6 +511,7 @@ function Show-WHEAModal {
         $sb = (Get-Command -Name Get-HardwareState_WHEA).ScriptBlock
         $onScanError = ({
             param([string]$ErrMsg)
+            Update-Progress 0
             if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
             $uiListView.Items.Clear()
             $errItem = New-Object System.Windows.Forms.ListViewItem("ERROR")
@@ -467,7 +523,7 @@ function Show-WHEAModal {
             [void]$uiListView.Items.Add($errItem)
             $uiRawBox.Text = "[ERROR] WHEA scan failed:`r`n$ErrMsg"
         }.GetNewClosure())
-        Invoke-AsyncTask -ScriptBlock $sb -ControlsToDisable @($btnRefresh, $btnClear) -OnError $onScanError -OnComplete ({
+        Invoke-AsyncTask -ScriptBlock $sb -ControlsToDisable @($btnRefresh, $btnClear, $btnCopyRaw) -OnError $onScanError -OnComplete ({
             param($output)
             Update-Progress 0
             if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
@@ -521,20 +577,55 @@ function Show-WHEAModal {
     $btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
 
     $btnClear.Add_Click({
-        if (Clear-WHEALogs) {
-            &$refreshData
-            [void][System.Windows.Forms.MessageBox]::Show("System Event Log wiped. Ready for next stability test.", "Logs Cleared", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-        } else {
-            [void][System.Windows.Forms.MessageBox]::Show("Failed to clear the System Event Log (wevtutil returned an error).`r`n`r`nCheck the Main Log or Expert Console for details.", "Clear Logs Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        $confirmMsg = "This will permanently clear the ENTIRE Windows System Event Log (wevtutil cl System), including non-WHEA driver, service, and kernel records.`r`n`r`nProceed with wiping the System Event Log?"
+        $confirmRes = [System.Windows.Forms.MessageBox]::Show($modal, $confirmMsg, "Confirm System Event Log Wipe", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+        if ($confirmRes -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+        $uiModal   = $modal
+        $uiRawBox  = $txtRawWhea
+        $uiRefresh = $refreshData
+        if ($null -ne $uiRawBox -and -not $uiRawBox.IsDisposed) {
+            $uiRawBox.Text = "Clearing Windows System Event Log (wevtutil.exe cl System) in background Runspace..."
         }
+        Update-Progress 20
+
+        $sbClear = (Get-Command -Name Clear-WHEALogs).ScriptBlock
+        $onClearComplete = ({
+            param($output)
+            Update-Progress 0
+            $cleared = (@($output | Where-Object { $_ -is [bool] }) | Select-Object -Last 1) -eq $true
+            if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+
+            if ($cleared) {
+                & $uiRefresh
+                [void][System.Windows.Forms.MessageBox]::Show($uiModal, "System Event Log wiped. Ready for next stability test.", "Logs Cleared", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            } else {
+                if ($null -ne $uiRawBox -and -not $uiRawBox.IsDisposed) {
+                    $uiRawBox.Text = "[ERROR] Failed to clear the System Event Log (wevtutil returned an error). Check the Main Log or Expert Console for details."
+                }
+                [void][System.Windows.Forms.MessageBox]::Show($uiModal, "Failed to clear the System Event Log (wevtutil returned an error).`r`n`r`nCheck the Main Log or Expert Console for details.", "Clear Logs Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            }
+        }.GetNewClosure())
+
+        $onClearError = ({
+            param([string]$ErrMsg)
+            Update-Progress 0
+            Write-GUI "    [ERROR] Failed to clear System Event Log: $ErrMsg"
+            if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+            if ($null -ne $uiRawBox -and -not $uiRawBox.IsDisposed) {
+                $uiRawBox.Text = "[ERROR] Failed to clear System Event Log:`r`n$ErrMsg"
+            }
+            [void][System.Windows.Forms.MessageBox]::Show($uiModal, "Failed to clear the System Event Log.`r`n`r`nError: $ErrMsg", "Clear Logs Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+        }.GetNewClosure())
+
+        Invoke-AsyncTask -ScriptBlock $sbClear -ControlsToDisable @($btnRefresh, $btnClear, $btnCopyRaw) -OnComplete $onClearComplete -OnError $onClearError
     }.GetNewClosure())
 
     $modal.Controls.AddRange(@($lblDesc, $listView, $lblRawHdr, $txtRawWhea))
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void](Show-UltixModalDialog -Form $modal)
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
     }
 }
 
@@ -545,9 +636,9 @@ function Get-UsbTopologyMap {
     param([bool]$IncludeRawHubs = $false)
 
     $controllers = [System.Collections.Generic.List[PSCustomObject]]::new()
-    $nativeCores = @([WinUltix.CpuTopology]::GetProcessorCores())
-    [uint64[]]$coreMasksU64 = if ($nativeCores.Count -gt 0) {
-        @($nativeCores | ForEach-Object { [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$_.Mask), 0) })
+    [int64[]]$rawCoreMasks = @(Get-UltixPhysicalCoreMasks)
+    [uint64[]]$coreMasksU64 = if ($rawCoreMasks.Count -gt 0) {
+        @($rawCoreMasks | ForEach-Object { ConvertTo-UltixCoreMaskUInt64 -Mask $_ })
     } else {
         @([uint64]3, [uint64]12)
     }
@@ -582,7 +673,7 @@ function Get-UsbTopologyMap {
 
                         $locInfo = [string]$instKey.GetValue("LocationInformation", "")
                         $bdfTag  = ""
-                        if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$' -or $locInfo -match '(\d+)\D+(\d+)\D+(\d+)\s*$') {
+                        if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$' -or $locInfo -match '(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\s*$') {
                             $bdfTag = ("B{0:X2}:{1:X2}.{2}" -f [int]$matches[1], [int]$matches[2], [int]$matches[3])
                         }
 
@@ -622,14 +713,7 @@ function Get-UsbTopologyMap {
                                 if ($devPol -eq 5) {
                                     $irqTag = "Spread (All Cores)"
                                 } elseif ($devPol -eq 4 -and $null -ne $rawMaskObj) {
-                                    [uint64]$mVal = 0
-                                    if ($rawMaskObj -is [byte[]]) {
-                                        for ($b = 0; $b -lt [math]::Min(8, $rawMaskObj.Length); $b++) {
-                                            $mVal = $mVal -bor ([uint64]$rawMaskObj[$b] -shl ($b * 8))
-                                        }
-                                    } elseif ($rawMaskObj -is [int] -or $rawMaskObj -is [long] -or $rawMaskObj -is [uint32] -or $rawMaskObj -is [uint64]) {
-                                        $mVal = [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$rawMaskObj), 0)
-                                    }
+                                    [uint64]$mVal = Get-UltixAffinityOverrideMask -RawValue $rawMaskObj
                                     if ($mVal -gt 0) {
                                         $cHint = ""
                                         for ($cIdx = 0; $cIdx -lt $coreMasksU64.Count; $cIdx++) {
@@ -657,9 +741,8 @@ function Get-UsbTopologyMap {
                             }
                         }
 
-                        $descendants  = @([WinUltix.PnpTree]::GetDescendants($instanceId))
-                        $endpoints    = [System.Collections.Generic.List[PSCustomObject]]::new()
-                        $hubNames     = [System.Collections.Generic.List[string]]::new()
+                        $endpoints           = [System.Collections.Generic.List[PSCustomObject]]::new()
+                        $hubNames            = [System.Collections.Generic.List[string]]::new()
                         $hasMouse            = $false
                         $hasAudio            = $false
                         $hasCam              = $false
@@ -674,111 +757,9 @@ function Get-UsbTopologyMap {
                         $conflictList        = [System.Collections.Generic.List[string]]::new()
                         $seenEpKeys          = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 
-                        $rootHubInfo  = $null
-                        $hubSpeedMap  = @{}
-                        $physDevices  = [System.Collections.Generic.List[PSCustomObject]]::new()
-                        $currentPhys  = $null
-
-                        foreach ($entry in $descendants) {
-                            $parts = $entry -split '\|', 2
-                            if ($parts.Count -lt 2) { continue }
-                            $depth = [int]$parts[0]
-                            $devId = $parts[1]
-
-                            foreach ($staleDepth in @($hubSpeedMap.Keys)) {
-                                if ($staleDepth -ge $depth) {
-                                    [void]$hubSpeedMap.Remove($staleDepth)
-                                }
-                            }
-
-                            if ($devId -match '^(?i)(BTHENUM|BTHLE|SWD|MMDEVAPI)\\') { continue }
-                            if ([WinUltix.PnpTree]::GetDeviceConfigStatus($devId) -ne 0) { continue }
-
-                            if ($devId -match '^USB\\ROOT_HUB') {
-                                $rootHubInfo = [WinUltix.UsbProberV2]::ProbeHub($devId)
-                                $hubSpeedMap[$depth] = if ($null -ne $rootHubInfo -and $null -ne $rootHubInfo.PortSpeeds) { $rootHubInfo.PortSpeeds } else { @{} }
-                                continue
-                            }
-
-                            if ($null -eq $enumRoot) { continue }
-                            $dKey = $enumRoot.OpenSubKey($devId, $false)
-                            if ($null -eq $dKey) { continue }
-
-                            $dRawDesc = ""
-                            $dFriend  = ""
-                            $dSvc     = ""
-                            $dCls     = ""
-                            $dLoc     = ""
-                            $dAddrObj = $null
-                            try {
-                                $dRawDesc = [string]$dKey.GetValue("DeviceDesc", "")
-                                $dFriend  = [string]$dKey.GetValue("FriendlyName", "")
-                                $dSvc     = [string]$dKey.GetValue("Service", "")
-                                $dCls     = [string]$dKey.GetValue("Class", "")
-                                $dLoc     = [string]$dKey.GetValue("LocationInformation", "")
-                                $dAddrObj = $dKey.GetValue("Address", $null)
-                            } finally {
-                                $dKey.Dispose()
-                            }
-
-                            $rawDName = if ($dRawDesc -match '^@(usb|input|keyboard|msmouse|usbhub3|hidclass|hidserv)\.inf,') { $dRawDesc } elseif (-not [string]::IsNullOrWhiteSpace($dFriend)) { $dFriend } else { $dRawDesc }
-                            $dName    = Format-UltixDeviceName -RawName $rawDName
-                            $busDesc  = if ($devId -match '^USB\\') { [WinUltix.UsbProberV2]::GetBusReportedDesc($devId) } else { "" }
-
-                            if ($dSvc -match '^(?i)(USBHUB3|usbhub)$') {
-                                $subHub = [WinUltix.UsbProberV2]::ProbeHub($devId)
-                                $hubSpeedMap[$depth] = if ($null -ne $subHub -and $null -ne $subHub.PortSpeeds) { $subHub.PortSpeeds } else { @{} }
-                            }
-
-                            $parentHubDepth = $depth - 1
-                            $isDirectChildOfHub = $hubSpeedMap.ContainsKey($parentHubDepth)
-                            $isPhysicalUsbNode  = (
-                                $isDirectChildOfHub -and
-                                $devId -match '^USB\\(?!ROOT_HUB)[^\\]+\\[^\\]+$' -and
-                                $devId -notmatch '(?i)&MI_' -and
-                                (-not [string]::IsNullOrWhiteSpace($dSvc))
-                            )
-
-                            if ($isPhysicalUsbNode) {
-                                $rawAddr = 0L
-                                if ($null -ne $dAddrObj) {
-                                    try { $rawAddr = [int64]$dAddrObj } catch { $rawAddr = 0L }
-                                }
-                                $portNum = if ($rawAddr -ge 1 -and $rawAddr -le 255) {
-                                    [int]$rawAddr
-                                } elseif ($dLoc -match 'Port_#0*(\d+)') {
-                                    [int]$matches[1]
-                                } else { 0 }
-
-                                $negSpeed = ""
-                                $parentSpeedTable = $hubSpeedMap[$parentHubDepth]
-                                if ($portNum -gt 0 -and $null -ne $parentSpeedTable -and $parentSpeedTable.ContainsKey($portNum)) {
-                                    $negSpeed = [string]$parentSpeedTable[$portNum]
-                                }
-
-                                $currentPhys = [PSCustomObject]@{
-                                    Depth       = $depth
-                                    DevId       = $devId
-                                    PortNumber  = $portNum
-                                    LinkSpeed   = $negSpeed
-                                    BusName     = $busDesc
-                                    BaseName    = $dName
-                                    BaseService = $dSvc
-                                    BaseClass   = $dCls
-                                    Children    = [System.Collections.Generic.List[PSCustomObject]]::new()
-                                }
-                                $physDevices.Add($currentPhys)
-                            } elseif ($null -ne $currentPhys -and $depth -gt $currentPhys.Depth) {
-                                $currentPhys.Children.Add([PSCustomObject]@{
-                                    Depth   = $depth
-                                    DevId   = $devId
-                                    Name    = $dName
-                                    BusName = $busDesc
-                                    Service = $dSvc
-                                    Class   = $dCls
-                                })
-                            }
-                        }
+                        $usbTree     = Get-UltixUsbPhysicalDevices -InstanceId $instanceId -EnumRoot $enumRoot -ProbeHubSpeeds
+                        $rootHubInfo = $usbTree.RootHubInfo
+                        $physDevices = $usbTree.Devices
 
                         foreach ($phys in $physDevices) {
                             $epInfo    = Resolve-UltixUsbEndpointInfo -PhysDevice $phys
@@ -955,43 +936,35 @@ function Get-UsbTopologyMap {
 }
 
 function Show-UsbTopologyModal {
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = "WinUltix - USB XHCI Root-Hub Topology & Contention Mapper"
-    $modal.Size = New-Object System.Drawing.Size(940, 680)
-    $modal.MinimumSize = New-Object System.Drawing.Size(940, 580)
-    $modal.StartPosition = "CenterParent"
-    $modal.FormBorderStyle = "Sizable"
-    $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30)
-    $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fUi        = New-Object System.Drawing.Font("Segoe UI", 9.5); [void]$localFonts.Add($fUi)
-    $fMap       = New-Object System.Drawing.Font("Consolas", 9.8); [void]$localFonts.Add($fMap)
+    $usbEngNote = "Read-only PnP/IOCTL topology probe (zero OS or registry modifications). Keep 4K/8KHz mice and VR headsets on [CPU DIRECT SoC] controllers and isolate them from USB Audio DACs or external SSDs."
+    $modal = New-UltixModalDialog -Title "WinUltix - USB XHCI Root-Hub Topology & Contention Mapper" -Width 940 -Height 752 -MinWidth 940 -MinHeight 650 -EngineeringNote $usbEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
 
     $lblDesc = New-Object System.Windows.Forms.Label
     $lblDesc.Text = "Maps every physical USB XHCI controller back to the PCIe Root Complex. Keep 4K/8KHz mice and VR headsets on [CPU DIRECT SoC LANES] and isolate them from USB Audio DACs or external SSDs."
-    $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
-    $lblDesc.Size = New-Object System.Drawing.Size(895, 36)
-    $lblDesc.Font = $fUi
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 10)
+    $lblDesc.Size = New-Object System.Drawing.Size(895, 40)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
     $lblDesc.Anchor = 'Top, Left, Right'
 
     $rtbMap = New-Object System.Windows.Forms.RichTextBox
-    $rtbMap.Location = New-Object System.Drawing.Point(15, 52)
-    $rtbMap.Size = New-Object System.Drawing.Size(895, 525)
+    $rtbMap.Location = New-Object System.Drawing.Point(15, 54)
+    $rtbMap.Size = New-Object System.Drawing.Size(895, 523)
     $rtbMap.BackColor = [System.Drawing.Color]::FromArgb(255, 18, 18, 18)
     $rtbMap.ForeColor = [System.Drawing.Color]::LightGray
     $rtbMap.BorderStyle = "FixedSingle"
     $rtbMap.ReadOnly = $true
-    $rtbMap.Font = $fMap
+    $rtbMap.Font = Get-UltixFont -Role "ModalMono"
     $rtbMap.Anchor = 'Top, Bottom, Left, Right'
 
     $chkShowHubs = New-Object System.Windows.Forms.CheckBox
     $chkShowHubs.Text = "Show Raw USB Hub Nodes"
+    $chkShowHubs.UseMnemonic = $false
     $chkShowHubs.Location = New-Object System.Drawing.Point(440, 595)
-    $chkShowHubs.Size = New-Object System.Drawing.Size(210, 24)
+    $chkShowHubs.Size = New-Object System.Drawing.Size(220, 24)
     $chkShowHubs.ForeColor = [System.Drawing.Color]::LightGray
-    $chkShowHubs.Font = $fUi
+    $chkShowHubs.Font = Get-UltixFont -Role "ModalInput"
     $chkShowHubs.Anchor = 'Bottom, Left'
     $chkShowHubs.Checked = $false
 
@@ -1116,9 +1089,8 @@ function Show-UsbTopologyModal {
     $modal.Controls.AddRange(@($lblDesc, $rtbMap, $chkShowHubs))
     &$renderTopologyAsync
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void](Show-UltixModalDialog -Form $modal)
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
     }
 }

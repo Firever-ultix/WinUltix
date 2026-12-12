@@ -8,10 +8,72 @@
 # ------------------------------------------
 # Z7C: PCI MSI & IRQ AFFINITY ENFORCER + KERNEL ETW PROFILER
 # ------------------------------------------
+function Get-UltixStorageControllerDrives {
+    param(
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Parameter(Mandatory=$true)][Microsoft.Win32.RegistryKey]$EnumRoot
+    )
+
+    $models  = [System.Collections.Generic.List[string]]::new()
+    $seenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    foreach ($descEntry in ([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
+        $childId = ($descEntry -split '\|', 2)[1]
+        if ([string]::IsNullOrWhiteSpace($childId) -or -not $seenIds.Add($childId)) { continue }
+        if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
+
+        $childKey = $EnumRoot.OpenSubKey($childId, $false)
+        if ($null -eq $childKey) { continue }
+        try {
+            $cClass = [string]$childKey.GetValue("Class", "")
+            $cGuid  = [string]$childKey.GetValue("ClassGUID", "")
+            $cSvc   = [string]$childKey.GetValue("Service", "")
+
+            $isDiskNode = (
+                $cClass  -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or
+                $cGuid   -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or
+                $cSvc    -match '^(?i)(disk|nvmedisk)$' -or
+                $childId -match '^(?i)(SCSI|IDE|NVME)\\DISK'
+            )
+            if (-not $isDiskNode) { continue }
+
+            # 4-tier zero-WMI drive model resolution (FriendlyName -> BusReportedDesc -> DeviceDesc -> PnP VEN_/PROD_)
+            $cName = [string]$childKey.GetValue("FriendlyName", "")
+            if ([string]::IsNullOrWhiteSpace($cName)) {
+                $cName = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId)
+            }
+            if ([string]::IsNullOrWhiteSpace($cName)) {
+                $cRawDesc = [string]$childKey.GetValue("DeviceDesc", "")
+                if ($cRawDesc -notmatch '^(?i)@(disk|nvmedisk)\.inf,') {
+                    $cName = Format-UltixDeviceName -RawName $cRawDesc
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($cName) -and $childId -match '(?i)(?:VEN_([^&\\]+)&)?PROD_([^&\\]+)') {
+                $vPart = if ($matches[1]) { ($matches[1] -replace '_', ' ').Trim() } else { "" }
+                $pPart = ($matches[2] -replace '_', ' ').Trim()
+                if (-not [string]::IsNullOrWhiteSpace($vPart) -and $vPart -notmatch '^(?i)(NVME|ATA|SCSI)$' -and $pPart -notmatch [regex]::Escape($vPart)) {
+                    $cName = "$vPart $pPart"
+                } else {
+                    $cName = $pPart
+                }
+            }
+
+            if (-not [string]::IsNullOrWhiteSpace($cName)) {
+                $models.Add($cName.Trim())
+            }
+        } finally {
+            $childKey.Dispose()
+        }
+    }
+
+    return @($models)
+}
+
 function Get-HardwareState_IRQ {
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
-    [int64[]]$coreMasks = Get-UltixPhysicalCoreMasks
-    [uint64]$core0Mask  = if ($coreMasks.Count -ge 1) { [uint64]$coreMasks[0] } else { 3 }
+    [int64[]]$coreMasks     = @(Get-UltixPhysicalCoreMasks)
+    [uint64[]]$coreMasksU64 = @($coreMasks | ForEach-Object { ConvertTo-UltixCoreMaskUInt64 -Mask $_ })
+    [uint64]$core0Mask      = if ($coreMasksU64.Count -ge 1) { $coreMasksU64[0] } else { [uint64]3 }
 
     $pciRoot   = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
     $enumRoot  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
@@ -62,7 +124,7 @@ function Get-HardwareState_IRQ {
 
                         # Extract compact PCI Bus:Device.Function tag (e.g. B0E:00.3) from LocationInformation
                         $bdfTag = ""
-                        if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$') {
+                        if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$' -or $locInfo -match '(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\s*$') {
                             $bdfTag = ("B{0:X2}:{1:X2}.{2}" -f [int]$matches[1], [int]$matches[2], [int]$matches[3])
                         }
 
@@ -96,14 +158,14 @@ function Get-HardwareState_IRQ {
 
                         $prioVal   = $null
                         $policyVal = $null
-                        [byte[]]$maskBytes = $null
+                        $rawMask   = $null
 
                         $affKey = $instKey.OpenSubKey("Device Parameters\Interrupt Management\Affinity Policy", $false)
                         if ($null -ne $affKey) {
                             try {
                                 $prioVal   = $affKey.GetValue("InterruptPriority", $null)
                                 $policyVal = $affKey.GetValue("DevicePolicy", $null)
-                                $maskBytes = $affKey.GetValue("AssignmentSetOverride", $null)
+                                $rawMask   = $affKey.GetValue("AssignmentSetOverride", $null)
                             } finally {
                                 $affKey.Dispose()
                             }
@@ -118,14 +180,15 @@ function Get-HardwareState_IRQ {
 
                         $affLabel = "Default"
                         [uint64]$maskInt = 0
-                        if ($policyVal -eq 4 -and $null -ne $maskBytes -and $maskBytes.Length -ge 1) {
-                            for ($b = 0; $b -lt [math]::Min(8, $maskBytes.Length); $b++) {
-                                $maskInt = $maskInt -bor ([uint64]$maskBytes[$b] -shl ($b * 8))
-                            }
+                        if ($policyVal -eq 4 -and $null -ne $rawMask) {
+                            $maskInt = Get-UltixAffinityOverrideMask -RawValue $rawMask
+                        }
+
+                        if ($policyVal -eq 4 -and $maskInt -gt 0) {
                             $coreHint = ""
-                            for ($cIdx = 0; $cIdx -lt $coreMasks.Count; $cIdx++) {
-                                $cm = [uint64]$coreMasks[$cIdx]
-                                if ($maskInt -ne 0 -and (($maskInt -band $cm) -eq $maskInt)) {
+                            for ($cIdx = 0; $cIdx -lt $coreMasksU64.Count; $cIdx++) {
+                                [uint64]$cm = $coreMasksU64[$cIdx]
+                                if (($maskInt -band $cm) -eq $maskInt) {
                                     $coreHint = " (C$cIdx)"
                                     break
                                 }
@@ -138,67 +201,21 @@ function Get-HardwareState_IRQ {
                             $affLabel = "Spread"
                         }
 
-                        $isOnCore0 = ($policyVal -ne 5) -and (($policyVal -ne 4) -or (($maskInt -band $core0Mask) -ne 0))
+                        $isOnCore0 = ($policyVal -ne 5) -and (($policyVal -ne 4) -or ($maskInt -eq 0) -or (($maskInt -band $core0Mask) -ne 0))
                         $isGpu     = ($devClass -match '^(?i)Display$' -or $clsGuid -match '(?i)4d36e968-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(nvlddmkm|amdkmdag|amdwddmg|igfx|igfxn)$' -or $devName -match '(?i)(GeForce|Radeon|Arc |HD Graphics|UHD Graphics|Iris)')
                         $isNic     = ($devClass -match '^(?i)Net$' -or $clsGuid -match '(?i)4d36e972-e325-11ce-bfc1-08002be10318' -or $devName -match '(?i)(Ethernet|GbE|Network|Wi-Fi|WiFi|Wireless|802\.11|I219|I225|I226|Killer|Realtek PCI|AQtion|ConnectX)')
                         $isUsb     = ($devClass -match '^(?i)USB$' -or $clsGuid -match '(?i)36fc9e60-c465-11cf-8056-444553540000' -or $svcName -match '^(?i)(USBXHCI|USB4|usbuhci|usbehci)$' -or $devName -match '(?i)(eXtensible Host|Enhanced Host|USB4)')
-                        $isStorage = ($policyVal -eq 5 -or $clsGuid -match '(?i)(4d36e96a|4d36e97b)-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(stornvme|secnvme|storahci|iaStor)' -or $devName -match '(?i)(NVM Express|SATA AHCI)')
+                        $isStorage = ($clsGuid -match '(?i)(4d36e96a|4d36e97b)-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(stornvme|secnvme|storahci|iaStor)' -or $devName -match '(?i)(NVM Express|SATA AHCI)')
                         $isAudio   = ($devClass -match '^(?i)(MEDIA|Sound)$' -or $clsGuid -match '(?i)4d36e96c-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(HDAudBus|IntcAzAudAddService|IntcOED)$' -or $devName -match '(?i)High Definition Audio')
 
                         # Disambiguate generic NVMe/SATA controllers by attached physical drive, USB by PCI B:D.F, and Audio controllers by child HDAUDIO/MEDIA codec
-                        if ($isStorage -and $null -ne $enumRoot) {
+                        if ($isStorage -and -not ($isGpu -or $isNic -or $isUsb -or $isAudio) -and $null -ne $enumRoot) {
                             $diskNames = [System.Collections.Generic.List[string]]::new()
-                            foreach ($descEntry in ([WinUltix.PnpTree]::GetDescendants($instanceId))) {
-                                $childId = ($descEntry -split '\|', 2)[1]
-                                if ([string]::IsNullOrWhiteSpace($childId)) { continue }
-                                if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
-
-                                $childKey = $enumRoot.OpenSubKey($childId, $false)
-                                if ($null -ne $childKey) {
-                                    try {
-                                        $cClass = [string]$childKey.GetValue("Class", "")
-                                        $cGuid  = [string]$childKey.GetValue("ClassGUID", "")
-                                        $cSvc   = [string]$childKey.GetValue("Service", "")
-
-                                        $isDiskNode = (
-                                            $cClass  -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or
-                                            $cGuid   -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or
-                                            $cSvc    -match '^(?i)(disk|nvmedisk)$' -or
-                                            $childId -match '^(?i)(SCSI|IDE|NVME)\\DISK'
-                                        )
-                                        if (-not $isDiskNode) { continue }
-
-                                        # 4-tier zero-WMI drive model resolution (FriendlyName -> BusReportedDesc -> DeviceDesc -> PnP VEN_/PROD_)
-                                        $cName = [string]$childKey.GetValue("FriendlyName", "")
-                                        if ([string]::IsNullOrWhiteSpace($cName)) {
-                                            $cName = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId)
-                                        }
-                                        if ([string]::IsNullOrWhiteSpace($cName)) {
-                                            $cRawDesc = [string]$childKey.GetValue("DeviceDesc", "")
-                                            if ($cRawDesc -notmatch '^(?i)@(disk|nvmedisk)\.inf,') {
-                                                $cName = Format-UltixDeviceName -RawName $cRawDesc
-                                            }
-                                        }
-                                        if ([string]::IsNullOrWhiteSpace($cName) -and $childId -match '(?i)(?:VEN_([^&\\]+)&)?PROD_([^&\\]+)') {
-                                            $vPart = if ($matches[1]) { ($matches[1] -replace '_', ' ').Trim() } else { "" }
-                                            $pPart = ($matches[2] -replace '_', ' ').Trim()
-                                            if (-not [string]::IsNullOrWhiteSpace($vPart) -and $vPart -notmatch '^(?i)(NVME|ATA|SCSI)$' -and $pPart -notmatch [regex]::Escape($vPart)) {
-                                                $cName = "$vPart $pPart"
-                                            } else {
-                                                $cName = $pPart
-                                            }
-                                        }
-
-                                        if (-not [string]::IsNullOrWhiteSpace($cName)) {
-                                            $shortDisk = ($cName -replace '(?i)\s*(SCSI Disk Device|NVMe Disk Device|ATA Device|Disk Device)\s*$', '' -replace '\s+', ' ').Trim()
-                                            if ($shortDisk.Length -gt 22) { $shortDisk = $shortDisk.Substring(0, 22).Trim() }
-                                            if (-not [string]::IsNullOrWhiteSpace($shortDisk) -and -not $diskNames.Contains($shortDisk)) {
-                                                $diskNames.Add($shortDisk)
-                                            }
-                                        }
-                                    } finally {
-                                        $childKey.Dispose()
-                                    }
+                            foreach ($cName in @(Get-UltixStorageControllerDrives -InstanceId $instanceId -EnumRoot $enumRoot)) {
+                                $shortDisk = ($cName -replace '(?i)\s*(SCSI Disk Device|NVMe Disk Device|ATA Device|Disk Device)\s*$', '' -replace '\s+', ' ').Trim()
+                                if ($shortDisk.Length -gt 22) { $shortDisk = $shortDisk.Substring(0, 22).Trim() }
+                                if (-not [string]::IsNullOrWhiteSpace($shortDisk) -and -not $diskNames.Contains($shortDisk)) {
+                                    $diskNames.Add($shortDisk)
                                 }
                             }
                             $shortCtrl = if ($svcName -match '^(?i)(stornvme|secnvme)$' -or $rawDescAttr -match '^(?i)@stornvme\.inf,') {
@@ -446,78 +463,8 @@ function Get-UltixPciEndpointSummary {
 
     try {
         if ($DeviceRole -eq "USB") {
-            $descendants = @([WinUltix.PnpTree]::GetDescendants($InstanceId))
-            $hubDepths   = [System.Collections.Generic.HashSet[int]]::new()
-            $physDevices = [System.Collections.Generic.List[PSCustomObject]]::new()
-            $currentPhys = $null
-
-            foreach ($entry in $descendants) {
-                $parts = $entry -split '\|', 2
-                if ($parts.Count -lt 2) { continue }
-                $depth = [int]$parts[0]
-                $devId = $parts[1]
-
-                foreach ($stale in @($hubDepths)) {
-                    if ($stale -ge $depth) { [void]$hubDepths.Remove($stale) }
-                }
-
-                if ($devId -match '^(?i)(BTHENUM|BTHLE|SWD|MMDEVAPI)\\') { continue }
-                if ([WinUltix.PnpTree]::GetDeviceConfigStatus($devId) -ne 0) { continue }
-
-                if ($devId -match '^USB\\ROOT_HUB') {
-                    [void]$hubDepths.Add($depth)
-                    continue
-                }
-
-                $dKey = $enumRoot.OpenSubKey($devId, $false)
-                if ($null -eq $dKey) { continue }
-                $dRawDesc = ""; $dFriend = ""; $dSvc = ""; $dCls = ""
-                try {
-                    $dRawDesc = [string]$dKey.GetValue("DeviceDesc", "")
-                    $dFriend  = [string]$dKey.GetValue("FriendlyName", "")
-                    $dSvc     = [string]$dKey.GetValue("Service", "")
-                    $dCls     = [string]$dKey.GetValue("Class", "")
-                } finally {
-                    $dKey.Dispose()
-                }
-
-                $rawDName = if ($dRawDesc -match '^@(usb|input|keyboard|msmouse|usbhub3|hidclass|hidserv)\.inf,') { $dRawDesc } elseif (-not [string]::IsNullOrWhiteSpace($dFriend)) { $dFriend } else { $dRawDesc }
-                $dName    = Format-UltixDeviceName -RawName $rawDName
-                $busDesc  = if ($devId -match '^USB\\') { [WinUltix.UsbProberV2]::GetBusReportedDesc($devId) } else { "" }
-
-                if ($dSvc -match '^(?i)(USBHUB3|usbhub)$') {
-                    [void]$hubDepths.Add($depth)
-                }
-
-                $isDirectChild = $hubDepths.Contains($depth - 1)
-                $isPhysNode    = (
-                    $isDirectChild -and
-                    $devId -match '^USB\\(?!ROOT_HUB)[^\\]+\\[^\\]+$' -and
-                    $devId -notmatch '(?i)&MI_' -and
-                    (-not [string]::IsNullOrWhiteSpace($dSvc))
-                )
-
-                if ($isPhysNode) {
-                    $currentPhys = [PSCustomObject]@{
-                        Depth       = $depth
-                        DevId       = $devId
-                        BusName     = $busDesc
-                        BaseName    = $dName
-                        BaseService = $dSvc
-                        BaseClass   = $dCls
-                        Children    = [System.Collections.Generic.List[PSCustomObject]]::new()
-                    }
-                    $physDevices.Add($currentPhys)
-                } elseif ($null -ne $currentPhys -and $depth -gt $currentPhys.Depth) {
-                    $currentPhys.Children.Add([PSCustomObject]@{
-                        DevId   = $devId
-                        Name    = $dName
-                        BusName = $busDesc
-                        Service = $dSvc
-                        Class   = $dCls
-                    })
-                }
-            }
+            $usbTree     = Get-UltixUsbPhysicalDevices -InstanceId $InstanceId -EnumRoot $enumRoot
+            $physDevices = $usbTree.Devices
 
             $labels      = [System.Collections.Generic.List[string]]::new()
             $seen        = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -552,28 +499,8 @@ function Get-UltixPciEndpointSummary {
 
         if ($DeviceRole -eq "Storage") {
             $driveCounts = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
-            $seenIds     = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-            foreach ($entry in ([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
-                $childId = ($entry -split '\|', 2)[1]
-                if ([string]::IsNullOrWhiteSpace($childId) -or -not $seenIds.Add($childId)) { continue }
-                if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
-                $cKey = $enumRoot.OpenSubKey($childId, $false)
-                if ($null -eq $cKey) { continue }
-                try {
-                    $cClass = [string]$cKey.GetValue("Class", "")
-                    $cGuid  = [string]$cKey.GetValue("ClassGUID", "")
-                    $cSvc   = [string]$cKey.GetValue("Service", "")
-                    $isDisk = ($cClass -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or $cGuid -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or $cSvc -match '^(?i)(disk|nvmedisk)$' -or $childId -match '^(?i)(SCSI|IDE|NVME)\\DISK')
-                    if (-not $isDisk) { continue }
-                    $name = [string]$cKey.GetValue("FriendlyName", "")
-                    if ([string]::IsNullOrWhiteSpace($name)) { $name = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId) }
-                    if ([string]::IsNullOrWhiteSpace($name) -and $childId -match '(?i)PROD_([^&\\]+)') { $name = ($matches[1] -replace '_', ' ').Trim() }
-                    if (-not [string]::IsNullOrWhiteSpace($name)) {
-                        $driveCounts[$name] = if ($driveCounts.Contains($name)) { $driveCounts[$name] + 1 } else { 1 }
-                    }
-                } finally {
-                    $cKey.Dispose()
-                }
+            foreach ($name in @(Get-UltixStorageControllerDrives -InstanceId $InstanceId -EnumRoot $enumRoot)) {
+                $driveCounts[$name] = if ($driveCounts.Contains($name)) { $driveCounts[$name] + 1 } else { 1 }
             }
             $driveLabels = [System.Collections.Generic.List[string]]::new()
             foreach ($k in $driveCounts.Keys) {
@@ -613,30 +540,35 @@ function Get-UltixPciEndpointSummary {
 
 function Show-MsiModal {
     param ([string]$Title, [string]$Description)
-    
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(1280, 800); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.MinimumSize = New-Object System.Drawing.Size(1280, 700)
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
-    $localFonts    = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fntDesc       = New-Object System.Drawing.Font("Segoe UI", 10.5)
-    $fntUiBold95   = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-    $fntUiReg95    = New-Object System.Drawing.Font("Segoe UI", 9.5)
-    $fntMonoBold90 = New-Object System.Drawing.Font("Consolas", 9.0, [System.Drawing.FontStyle]::Bold)
-    $fntMonoReg90  = New-Object System.Drawing.Font("Consolas", 9.0)
-    $localFonts.AddRange([System.Drawing.Font[]]@($fntDesc, $fntUiBold95, $fntUiReg95, $fntMonoBold90, $fntMonoReg90))
+    $msiEngNote = "Original MSI, InterruptPriority, and Affinity Policy keys are backed up to HKLM:\SOFTWARE\WinUltix\MSI_Backup before modification. Multi-queue NVMe/SATA controllers preserve Spread (DevicePolicy=5); reboot required to activate new IRQ vectors."
+    $modal = New-UltixModalDialog -Title $Title -Width 1280 -Height 816 -MinWidth 1280 -MinHeight 716 -EngineeringNote $msiEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
 
-    $lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 10); $lblDesc.Size = New-Object System.Drawing.Size(1235, 24); $lblDesc.Font = $fntDesc; $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232); $lblDesc.Anchor = 'Top, Left, Right'
-    
-    $lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] System reboot is strictly required to apply new MSI vectors, Interrupt Priority, and Core Affinity."; $lblWarning.Location = New-Object System.Drawing.Point(15, 35); $lblWarning.Size = New-Object System.Drawing.Size(1235, 20); $lblWarning.Font = $fntUiBold95; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
+    $lblDesc = New-Object System.Windows.Forms.Label
+    $lblDesc.Text = $Description
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 10)
+    $lblDesc.Size = New-Object System.Drawing.Size(1235, 24)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Anchor = 'Top, Left, Right'
+
+    $lblWarning = New-Object System.Windows.Forms.Label
+    $lblWarning.Text = "[!] System reboot is strictly required to apply new MSI vectors, Interrupt Priority, and Core Affinity."
+    $lblWarning.UseMnemonic = $false
+    $lblWarning.Location = New-Object System.Drawing.Point(15, 35)
+    $lblWarning.Size = New-Object System.Drawing.Size(1235, 20)
+    $lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+    $lblWarning.ForeColor = [System.Drawing.Color]::Orange
+    $lblWarning.Anchor = 'Top, Left, Right'
 
     $lblDpcMonitor = New-Object System.Windows.Forms.Label
+    $lblDpcMonitor.UseMnemonic = $false
     $lblDpcMonitor.Location = New-Object System.Drawing.Point(15, 58)
-    $lblDpcMonitor.Size = New-Object System.Drawing.Size(1235, 84)
+    $lblDpcMonitor.Size = New-Object System.Drawing.Size(1235, 86)
     $lblDpcMonitor.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 20, 20)
     $lblDpcMonitor.ForeColor = [System.Drawing.Color]::LightSkyBlue
-    $lblDpcMonitor.Font = $fntMonoBold90
+    $lblDpcMonitor.Font = Get-UltixFont -Role "ModalMonoBold"
     $lblDpcMonitor.TextAlign = "TopLeft"
     $lblDpcMonitor.Padding = New-Object System.Windows.Forms.Padding(6, 5, 6, 4)
     $lblDpcMonitor.BorderStyle = "FixedSingle"
@@ -645,41 +577,43 @@ function Show-MsiModal {
     $lblDpcLegend = New-Object System.Windows.Forms.Label
     $lblDpcLegend.UseMnemonic = $false
     $lblDpcLegend.Text = "METRICS: Avg Load = Session average ($([char]0x00B5)s/s) | Max = Worst single-call spike ($([char]0x00B5)s) | 1s = Last second load ($([char]0x00B5)s/s) | Alerts: Orange (>=350 $([char]0x00B5)s) | Red (>=1000 $([char]0x00B5)s)"
-    $lblDpcLegend.Location = New-Object System.Drawing.Point(15, 145)
+    $lblDpcLegend.Location = New-Object System.Drawing.Point(15, 146)
     $lblDpcLegend.Size = New-Object System.Drawing.Size(1235, 19)
-    $lblDpcLegend.Font = $fntMonoBold90
+    $lblDpcLegend.Font = Get-UltixFont -Role "ModalMono"
     $lblDpcLegend.ForeColor = [System.Drawing.Color]::FromArgb(255, 210, 220, 232)
     $lblDpcLegend.Anchor = 'Top, Left, Right'
 
     $lblPrio = New-Object System.Windows.Forms.Label
     $lblPrio.Text = "Priority:"
-    $lblPrio.Location = New-Object System.Drawing.Point(15, 169)
-    $lblPrio.Size = New-Object System.Drawing.Size(52, 22)
-    $lblPrio.Font = $fntUiBold95
+    $lblPrio.UseMnemonic = $false
+    $lblPrio.Location = New-Object System.Drawing.Point(15, 171)
+    $lblPrio.Size = New-Object System.Drawing.Size(56, 22)
+    $lblPrio.Font = Get-UltixFont -Role "ModalLabel"
     $lblPrio.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
     $comboPrio = New-Object System.Windows.Forms.ComboBox
-    $comboPrio.Location = New-Object System.Drawing.Point(69, 166)
+    $comboPrio.Location = New-Object System.Drawing.Point(72, 168)
     $comboPrio.Size = New-Object System.Drawing.Size(132, 25)
     $comboPrio.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
     $comboPrio.ForeColor = [System.Drawing.Color]::White
     $comboPrio.DropDownStyle = "DropDownList"
-    $comboPrio.Font = $fntUiReg95
+    $comboPrio.Font = Get-UltixFont -Role "ModalInput"
     [void]$comboPrio.Items.AddRange(@("Keep Current", "High (3)", "Normal (2)", "Low (1)", "Undefined (Default)"))
     $comboPrio.SelectedIndex = 0
 
     $lblTargetCore = New-Object System.Windows.Forms.Label
     $lblTargetCore.Text = "IRQ Core:"
-    $lblTargetCore.Location = New-Object System.Drawing.Point(209, 169)
-    $lblTargetCore.Size = New-Object System.Drawing.Size(66, 22)
-    $lblTargetCore.Font = $fntUiBold95
+    $lblTargetCore.UseMnemonic = $false
+    $lblTargetCore.Location = New-Object System.Drawing.Point(210, 171)
+    $lblTargetCore.Size = New-Object System.Drawing.Size(68, 22)
+    $lblTargetCore.Font = Get-UltixFont -Role "ModalLabel"
     $lblTargetCore.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
     $targetCoreChoices = [System.Collections.Generic.List[PSCustomObject]]::new()
     $targetCoreChoices.Add([PSCustomObject]@{ Label = "Keep Current"; Mode = "Keep"; CoreIndex = -1; Mask = [uint64]0 })
     [int64[]]$physCoreMasks = Get-UltixPhysicalCoreMasks
     for ($cIdx = 1; $cIdx -lt $physCoreMasks.Count; $cIdx++) {
-        [uint64]$cMaskU64 = [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$physCoreMasks[$cIdx]), 0)
+        [uint64]$cMaskU64 = ConvertTo-UltixCoreMaskUInt64 -Mask $physCoreMasks[$cIdx]
         $targetCoreChoices.Add([PSCustomObject]@{
             Label     = "Offload -> C$cIdx (0x$($cMaskU64.ToString('X')))"
             Mode      = "Pin"
@@ -690,12 +624,12 @@ function Show-MsiModal {
     $targetCoreChoices.Add([PSCustomObject]@{ Label = "Default (Core 0 / Auto)"; Mode = "Default"; CoreIndex = 0; Mask = [uint64]0 })
 
     $comboTargetCore = New-Object System.Windows.Forms.ComboBox
-    $comboTargetCore.Location = New-Object System.Drawing.Point(277, 166)
+    $comboTargetCore.Location = New-Object System.Drawing.Point(280, 168)
     $comboTargetCore.Size = New-Object System.Drawing.Size(178, 25)
     $comboTargetCore.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
     $comboTargetCore.ForeColor = [System.Drawing.Color]::White
     $comboTargetCore.DropDownStyle = "DropDownList"
-    $comboTargetCore.Font = $fntUiReg95
+    $comboTargetCore.Font = Get-UltixFont -Role "ModalInput"
     foreach ($choice in $targetCoreChoices) {
         [void]$comboTargetCore.Items.Add($choice.Label)
     }
@@ -703,26 +637,28 @@ function Show-MsiModal {
 
     $chkShowKernel = New-Object System.Windows.Forms.CheckBox
     $chkShowKernel.Text = "Show OS Kernel .sys"
-    $chkShowKernel.Location = New-Object System.Drawing.Point(464, 168)
-    $chkShowKernel.Size = New-Object System.Drawing.Size(148, 24)
-    $chkShowKernel.Font = $fntUiReg95
+    $chkShowKernel.UseMnemonic = $false
+    $chkShowKernel.Location = New-Object System.Drawing.Point(464, 170)
+    $chkShowKernel.Size = New-Object System.Drawing.Size(152, 24)
+    $chkShowKernel.Font = Get-UltixFont -Role "ModalInput"
     $chkShowKernel.ForeColor = [System.Drawing.Color]::Cyan
     $chkShowKernel.Checked = $true
 
     $lblSort = New-Object System.Windows.Forms.Label
     $lblSort.Text = "Sort By:"
-    $lblSort.Location = New-Object System.Drawing.Point(618, 169)
+    $lblSort.UseMnemonic = $false
+    $lblSort.Location = New-Object System.Drawing.Point(620, 171)
     $lblSort.Size = New-Object System.Drawing.Size(54, 22)
-    $lblSort.Font = $fntUiBold95
+    $lblSort.Font = Get-UltixFont -Role "ModalLabel"
     $lblSort.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
     $comboSort = New-Object System.Windows.Forms.ComboBox
-    $comboSort.Location = New-Object System.Drawing.Point(674, 166)
-    $comboSort.Size = New-Object System.Drawing.Size(236, 25)
+    $comboSort.Location = New-Object System.Drawing.Point(676, 168)
+    $comboSort.Size = New-Object System.Drawing.Size(238, 25)
     $comboSort.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
     $comboSort.ForeColor = [System.Drawing.Color]::White
     $comboSort.DropDownStyle = "DropDownList"
-    $comboSort.Font = $fntUiReg95
+    $comboSort.Font = Get-UltixFont -Role "ModalInput"
     [void]$comboSort.Items.AddRange(@(
         "Default (Offload Advice $([char]0x2605))",
         "Avg Driver Load ($([char]0x00B5)s/s) [Reliable]",
@@ -733,19 +669,19 @@ function Show-MsiModal {
     ))
     $comboSort.SelectedIndex = 0
 
-    $btnResetStats = New-UltixButton -Parent $modal -Text "Reset Stats" -X 925 -Y 164 -Width 120 -Height 29 -RGB @(65, 70, 78)
+    $btnResetStats = New-UltixButton -Parent $modal -Text "Reset Stats" -X 925 -Y 166 -Width 120 -Height 29 -RGB @(65, 70, 78)
     $btnResetStats.Anchor = 'Top, Right'
 
-    $btnSelRec = New-UltixButton -Parent $modal -Text "Select $([char]0x2605) GPU/NIC" -X 1055 -Y 164 -Width 195 -Height 29 -RGB @(50, 85, 120)
+    $btnSelRec = New-UltixButton -Parent $modal -Text "Select $([char]0x2605) GPU/NIC" -X 1055 -Y 166 -Width 195 -Height 29 -RGB @(50, 85, 120)
     $btnSelRec.Anchor = 'Top, Right'
 
     $listView = New-Object System.Windows.Forms.ListView
-    $listView.Location = New-Object System.Drawing.Point(15, 200)
-    $listView.Size = New-Object System.Drawing.Size(1235, 452)
+    $listView.Location = New-Object System.Drawing.Point(15, 202)
+    $listView.Size = New-Object System.Drawing.Size(1235, 396)
     $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
     $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 230, 236, 242)
     $listView.BorderStyle = "FixedSingle"
-    $listView.Font = $fntMonoReg90
+    $listView.Font = Get-UltixFont -Role "ModalMono"
     $listView.View = [System.Windows.Forms.View]::Details
     $listView.CheckBoxes = $true
     $listView.FullRowSelect = $true
@@ -755,15 +691,18 @@ function Show-MsiModal {
 
     $lblDeviceDetails = New-Object System.Windows.Forms.Label
     $lblDeviceDetails.UseMnemonic = $false
-    $lblDeviceDetails.Location = New-Object System.Drawing.Point(15, 658)
-    $lblDeviceDetails.Size = New-Object System.Drawing.Size(1235, 42)
+    $lblDeviceDetails.Location = New-Object System.Drawing.Point(15, 604)
+    $lblDeviceDetails.Size = New-Object System.Drawing.Size(1235, 44)
     $lblDeviceDetails.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 26)
     $lblDeviceDetails.ForeColor = [System.Drawing.Color]::FromArgb(255, 185, 215, 238)
-    $lblDeviceDetails.Font = $fntMonoBold90
+    $lblDeviceDetails.Font = Get-UltixFont -Role "ModalMonoBold"
     $lblDeviceDetails.BorderStyle = "FixedSingle"
     $lblDeviceDetails.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 2)
     $lblDeviceDetails.Anchor = 'Bottom, Left, Right'
     $lblDeviceDetails.Text = "SELECTED : Click any PCI device or USB xHCI controller above to inspect connected hardware.`r`nATTACHED : Shows active USB endpoints (Mouse/DAC/KBD/Storage), attached NVMe/SATA drives, and PCI ID."
+
+    $scanState = @{ IsBusy = $false }
+    $msiActionControls = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
 
     $endpointDetailCache = @{}
 
@@ -876,10 +815,10 @@ function Show-MsiModal {
     $listView.Add_ItemCheck({
         param($src, $e)
         $lvItem = $src.Items[$e.Index]
-        if ($null -ne $lvItem -and $null -ne $lvItem.Tag -and $lvItem.Tag.IsKernelOnly -eq $true) {
+        if ($scanState.IsBusy -or $null -eq $lvItem -or $null -eq $lvItem.Tag -or $lvItem.Tag.IsKernelOnly -eq $true) {
             $e.NewValue = [System.Windows.Forms.CheckState]::Unchecked
         }
-    })
+    }.GetNewClosure())
 
     $sortSyncGuard = @{ SuppressCombo = $false }
 
@@ -933,17 +872,19 @@ function Show-MsiModal {
     }.GetNewClosure())
 
     $comboSort.Add_SelectedIndexChanged({
-        if ($sortSyncGuard.SuppressCombo) { return }
+        if ($sortSyncGuard.SuppressCombo -or $scanState.IsBusy) { return }
         if ($comboSort.SelectedIndex -ge 0) {
             & $applySortMode
         }
     }.GetNewClosure())
 
     $chkShowKernel.Add_CheckedChanged({
+        if ($scanState.IsBusy) { return }
         if (-not $chkShowKernel.Checked) {
             $listView.BeginUpdate()
             for ($i = $listView.Items.Count - 1; $i -ge 0; $i--) {
-                if ($listView.Items[$i].Tag.IsKernelOnly -eq $true) {
+                $rowTag = $listView.Items[$i].Tag
+                if ($null -ne $rowTag -and $rowTag.IsKernelOnly -eq $true) {
                     $listView.Items.RemoveAt($i)
                 }
             }
@@ -956,6 +897,7 @@ function Show-MsiModal {
 
     $listView.Add_ColumnClick({
         param($src, $e)
+        if ($scanState.IsBusy) { return }
         $listView.BeginUpdate()
         if ($e.Column -eq $sorter.ColumnToSort) {
             if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Descending) {
@@ -982,9 +924,15 @@ function Show-MsiModal {
     }.GetNewClosure())
 
     $etwStarted = $false
-    try { $etwStarted = [WinUltix.DpcDriverProfiler]::Start() } catch { $etwStarted = $false }
+    try {
+        $etwStarted = [WinUltix.DpcDriverProfiler]::Start()
+    } catch {
+        $etwStarted = $false
+        Write-GUI " -> [!] Kernel ETW DPC profiler could not start (session busy or restricted): $($_.Exception.Message)"
+    }
 
     $btnResetStats.Add_Click({
+        if ($scanState.IsBusy) { return }
         if ($etwStarted) {
             [WinUltix.DpcDriverProfiler]::ResetStats()
             $listView.BeginUpdate()
@@ -1039,8 +987,24 @@ function Show-MsiModal {
     }
 
     $refreshData = ({
+        $uiModal      = $modal
+        $uiListView   = $listView
+        $uiDetails    = $lblDeviceDetails
+        $uiScanState  = $scanState
+        $uiPciKeys    = $pciServiceKeys
+        $uiEpCache    = $endpointDetailCache
+        $uiRoleMasks  = $roleMaskMap
+        $uiEtwStarted = $etwStarted
+        $uiStyleRow   = $styleMsiRow
+        $uiSorter     = $sorter
+        $uiApplySort  = $applySortMode
+        $uiBgSpike    = $bgSpike
+        $uiFgSpike    = $fgSpike
+
+        if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+
         $previouslyChecked = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-        foreach ($chkIt in $listView.CheckedItems) {
+        foreach ($chkIt in $uiListView.CheckedItems) {
             if ($null -ne $chkIt.Tag -and $null -ne $chkIt.Tag.ActionData -and $chkIt.Tag.ActionData.DevicePath) {
                 [void]$previouslyChecked.Add([string]$chkIt.Tag.ActionData.DevicePath)
             }
@@ -1052,63 +1016,134 @@ function Show-MsiModal {
             $sortSyncGuard.SuppressCombo = $false
         }
 
-        $listView.BeginUpdate()
-        $listView.ListViewItemSorter = $null
-        $listView.Items.Clear()
+        $scanState.IsBusy = $true
+        $uiListView.BeginUpdate()
+        $uiListView.ListViewItemSorter = $null
+        $uiListView.Items.Clear()
         $pciServiceKeys.Clear()
         $endpointDetailCache.Clear()
-        $auditData = Get-HardwareState_IRQ
 
-        # Compute inherited IRQ Mask summary per hardware role (GPU, NIC, USB, Storage, Audio) for KERNEL rows
-        foreach ($rName in @("GPU", "NIC", "USB", "Storage", "Audio")) {
-            $rItems = @($auditData | Where-Object { $_.DeviceRole -eq $rName })
-            if ($rItems.Count -eq 0) {
-                $roleMaskMap[$rName] = if ($rName -eq "Storage") { "-> Spread" } else { "-> Default" }
-                continue
+        $loadItem = New-Object System.Windows.Forms.ListViewItem("...")
+        [void]$loadItem.SubItems.Add("Scanning PCI bus, MSI capabilities & IRQ affinity policies in background...")
+        [void]$loadItem.SubItems.Add("---")
+        [void]$loadItem.SubItems.Add("---")
+        [void]$loadItem.SubItems.Add("---")
+        [void]$loadItem.SubItems.Add("---")
+        [void]$loadItem.SubItems.Add("---")
+        [void]$loadItem.SubItems.Add("Background Runspace")
+        $loadItem.BackColor = $bgEven
+        $loadItem.ForeColor = [System.Drawing.Color]::LightSkyBlue
+        [void]$uiListView.Items.Add($loadItem)
+        $uiListView.EndUpdate()
+
+        if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+            $uiDetails.ForeColor = [System.Drawing.Color]::LightSkyBlue
+            $uiDetails.Text = "SCANNING : Enumerating active PCI devices, MSI vectors, and IRQ affinity policies in background...`r`nATTACHED : Live 1Hz CPU/ETW telemetry remains active while PCI inventory loads."
+        }
+        Update-Progress 10
+
+        $sbIrq = (Get-Command -Name Get-HardwareState_IRQ).ScriptBlock
+        $ctrlArr = [System.Windows.Forms.Control[]]$msiActionControls.ToArray()
+
+        $onIrqError = ({
+            param([string]$ErrMsg)
+            Update-Progress 0
+            $uiScanState.IsBusy = $false
+            Write-GUI " -> [ERROR] PCI MSI/IRQ scan failed: $ErrMsg"
+            if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+
+            $uiListView.BeginUpdate()
+            $uiListView.Items.Clear()
+            $errItem = New-Object System.Windows.Forms.ListViewItem("ERR")
+            [void]$errItem.SubItems.Add("PCI MSI/IRQ hardware scan failed: $ErrMsg")
+            [void]$errItem.SubItems.Add("---")
+            [void]$errItem.SubItems.Add("---")
+            [void]$errItem.SubItems.Add("---")
+            [void]$errItem.SubItems.Add("---")
+            [void]$errItem.SubItems.Add("---")
+            [void]$errItem.SubItems.Add("Error")
+            $errItem.BackColor = $uiBgSpike
+            $errItem.ForeColor = $uiFgSpike
+            [void]$uiListView.Items.Add($errItem)
+            $uiListView.EndUpdate()
+
+            if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+                $uiDetails.ForeColor = $uiFgSpike
+                $uiDetails.Text = "ERROR    : PCI MSI/IRQ scan failed: $ErrMsg`r`nATTACHED : Check Main Log / Expert Console for diagnostic details."
             }
-            $uMasks = @($rItems | Select-Object -ExpandProperty AffinityLabel -Unique)
-            if ($uMasks.Count -eq 1) {
-                $roleMaskMap[$rName] = "-> $($uMasks[0])"
-            } else {
-                $customMasks = @($uMasks | Where-Object { $_ -ne "Default" -and $_ -ne "Spread" })
-                if ($customMasks.Count -gt 0) {
-                    $roleMaskMap[$rName] = "-> $($customMasks[0])*"
-                } elseif ($uMasks -contains "Spread") {
-                    $roleMaskMap[$rName] = "-> Spread"
+        }.GetNewClosure())
+
+        $onIrqComplete = ({
+            param($output)
+            Update-Progress 0
+            $uiScanState.IsBusy = $false
+            if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+
+            [array]$auditData = @($output | Where-Object { $null -ne $_ })
+
+            $uiListView.BeginUpdate()
+            $uiListView.ListViewItemSorter = $null
+            $uiListView.Items.Clear()
+            $uiPciKeys.Clear()
+            $uiEpCache.Clear()
+
+            # Compute inherited IRQ Mask summary per hardware role (GPU, NIC, USB, Storage, Audio) for KERNEL rows
+            foreach ($rName in @("GPU", "NIC", "USB", "Storage", "Audio")) {
+                $rItems = @($auditData | Where-Object { $_.DeviceRole -eq $rName })
+                if ($rItems.Count -eq 0) {
+                    $uiRoleMasks[$rName] = if ($rName -eq "Storage") { "-> Spread" } else { "-> Default" }
+                    continue
+                }
+                $uMasks = @($rItems | Select-Object -ExpandProperty AffinityLabel -Unique)
+                if ($uMasks.Count -eq 1) {
+                    $uiRoleMasks[$rName] = "-> $($uMasks[0])"
                 } else {
-                    $roleMaskMap[$rName] = "-> Default"
+                    $customMasks = @($uMasks | Where-Object { $_ -ne "Default" -and $_ -ne "Spread" })
+                    if ($customMasks.Count -gt 0) {
+                        $uiRoleMasks[$rName] = "-> $($customMasks[0])*"
+                    } elseif ($uMasks -contains "Spread") {
+                        $uiRoleMasks[$rName] = "-> Spread"
+                    } else {
+                        $uiRoleMasks[$rName] = "-> Default"
+                    }
                 }
             }
-        }
 
-        $rIdx = 0
-        foreach ($item in $auditData) {
-            if (-not [string]::IsNullOrWhiteSpace($item.ServiceName)) {
-                [void]$pciServiceKeys.Add($item.ServiceName.ToLowerInvariant())
+            $rIdx = 0
+            foreach ($item in $auditData) {
+                if (-not [string]::IsNullOrWhiteSpace($item.ServiceName)) {
+                    [void]$uiPciKeys.Add($item.ServiceName.ToLowerInvariant())
+                }
+                $item | Add-Member -NotePropertyName IsKernelOnly -NotePropertyValue $false -Force
+                $lvItem = New-Object System.Windows.Forms.ListViewItem($item.MsiStatus)
+                [void]$lvItem.SubItems.Add($item.RawDeviceName)
+                [void]$lvItem.SubItems.Add($item.DriverTag)
+                $initAvg  = if ($uiEtwStarted) { "   0.0 $([char]0x00B5)s/s" } else { "N/A (ETW Busy)" }
+                $initPeak = if ($uiEtwStarted) { "Max:    0 $([char]0x00B5)s (1s: 0.0)" } else { "N/A" }
+                [void]$lvItem.SubItems.Add($initAvg)
+                [void]$lvItem.SubItems.Add($initPeak)
+                [void]$lvItem.SubItems.Add($item.PrioLabel)
+                [void]$lvItem.SubItems.Add($item.AffinityLabel)
+                [void]$lvItem.SubItems.Add($item.AdviceText)
+                $lvItem.Tag = $item
+                $lvItem.Checked = $previouslyChecked.Contains([string]$item.ActionData.DevicePath)
+
+                & $uiStyleRow $lvItem $rIdx $null
+                [void]$uiListView.Items.Add($lvItem)
+                $rIdx++
             }
-            $item | Add-Member -NotePropertyName IsKernelOnly -NotePropertyValue $false -Force
-            $lvItem = New-Object System.Windows.Forms.ListViewItem($item.MsiStatus)
-            [void]$lvItem.SubItems.Add($item.RawDeviceName)
-            [void]$lvItem.SubItems.Add($item.DriverTag)
-            $initAvg  = if ($etwStarted) { "   0.0 $([char]0x00B5)s/s" } else { "N/A (ETW Busy)" }
-            $initPeak = if ($etwStarted) { "Max:    0 $([char]0x00B5)s (1s: 0.0)" } else { "N/A" }
-            [void]$lvItem.SubItems.Add($initAvg)
-            [void]$lvItem.SubItems.Add($initPeak)
-            [void]$lvItem.SubItems.Add($item.PrioLabel)
-            [void]$lvItem.SubItems.Add($item.AffinityLabel)
-            [void]$lvItem.SubItems.Add($item.AdviceText)
-            $lvItem.Tag = $item
-            $lvItem.Checked = $previouslyChecked.Contains([string]$item.ActionData.DevicePath)
+            $uiListView.ListViewItemSorter = $uiSorter
+            $uiListView.EndUpdate()
+            & $uiApplySort
 
-            & $styleMsiRow $lvItem $rIdx $null
-            [void]$listView.Items.Add($lvItem)
-            $rIdx++
-        }
-        $listView.ListViewItemSorter = $sorter
-        $listView.EndUpdate()
-        & $applySortMode
+            if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+                $uiDetails.ForeColor = [System.Drawing.Color]::FromArgb(255, 185, 215, 238)
+                $uiDetails.Text = "SELECTED : Click any PCI device or USB xHCI controller above to inspect connected hardware.`r`nATTACHED : Shows active USB endpoints (Mouse/DAC/KBD/Storage), attached NVMe/SATA drives, and PCI ID."
+            }
+        }.GetNewClosure())
+
+        Invoke-AsyncTask -ScriptBlock $sbIrq -ControlsToDisable $ctrlArr -OnComplete $onIrqComplete -OnError $onIrqError
     }.GetNewClosure())
-    &$refreshData
 
     $dpcState = @{ PrevCounts = $null; IsRunning = $true; LastSnap = $null }
     Update-UltixDpcMonitorUI -TargetLabel $lblDpcMonitor -State $dpcState
@@ -1132,6 +1167,7 @@ function Show-MsiModal {
         KernelCatalog  = $kernelRoleCatalog
         RoleMasks      = $roleMaskMap
         State          = $dpcState
+        ScanState      = $scanState
         EtwEnabled     = $etwStarted
         StyleRow       = $styleMsiRow
     }
@@ -1175,7 +1211,7 @@ function Show-MsiModal {
         $lv = $ctx.ListView
         $st = $ctx.Sorter
         $cbSort = $ctx.ComboSort
-        if ($null -ne $lv -and -not $lv.IsDisposed) {
+        if (-not $ctx.ScanState.IsBusy -and $null -ne $lv -and -not $lv.IsDisposed) {
             $existingKernelRows = @{}
             $addedKernelRow     = $false
             for ($r = 0; $r -lt $lv.Items.Count; $r++) {
@@ -1293,7 +1329,6 @@ function Show-MsiModal {
             }
         }
     })
-    $dpcTimer.Start()
 
     $btnSelRec.Tag = @{
         ListView        = $listView
@@ -1338,210 +1373,351 @@ function Show-MsiModal {
         $b64Safe = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($relPciPath)).Replace('/', '_')
         if ($b64Safe.Length -gt 240) {
             $md5 = [System.Security.Cryptography.MD5]::Create()
-            $hash = [System.BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($FullMsiPath))).Replace('-', '')
-            $md5.Dispose()
+            try {
+                $hash = [System.BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($FullMsiPath))).Replace('-', '')
+            } finally {
+                $md5.Dispose()
+            }
             return "PCI_$hash"
         }
         return $b64Safe
     }.GetNewClosure())
 
-    $btnForceMSI = New-UltixButton -Parent $modal -Text "Apply MSI & Policy" -X 15 -Y 706 -Width 185 -Height 40 -RGB @(150, 60, 60)
+    $btnForceMSI = New-UltixButton -Parent $modal -Text "Apply MSI & Policy" -X 15 -Y 654 -Width 185 -Height 40 -RGB @(150, 60, 60)
     $btnForceMSI.Anchor = 'Bottom, Left'
     $btnForceMSI.Add_Click({
-        if ($listView.CheckedItems.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("No PCI devices selected. Check the devices you want to configure (or click 'Select $([char]0x2605) GPU/NIC').", "WinUltix - MSI & IRQ Enforcer") | Out-Null
+        if ($scanState.IsBusy) { return }
+
+        $selectedTargets = [System.Collections.Generic.List[PSCustomObject]]::new()
+        foreach ($lvItem in $listView.CheckedItems) {
+            $dev = $lvItem.Tag
+            if ($null -eq $dev -or $dev.IsKernelOnly -eq $true) { continue }
+            $msiPath = [string]$dev.ActionData.Path
+            $selectedTargets.Add([PSCustomObject]@{
+                RawDeviceName = [string]$dev.RawDeviceName
+                DeviceRole    = [string]$dev.DeviceRole
+                DevicePolicy  = $dev.DevicePolicy
+                MsiPath       = $msiPath
+                AffinityPath  = [string]$dev.ActionData.AffinityPath
+                SafeKey       = (& $getSafeBackupKeyName $msiPath)
+            })
+        }
+
+        if ($selectedTargets.Count -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show($modal, "No PCI devices selected. Check the devices you want to configure (or click 'Select $([char]0x2605) GPU/NIC').", "WinUltix - MSI & IRQ Enforcer")
             return
         }
-        $changed = 0
-        $bRoot = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
+
         $prioSelection = [string]$comboPrio.SelectedItem
         $affIdx = $comboTargetCore.SelectedIndex
         $affChoice = if ($affIdx -ge 0 -and $affIdx -lt $targetCoreChoices.Count) { $targetCoreChoices[$affIdx] } else { $targetCoreChoices[0] }
-        [byte[]]$offloadBytes = if ($affChoice.Mode -eq "Pin" -and $affChoice.Mask -gt 0) { &$getCoreMaskBytes $affChoice.Mask } else { $null }
-        
-        foreach ($lvItem in $listView.CheckedItems) {
-            $dev = $lvItem.Tag
-            if ($null -eq $dev -or $dev.IsKernelOnly -eq $true) { continue }
-            $irqRoot = $dev.ActionData.IrqMgmtPath
-            $msiPath = $dev.ActionData.Path
-            $affPath = $dev.ActionData.AffinityPath
-            $safeKey = &$getSafeBackupKeyName $msiPath
-            $devBackupKey = "$bRoot\$safeKey"
-            $createdNewBackup = $false
+        $affMode = [string]$affChoice.Mode
+        [byte[]]$offloadBytes = if ($affMode -eq "Pin" -and $affChoice.Mask -gt 0) { &$getCoreMaskBytes $affChoice.Mask } else { $null }
 
-            $isStorageSpread = ($dev.DeviceRole -eq "Storage" -or $dev.DevicePolicy -eq 5)
+        $uiModal     = $modal
+        $uiListView  = $listView
+        $uiDetails   = $lblDeviceDetails
+        $uiScanState = $scanState
+        $uiRefresh   = $refreshData
+        $uiFgSpike   = $fgSpike
+        $uiScanState.IsBusy = $true
+        if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+            $uiDetails.ForeColor = [System.Drawing.Color]::LightSkyBlue
+            $uiDetails.Text = "APPLYING : Writing MSI & IRQ Affinity policy for $($selectedTargets.Count) PCI device(s) in background...`r`nATTACHED : Backing up original keys to HKLM:\SOFTWARE\WinUltix\MSI_Backup."
+        }
+        Update-Progress 5
 
-            $applyBlock = {
-                Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -Module "Z7_Hardware"
+        $ctrlArr = [System.Windows.Forms.Control[]]$msiActionControls.ToArray()
+        $applyWorker = {
+            param(
+                [array]$Targets,
+                [string]$PrioSelection,
+                [string]$AffMode,
+                [AllowNull()][byte[]]$OffloadBytes
+            )
 
-                if ($prioSelection -ne "Keep Current") {
-                    switch ($prioSelection) {
-                        "High (3)"            { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 3 -Type DWord -Module "Z7_Hardware" }
-                        "Normal (2)"          { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 2 -Type DWord -Module "Z7_Hardware" }
-                        "Low (1)"             { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 1 -Type DWord -Module "Z7_Hardware" }
-                        "Undefined (Default)" { Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware" }
-                    }
+            $changed = 0
+            $failed  = 0
+            $total   = [math]::Max(1, $Targets.Count)
+            $idx     = 0
+            $bRoot   = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
+
+            foreach ($dev in $Targets) {
+                $idx++
+                if ($null -ne $UltixSync) {
+                    $UltixSync.Progress = [int](($idx / $total) * 100)
                 }
 
-                # Protect Multi-Queue NVMe/SATA controllers from losing 'Spread' (DevicePolicy = 5)
-                if ($isStorageSpread) {
-                    if ($dev.DevicePolicy -ne 5) {
-                        Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -Module "Z7_Hardware"
-                    }
-                    Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-                    if ($affChoice.Mode -eq "Pin") {
-                        Write-GUI "    [*] Enforced/preserved Multi-Queue 'Spread' (DevicePolicy=5) on storage controller: $($dev.RawDeviceName)"
-                    }
-                } elseif ($affChoice.Mode -eq "Pin" -and $null -ne $offloadBytes) {
-                    Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 4 -Type DWord -Module "Z7_Hardware"
-                    Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value $offloadBytes -Type Binary -Module "Z7_Hardware"
-                } elseif ($affChoice.Mode -eq "Default") {
-                    Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -Module "Z7_Hardware"
-                    Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-                }
-            }
-
-            try {
-                if (-not (Test-Path -LiteralPath $devBackupKey)) {
-                    $createdNewBackup = $true
-                    Set-UltixRegValue -Path $devBackupKey -Name "DeviceName" -Value ([string]$dev.RawDeviceName) -Type String -Module "Z7_Hardware"
-                    $oldMsi = (Get-ItemProperty -LiteralPath $msiPath -Name "MSISupported" -ErrorAction SilentlyContinue).MSISupported
-                    if ($null -eq $oldMsi) { $oldMsi = 255 }
-                    Set-UltixRegValue -Path $devBackupKey -Name "MSISupported" -Value $oldMsi -Type DWord -Module "Z7_Hardware"
-
-                    if (Test-Path -LiteralPath $affPath) {
-                        Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 1 -Type DWord -Module "Z7_Hardware"
-                        $affProps = Get-ItemProperty -LiteralPath $affPath -ErrorAction SilentlyContinue
-                        $oldPrio  = if ($null -ne $affProps.InterruptPriority) { $affProps.InterruptPriority } else { 255 }
-                        $oldPol   = if ($null -ne $affProps.DevicePolicy) { $affProps.DevicePolicy } else { 255 }
-                        Set-UltixRegValue -Path $devBackupKey -Name "InterruptPriority" -Value $oldPrio -Type DWord -Module "Z7_Hardware"
-                        Set-UltixRegValue -Path $devBackupKey -Name "DevicePolicy" -Value $oldPol -Type DWord -Module "Z7_Hardware"
-                        if ($null -ne $affProps.AssignmentSetOverride) {
-                            Set-UltixRegValue -Path $devBackupKey -Name "AssignmentSetOverride" -Value ([byte[]]$affProps.AssignmentSetOverride) -Type Binary -Module "Z7_Hardware"
-                        }
-                    } else {
-                        Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 0 -Type DWord -Module "Z7_Hardware"
-                    }
-                }
+                $msiPath = $dev.MsiPath
+                $affPath = $dev.AffinityPath
+                $devBackupKey = "$bRoot\$($dev.SafeKey)"
+                $createdNewBackup = $false
+                $isStorageSpread = ($dev.DeviceRole -eq "Storage")
 
                 try {
-                    & $applyBlock
-                } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                    [void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$irqRoot'" -Action {
-                        Grant-UltixRegistryKeyAccess -RegistryPath $irqRoot
-                        Grant-UltixRegistryKeyAccess -RegistryPath $msiPath
-                        if (Test-Path -LiteralPath $affPath) { Grant-UltixRegistryKeyAccess -RegistryPath $affPath }
-                    } -SuccessOutput "Escalated TrustedInstaller ACL on PCI Interrupt Management" -Module "Z7_Hardware")
-                    & $applyBlock
-                }
-                Write-GUI " -> Configured IRQ/MSI policy: $($dev.RawDeviceName)"
-                $changed++
-            } catch {
-                $applyErr = $_.Exception.Message
-                if ($createdNewBackup -and (Test-Path -LiteralPath $devBackupKey)) {
-                    try {
-                        Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7_Hardware"
-                    } catch {
-                        Write-GUI "    [!] Failed to roll back orphaned MSI_Backup entry for $($dev.RawDeviceName): $($_.Exception.Message)"
+                    if (-not (Test-Path -LiteralPath $devBackupKey)) {
+                        $createdNewBackup = $true
+                        Set-UltixRegValue -Path $devBackupKey -Name "DeviceName" -Value ([string]$dev.RawDeviceName) -Type String -Module "Z7C_BusNet"
+                        $oldMsi = (Get-ItemProperty -LiteralPath $msiPath -Name "MSISupported" -ErrorAction SilentlyContinue).MSISupported
+                        if ($null -eq $oldMsi) { $oldMsi = 255 }
+                        Set-UltixRegValue -Path $devBackupKey -Name "MSISupported" -Value $oldMsi -Type DWord -Module "Z7C_BusNet"
+
+                        if (Test-Path -LiteralPath $affPath) {
+                            Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 1 -Type DWord -Module "Z7C_BusNet"
+                            $affProps = Get-ItemProperty -LiteralPath $affPath -ErrorAction SilentlyContinue
+                            $oldPrio  = if ($null -ne $affProps.InterruptPriority) { $affProps.InterruptPriority } else { 255 }
+                            $oldPol   = if ($null -ne $affProps.DevicePolicy) { $affProps.DevicePolicy } else { 255 }
+                            Set-UltixRegValue -Path $devBackupKey -Name "InterruptPriority" -Value $oldPrio -Type DWord -Module "Z7C_BusNet"
+                            Set-UltixRegValue -Path $devBackupKey -Name "DevicePolicy" -Value $oldPol -Type DWord -Module "Z7C_BusNet"
+                            if ($null -ne $affProps.AssignmentSetOverride) {
+                                Set-UltixRegValue -Path $devBackupKey -Name "AssignmentSetOverride" -Value ([byte[]]$affProps.AssignmentSetOverride) -Type Binary -Module "Z7C_BusNet"
+                            }
+                        } else {
+                            Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 0 -Type DWord -Module "Z7C_BusNet"
+                        }
                     }
+
+                    Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+
+                    if ($PrioSelection -ne "Keep Current") {
+                        switch ($PrioSelection) {
+                            "High (3)"            { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 3 -Type DWord -EscalateAcl -Module "Z7C_BusNet" }
+                            "Normal (2)"          { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 2 -Type DWord -EscalateAcl -Module "Z7C_BusNet" }
+                            "Low (1)"             { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 1 -Type DWord -EscalateAcl -Module "Z7C_BusNet" }
+                            "Undefined (Default)" { Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet" }
+                        }
+                    }
+
+                    # Protect Multi-Queue NVMe/SATA controllers from losing 'Spread' (DevicePolicy = 5)
+                    if ($isStorageSpread) {
+                        if ($dev.DevicePolicy -ne 5) {
+                            Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+                        }
+                        Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                        if ($AffMode -eq "Pin") {
+                            Write-GUI "    [*] Enforced/preserved Multi-Queue 'Spread' (DevicePolicy=5) on storage controller: $($dev.RawDeviceName)"
+                        }
+                    } elseif ($AffMode -eq "Pin" -and $null -ne $OffloadBytes) {
+                        Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 4 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+                        Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value $OffloadBytes -Type Binary -EscalateAcl -Module "Z7C_BusNet"
+                    } elseif ($AffMode -eq "Default") {
+                        Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                        Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                    }
+
+                    Write-GUI " -> Configured IRQ/MSI policy: $($dev.RawDeviceName)"
+                    $changed++
+                } catch {
+                    $failed++
+                    $applyErr = $_.Exception.Message
+                    if ($createdNewBackup -and (Test-Path -LiteralPath $devBackupKey)) {
+                        try {
+                            Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7C_BusNet"
+                        } catch {
+                            Write-GUI "    [!] Failed to roll back orphaned MSI_Backup entry for $($dev.RawDeviceName): $($_.Exception.Message)"
+                        }
+                    }
+                    Write-GUI " -> [!] Failed to modify IRQ/MSI policy for $($dev.RawDeviceName): $applyErr"
                 }
-                Write-GUI " -> [!] Failed to modify IRQ/MSI policy for $($dev.RawDeviceName): $applyErr"
             }
+
+            if ($changed -gt 0) {
+                Set-UltixRebootRequired -Reason "MSI/IRQ"
+            }
+
+            return [PSCustomObject]@{ Changed = $changed; Failed = $failed }
         }
-        &$refreshData
-        if ($changed -gt 0) {
-            Set-UltixRebootRequired -Reason "MSI/IRQ"
-            [System.Windows.Forms.MessageBox]::Show("Successfully configured MSI & IRQ policy for $changed device(s).`nOriginal states backed up.`nPlease reboot your PC.", "Reboot Required") | Out-Null
-        }
+
+        $onApplyComplete = ({
+            param($output)
+            Update-Progress 0
+            $uiScanState.IsBusy = $false
+            $res = @($output | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("Changed").Count -gt 0 }) | Select-Object -Last 1
+            $changedCnt = if ($null -ne $res) { [int]$res.Changed } else { 0 }
+            $failedCnt  = if ($null -ne $res) { [int]$res.Failed  } else { 0 }
+
+            if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+
+            & $uiRefresh
+            if ($changedCnt -gt 0 -and $failedCnt -eq 0) {
+                [void][System.Windows.Forms.MessageBox]::Show($uiModal, "Successfully configured MSI & IRQ policy for $changedCnt device(s).`r`nOriginal states backed up.`r`nPlease reboot your PC.", "Reboot Required", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+            } elseif ($changedCnt -gt 0 -and $failedCnt -gt 0) {
+                [void][System.Windows.Forms.MessageBox]::Show($uiModal, "Configured MSI & IRQ policy for $changedCnt device(s), with $failedCnt failure(s).`r`nCheck Main Log / Expert Console for details. Please reboot your PC.", "Completed With Warnings", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            } elseif ($failedCnt -gt 0) {
+                [void][System.Windows.Forms.MessageBox]::Show($uiModal, "Failed to modify MSI & IRQ policy for $failedCnt device(s).`r`nCheck Main Log / Expert Console for details.", "MSI Apply Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            }
+        }.GetNewClosure())
+
+        $onApplyError = ({
+            param([string]$ErrMsg)
+            Update-Progress 0
+            $uiScanState.IsBusy = $false
+            Write-GUI " -> [ERROR] MSI/IRQ apply worker failed: $ErrMsg"
+            if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+            if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+                $uiDetails.ForeColor = $uiFgSpike
+                $uiDetails.Text = "ERROR    : MSI/IRQ apply worker failed: $ErrMsg`r`nATTACHED : Reloading current PCI registry state..."
+            }
+            [void][System.Windows.Forms.MessageBox]::Show($uiModal, "MSI & IRQ apply worker failed.`r`n`r`nError: $ErrMsg", "MSI Apply Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            if (-not $uiModal.IsDisposed) { & $uiRefresh }
+        }.GetNewClosure())
+
+        Invoke-AsyncTask -ScriptBlock $applyWorker -Arguments @([object[]]$selectedTargets.ToArray(), $prioSelection, $affMode, $offloadBytes) -ControlsToDisable $ctrlArr -OnComplete $onApplyComplete -OnError $onApplyError
     }.GetNewClosure())
 
-    $btnRevertMSI = New-UltixButton -Parent $modal -Text "Restore Original State" -X 208 -Y 706 -Width 205 -Height 40 -RGB @(100, 100, 100)
+    $btnRevertMSI = New-UltixButton -Parent $modal -Text "Restore Original State" -X 208 -Y 654 -Width 205 -Height 40 -RGB @(100, 100, 100)
     $btnRevertMSI.Anchor = 'Bottom, Left'
     $btnRevertMSI.Add_Click({
-        if ($listView.CheckedItems.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("Check the PCI device(s) you want to restore to factory defaults.", "WinUltix - Restore MSI State") | Out-Null
-            return
-        }
-        $bRoot       = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
-        $legacyBRoot = "HKCU:\Software\WinUltix\MSI_Backup"
+        if ($scanState.IsBusy) { return }
+
+        $selectedTargets = [System.Collections.Generic.List[PSCustomObject]]::new()
         foreach ($lvItem in $listView.CheckedItems) {
             $dev = $lvItem.Tag
             if ($null -eq $dev -or $dev.IsKernelOnly -eq $true) { continue }
-            $irqRoot = $dev.ActionData.IrqMgmtPath
-            $msiPath = $dev.ActionData.Path
-            $affPath = $dev.ActionData.AffinityPath
-            $safeKey = &$getSafeBackupKeyName $msiPath
-            $devBackupKey = if (Test-Path -LiteralPath "$bRoot\$safeKey") { "$bRoot\$safeKey" } elseif (Test-Path -LiteralPath "$legacyBRoot\$safeKey") { "$legacyBRoot\$safeKey" } else { "$bRoot\$safeKey" }
-
-            $revertBlock = {
-                if (Test-Path -LiteralPath $devBackupKey) {
-                    $bProps = Get-ItemProperty -LiteralPath $devBackupKey -ErrorAction SilentlyContinue
-                    if ($null -ne $bProps.MSISupported) {
-                        if ($bProps.MSISupported -eq 255 -or $bProps.MSISupported -eq -1) {
-                            Remove-UltixRegItem -Path $msiPath -Name "MSISupported" -IgnoreMissing -Module "Z7_Hardware"
-                        } else {
-                            Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value $bProps.MSISupported -Type DWord -Module "Z7_Hardware"
-                        }
-                    }
-
-                    if ($bProps.AffinityKeyExisted -eq 0) {
-                        Remove-UltixRegItem -Path $affPath -IgnoreMissing -Module "Z7_Hardware"
-                    } elseif (Test-Path -LiteralPath $affPath) {
-                        if ($bProps.InterruptPriority -eq 255 -or $null -eq $bProps.InterruptPriority) {
-                            Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware"
-                        } else {
-                            Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value $bProps.InterruptPriority -Type DWord -Module "Z7_Hardware"
-                        }
-
-                        if ($bProps.DevicePolicy -eq 255 -or $null -eq $bProps.DevicePolicy) {
-                            Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -Module "Z7_Hardware"
-                        } else {
-                            Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value $bProps.DevicePolicy -Type DWord -Module "Z7_Hardware"
-                        }
-
-                        if ($null -ne $bProps.AssignmentSetOverride) {
-                            Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value ([byte[]]$bProps.AssignmentSetOverride) -Type Binary -Module "Z7_Hardware"
-                        } else {
-                            Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-                        }
-                    }
-                    Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7_Hardware"
-                } elseif ($dev.DeviceRole -eq "Storage") {
-                    # Factory state for modern NVMe/SATA controllers is MSI=1 + DevicePolicy=5 (Spread across all cores)
-                    Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -Module "Z7_Hardware"
-                    Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -Module "Z7_Hardware"
-                    Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware"
-                    Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-                } else {
-                    if (Test-Path -LiteralPath $affPath) {
-                        Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware"
-                        Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -Module "Z7_Hardware"
-                        Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-                    }
-                }
-            }
-
-            try {
-                try {
-                    & $revertBlock
-                } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                    [void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$irqRoot'" -Action {
-                        Grant-UltixRegistryKeyAccess -RegistryPath $irqRoot
-                        Grant-UltixRegistryKeyAccess -RegistryPath $msiPath
-                        if (Test-Path -LiteralPath $affPath) { Grant-UltixRegistryKeyAccess -RegistryPath $affPath }
-                    } -SuccessOutput "Escalated TrustedInstaller ACL on PCI Interrupt Management" -Module "Z7_Hardware")
-                    & $revertBlock
-                }
-                Write-GUI " -> Reverted IRQ/MSI state to factory defaults: $($dev.RawDeviceName)"
-                Set-UltixRebootRequired -Reason "MSI/IRQ"
-            } catch {
-                Write-GUI " -> [!] Failed to revert IRQ/MSI state for $($dev.RawDeviceName): $($_.Exception.Message)"
-            }
+            $msiPath = [string]$dev.ActionData.Path
+            $selectedTargets.Add([PSCustomObject]@{
+                RawDeviceName = [string]$dev.RawDeviceName
+                DeviceRole    = [string]$dev.DeviceRole
+                MsiPath       = $msiPath
+                AffinityPath  = [string]$dev.ActionData.AffinityPath
+                SafeKey       = (& $getSafeBackupKeyName $msiPath)
+            })
         }
-        &$refreshData
+
+        if ($selectedTargets.Count -eq 0) {
+            [void][System.Windows.Forms.MessageBox]::Show($modal, "Check the PCI device(s) you want to restore to factory defaults.", "WinUltix - Restore MSI State")
+            return
+        }
+
+        $uiModal     = $modal
+        $uiListView  = $listView
+        $uiDetails   = $lblDeviceDetails
+        $uiScanState = $scanState
+        $uiRefresh   = $refreshData
+        $uiFgSpike   = $fgSpike
+        $uiScanState.IsBusy = $true
+        if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+            $uiDetails.ForeColor = [System.Drawing.Color]::LightSkyBlue
+            $uiDetails.Text = "RESTORING : Reverting MSI & IRQ policy for $($selectedTargets.Count) PCI device(s) in background...`r`nATTACHED  : Reading backups from HKLM:\SOFTWARE\WinUltix\MSI_Backup."
+        }
+        Update-Progress 5
+
+        $ctrlArr = [System.Windows.Forms.Control[]]$msiActionControls.ToArray()
+        $revertWorker = {
+            param([array]$Targets)
+
+            $reverted    = 0
+            $failed      = 0
+            $total       = [math]::Max(1, $Targets.Count)
+            $idx         = 0
+            $bRoot       = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
+            $legacyBRoot = "HKCU:\Software\WinUltix\MSI_Backup"
+
+            foreach ($dev in $Targets) {
+                $idx++
+                if ($null -ne $UltixSync) {
+                    $UltixSync.Progress = [int](($idx / $total) * 100)
+                }
+
+                $msiPath = $dev.MsiPath
+                $affPath = $dev.AffinityPath
+                $safeKey = $dev.SafeKey
+                $devBackupKey = if (Test-Path -LiteralPath "$bRoot\$safeKey") { "$bRoot\$safeKey" } elseif (Test-Path -LiteralPath "$legacyBRoot\$safeKey") { "$legacyBRoot\$safeKey" } else { "$bRoot\$safeKey" }
+
+                try {
+                    if (Test-Path -LiteralPath $devBackupKey) {
+                        $bProps = Get-ItemProperty -LiteralPath $devBackupKey -ErrorAction SilentlyContinue
+                        if ($null -ne $bProps.MSISupported) {
+                            if ($bProps.MSISupported -eq 255 -or $bProps.MSISupported -eq -1) {
+                                Remove-UltixRegItem -Path $msiPath -Name "MSISupported" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                            } else {
+                                Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value $bProps.MSISupported -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+                            }
+                        }
+
+                        if ($bProps.AffinityKeyExisted -eq 0) {
+                            Remove-UltixRegItem -Path $affPath -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                        } elseif (Test-Path -LiteralPath $affPath) {
+                            if ($bProps.InterruptPriority -eq 255 -or $null -eq $bProps.InterruptPriority) {
+                                Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                            } else {
+                                Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value $bProps.InterruptPriority -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+                            }
+
+                            if ($bProps.DevicePolicy -eq 255 -or $null -eq $bProps.DevicePolicy) {
+                                Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                            } else {
+                                Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value $bProps.DevicePolicy -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+                            }
+
+                            if ($null -ne $bProps.AssignmentSetOverride) {
+                                Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value ([byte[]]$bProps.AssignmentSetOverride) -Type Binary -EscalateAcl -Module "Z7C_BusNet"
+                            } else {
+                                Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                            }
+                        }
+                        Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7C_BusNet"
+                    } elseif ($dev.DeviceRole -eq "Storage") {
+                        # Factory state for modern NVMe/SATA controllers is MSI=1 + DevicePolicy=5 (Spread across all cores)
+                        Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+                        Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+                        Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                        Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                    } else {
+                        if (Test-Path -LiteralPath $affPath) {
+                            Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                            Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                            Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+                        }
+                    }
+                    Write-GUI " -> Reverted IRQ/MSI state to factory defaults: $($dev.RawDeviceName)"
+                    $reverted++
+                } catch {
+                    $failed++
+                    Write-GUI " -> [!] Failed to revert IRQ/MSI state for $($dev.RawDeviceName): $($_.Exception.Message)"
+                }
+            }
+
+            if ($reverted -gt 0) {
+                Set-UltixRebootRequired -Reason "MSI/IRQ"
+            }
+
+            return [PSCustomObject]@{ Reverted = $reverted; Failed = $failed }
+        }
+
+        $onRevertComplete = ({
+            param($output)
+            Update-Progress 0
+            $uiScanState.IsBusy = $false
+            $res = @($output | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("Reverted").Count -gt 0 }) | Select-Object -Last 1
+            $failedCnt = if ($null -ne $res) { [int]$res.Failed } else { 0 }
+
+            if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+
+            & $uiRefresh
+            if ($failedCnt -gt 0) {
+                [void][System.Windows.Forms.MessageBox]::Show($uiModal, "MSI/IRQ restore completed with $failedCnt failure(s).`r`nCheck Main Log / Expert Console for details.", "Restore Completed With Warnings", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            }
+        }.GetNewClosure())
+
+        $onRevertError = ({
+            param([string]$ErrMsg)
+            Update-Progress 0
+            $uiScanState.IsBusy = $false
+            Write-GUI " -> [ERROR] MSI/IRQ restore worker failed: $ErrMsg"
+            if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+            if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+                $uiDetails.ForeColor = $uiFgSpike
+                $uiDetails.Text = "ERROR    : MSI/IRQ restore worker failed: $ErrMsg`r`nATTACHED : Reloading current PCI registry state..."
+            }
+            [void][System.Windows.Forms.MessageBox]::Show($uiModal, "MSI & IRQ restore worker failed.`r`n`r`nError: $ErrMsg", "MSI Restore Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+            if (-not $uiModal.IsDisposed) { & $uiRefresh }
+        }.GetNewClosure())
+
+        Invoke-AsyncTask -ScriptBlock $revertWorker -Arguments @(, [object[]]$selectedTargets.ToArray()) -ControlsToDisable $ctrlArr -OnComplete $onRevertComplete -OnError $onRevertError
     }.GetNewClosure())
 
-    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 421 -Y 706 -Width 95 -Height 40 -RGB @(60, 60, 60)
+    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 421 -Y 654 -Width 95 -Height 40 -RGB @(60, 60, 60)
     $btnClose.Anchor = 'Bottom, Left'
     $btnClose.DialogResult = "Cancel"
     $modal.CancelButton = $btnClose
@@ -1549,27 +1725,35 @@ function Show-MsiModal {
     $lblIrqLegend = New-Object System.Windows.Forms.Label
     $lblIrqLegend.UseMnemonic = $false
     $lblIrqLegend.Text = "IRQ MASK : Default = Core 0 | 0x.. (C#) = Hex Mask (e.g. 0xC -> Core 1) | Spread = All Cores`r`nKERNEL   : -> Mask = Inherited from PCI device | -> Mask* = Mixed masks | All / C0 = OS Timer"
-    $lblIrqLegend.Location = New-Object System.Drawing.Point(524, 706)
+    $lblIrqLegend.Location = New-Object System.Drawing.Point(524, 654)
     $lblIrqLegend.Size = New-Object System.Drawing.Size(726, 40)
     $lblIrqLegend.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 20, 20)
     $lblIrqLegend.ForeColor = [System.Drawing.Color]::FromArgb(255, 210, 220, 232)
-    $lblIrqLegend.Font = $fntMonoBold90
+    $lblIrqLegend.Font = Get-UltixFont -Role "ModalMono"
     $lblIrqLegend.BorderStyle = "FixedSingle"
     $lblIrqLegend.Padding = New-Object System.Windows.Forms.Padding(8, 4, 4, 2)
     $lblIrqLegend.Anchor = 'Bottom, Left, Right'
 
+    $msiActionControls.AddRange([System.Windows.Forms.Control[]]@($btnForceMSI, $btnRevertMSI, $btnSelRec, $btnResetStats, $comboPrio, $comboTargetCore, $comboSort, $chkShowKernel))
+
     $modal.Controls.AddRange(@($lblDesc, $lblWarning, $lblDpcMonitor, $lblDpcLegend, $lblPrio, $comboPrio, $lblTargetCore, $comboTargetCore, $chkShowKernel, $lblSort, $comboSort, $listView, $lblDeviceDetails, $lblIrqLegend))
+
+    &$refreshData
+    $dpcTimer.Start()
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void](Show-UltixModalDialog -Form $modal)
     } finally {
         $dpcTimer.Stop()
         $dpcTimer.Tag = $null
         $dpcTimer.Dispose()
-        try { [WinUltix.DpcDriverProfiler]::Stop() } catch { }
-        $modal.Dispose()
-        foreach ($f in $localFonts) {
-            if ($null -ne $f) { $f.Dispose() }
+        if ($etwStarted) {
+            try {
+                [WinUltix.DpcDriverProfiler]::Stop()
+            } catch {
+                Write-GUI " -> [!] Failed to stop Kernel ETW DPC profiler cleanly: $($_.Exception.Message)"
+            }
         }
+        $modal.Dispose()
     }
 }
 
@@ -1615,8 +1799,8 @@ function Get-HardwareState_Network {
         
         # 1. TCP NoDelay & AckFrequency
         $tcpPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($adapter.InterfaceGuid)"
-        $tcpNoDelay = (Get-ItemProperty -Path $tcpPath -Name "TCPNoDelay" -ErrorAction SilentlyContinue).TCPNoDelay
-        $tcpAck = (Get-ItemProperty -Path $tcpPath -Name "TcpAckFrequency" -ErrorAction SilentlyContinue).TcpAckFrequency
+        $tcpNoDelay = (Get-ItemProperty -LiteralPath $tcpPath -Name "TCPNoDelay" -ErrorAction SilentlyContinue).TCPNoDelay
+        $tcpAck = (Get-ItemProperty -LiteralPath $tcpPath -Name "TcpAckFrequency" -ErrorAction SilentlyContinue).TcpAckFrequency
         $isTcpOpt = ($tcpNoDelay -eq 1 -and $tcpAck -eq 1)
         $results.Add([PSCustomObject]@{
             UIDisplayName = "[$adapterDispName] TCPNoDelay & AckFrequency"
@@ -1797,6 +1981,22 @@ function Update-NetworkModalList {
                 $uiNoteLabel.Text = "Select any network parameter above to inspect its kernel/NDIS effect."
             }
         }
+    }.GetNewClosure()) -OnError ({
+        param($errMsg)
+        Update-Progress 0
+        $errText = if ($null -ne $errMsg) { [string]$errMsg } else { "Unknown background scan error." }
+        Write-GUI " -> [ERROR] Network adapter audit failed: $errText"
+        if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiChkList -or $uiChkList.IsDisposed) { return }
+
+        $uiChkList.BeginUpdate()
+        $uiChkList.Items.Clear()
+        $uiLocalData.Clear()
+        [void]$uiChkList.Items.Add("[ERROR] Audit failed: $errText", $false)
+        $uiChkList.EndUpdate()
+
+        if ($null -ne $uiNoteLabel -and -not $uiNoteLabel.IsDisposed) {
+            $uiNoteLabel.Text = "[ERROR] Network audit failed: $errText`r`nClick 'Refresh Audit' to retry."
+        }
     }.GetNewClosure())
 }
 
@@ -1847,32 +2047,32 @@ function Start-NetworkOptimizationAsync {
             $bKey = "$backupRoot\$guid"
 
             if ($Operation -eq 'Apply') {
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> Optimizing: $($item.UIDisplayName)") }
+                Write-GUI " -> Optimizing: $($item.UIDisplayName)"
                 try {
                     switch ($data.Type) {
                         "GlobalRSS" {
                             [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled" -Action {
                                 Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled -ErrorAction Stop
-                            } -SuccessOutput "Enabled Global TCP RSS" -Module "Z7_Hardware")
+                            } -SuccessOutput "Enabled Global TCP RSS" -Module "Z7C_BusNet")
                         }
                         "GlobalRSC" {
                             [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Disabled" -Action {
                                 Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Disabled -ErrorAction Stop
-                            } -SuccessOutput "Disabled Global TCP RSC" -Module "Z7_Hardware")
+                            } -SuccessOutput "Disabled Global TCP RSC" -Module "Z7C_BusNet")
                         }
                         "TCP" {
                             $path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
                             $tcpProps = Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue
                             if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name "TcpAckFrequency" -ErrorAction SilentlyContinue).TcpAckFrequency) {
                                 $oldAck = if ($null -ne $tcpProps -and $null -ne $tcpProps.TcpAckFrequency) { [int]$tcpProps.TcpAckFrequency } else { -1 }
-                                Set-UltixRegValue -Path $bKey -Name "TcpAckFrequency" -Value $oldAck -Type DWord -Module "Z7_Hardware"
+                                Set-UltixRegValue -Path $bKey -Name "TcpAckFrequency" -Value $oldAck -Type DWord -Module "Z7C_BusNet"
                             }
                             if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name "TCPNoDelay" -ErrorAction SilentlyContinue).TCPNoDelay) {
                                 $oldNod = if ($null -ne $tcpProps -and $null -ne $tcpProps.TCPNoDelay) { [int]$tcpProps.TCPNoDelay } else { -1 }
-                                Set-UltixRegValue -Path $bKey -Name "TCPNoDelay" -Value $oldNod -Type DWord -Module "Z7_Hardware"
+                                Set-UltixRegValue -Path $bKey -Name "TCPNoDelay" -Value $oldNod -Type DWord -Module "Z7C_BusNet"
                             }
-                            Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value 1 -Type DWord -Module "Z7_Hardware"
-                            Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value 1 -Type DWord -Module "Z7_Hardware"
+                            Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value 1 -Type DWord -Module "Z7C_BusNet"
+                            Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value 1 -Type DWord -Module "Z7C_BusNet"
                         }
                         "Power" {
                             $pMode      = if ($data.ContainsKey("PowerMode")) { [string]$data.PowerMode } else { "NDIS" }
@@ -1881,98 +2081,93 @@ function Start-NetworkOptimizationAsync {
                             if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name $regValName -ErrorAction SilentlyContinue).$regValName) {
                                 $oldVal = (Get-ItemProperty -LiteralPath $data.RegPath -Name $regValName -ErrorAction SilentlyContinue).$regValName
                                 if ($null -eq $oldVal) { $oldVal = -1 }
-                                Set-UltixRegValue -Path $bKey -Name $regValName -Value $oldVal -Type DWord -Module "Z7_Hardware"
+                                Set-UltixRegValue -Path $bKey -Name $regValName -Value $oldVal -Type DWord -Module "Z7C_BusNet"
                             }
-                            try {
-                                Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $optVal -Type DWord -Module "Z7_Hardware"
-                            } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                                [void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$($data.RegPath)'" -Action {
-                                    Grant-UltixRegistryKeyAccess -RegistryPath $data.RegPath
-                                } -SuccessOutput "Escalated ACL on NIC Power key" -Module "Z7_Hardware")
-                                Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $optVal -Type DWord -Module "Z7_Hardware"
-                            }
+                            Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $optVal -Type DWord -EscalateAcl -Module "Z7C_BusNet"
                             Set-UltixRebootRequired -Reason "NIC Power"
                         }
                         "NDIS" {
-                            $targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction SilentlyContinue |
+                            $targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction Stop |
                                 Where-Object { $_.RegistryKeyword -eq $data.Key } |
                                 Select-Object -First 1
 
-                            if ($null -ne $targetProp) {
-                                $curVal = [string]($targetProp.RegistryValue | Select-Object -First 1)
-                                if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name $data.Key -ErrorAction SilentlyContinue).$($data.Key)) {
-                                    if (-not [string]::IsNullOrWhiteSpace($curVal)) {
-                                        Set-UltixRegValue -Path $bKey -Name $data.Key -Value $curVal -Type String -Module "Z7_Hardware"
-                                    }
-                                }
-                                [void](Invoke-UltixStep -Command "Set-NetAdapterAdvancedProperty -Name '$name' -RegistryKeyword '$($data.Key)' -RegistryValue '$($data.Value)' -NoRestart" -Action {
-                                    $targetProp | Set-NetAdapterAdvancedProperty -RegistryValue $data.Value -NoRestart -ErrorAction Stop
-                                } -SuccessOutput "Enforced $($data.Key)=$($data.Value) on [$name]" -Module "Z7_Hardware")
+                            if ($null -eq $targetProp) {
+                                throw "NDIS property '$($data.Key)' not found on adapter [$name]."
                             }
+
+                            $curVal = [string]($targetProp.RegistryValue | Select-Object -First 1)
+                            if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name $data.Key -ErrorAction SilentlyContinue).$($data.Key)) {
+                                if (-not [string]::IsNullOrWhiteSpace($curVal)) {
+                                    Set-UltixRegValue -Path $bKey -Name $data.Key -Value $curVal -Type String -Module "Z7C_BusNet"
+                                }
+                            }
+                            [void](Invoke-UltixStep -Command "Set-NetAdapterAdvancedProperty -Name '$name' -RegistryKeyword '$($data.Key)' -RegistryValue '$($data.Value)' -NoRestart" -Action {
+                                $targetProp | Set-NetAdapterAdvancedProperty -RegistryValue $data.Value -NoRestart -ErrorAction Stop
+                            } -SuccessOutput "Enforced $($data.Key)=$($data.Value) on [$name]" -Module "Z7C_BusNet")
                         }
                         "RSS" {
                             [void](Invoke-UltixStep -Command "Enable-NetAdapterRss -Name '$name' -NoRestart" -Action {
                                 Enable-NetAdapterRss -Name $name -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Enabled RSS on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Enabled RSS on [$name]" -Module "Z7C_BusNet")
                         }
                         "RSC" {
                             [void](Invoke-UltixStep -Command "Disable-NetAdapterRsc -Name '$name' -IPv4 -NoRestart" -Action {
                                 Disable-NetAdapterRsc -Name $name -IPv4 -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Disabled IPv4 RSC on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Disabled IPv4 RSC on [$name]" -Module "Z7C_BusNet")
                         }
                         "LSO" {
                             [void](Invoke-UltixStep -Command "Disable-NetAdapterLso -Name '$name' -IPv4 -NoRestart" -Action {
                                 Disable-NetAdapterLso -Name $name -IPv4 -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Disabled IPv4 LSO on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Disabled IPv4 LSO on [$name]" -Module "Z7C_BusNet")
                         }
                         "CSO" {
                             [void](Invoke-UltixStep -Command "Enable-NetAdapterChecksumOffload -Name '$name' -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart" -Action {
                                 Enable-NetAdapterChecksumOffload -Name $name -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Enabled IPv4 Checksum Offload on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Enabled IPv4 Checksum Offload on [$name]" -Module "Z7C_BusNet")
                         }
                     }
                     if (-not [string]::IsNullOrWhiteSpace($name)) { [void]$touchedAdapters.Add($name) }
                 } catch {
                     $failedCount++
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))") }
+                    Write-GUI "    [ERROR] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))"
                 }
             } else {
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> Reverting to Default: $($item.UIDisplayName)") }
+                Write-GUI " -> Reverting to Default: $($item.UIDisplayName)"
                 try {
                     switch ($data.Type) {
                         "GlobalRSS" {
                             [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled" -Action {
                                 Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled -ErrorAction Stop
-                            } -SuccessOutput "Restored Global TCP RSS" -Module "Z7_Hardware")
+                            } -SuccessOutput "Restored Global TCP RSS" -Module "Z7C_BusNet")
                         }
                         "GlobalRSC" {
                             [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Enabled" -Action {
                                 Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Enabled -ErrorAction Stop
-                            } -SuccessOutput "Restored Global TCP RSC" -Module "Z7_Hardware")
+                            } -SuccessOutput "Restored Global TCP RSC" -Module "Z7C_BusNet")
                         }
                         "TCP" {
                             $path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
                             $bTcp = Get-ItemProperty -LiteralPath $bKey -ErrorAction SilentlyContinue
                             if ($null -ne $bTcp -and $null -ne $bTcp.TcpAckFrequency) {
                                 if ($bTcp.TcpAckFrequency -eq -1 -or $bTcp.TcpAckFrequency -eq 4294967295) {
-                                    Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7_Hardware"
+                                    Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7C_BusNet"
                                 } else {
-                                    Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value $bTcp.TcpAckFrequency -Type DWord -Module "Z7_Hardware"
+                                    Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value $bTcp.TcpAckFrequency -Type DWord -Module "Z7C_BusNet"
                                 }
-                                Remove-UltixRegItem -Path $bKey -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7_Hardware"
+                                Remove-UltixRegItem -Path $bKey -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7C_BusNet"
                             } else {
-                                Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7_Hardware"
+                                Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7C_BusNet"
                             }
 
                             if ($null -ne $bTcp -and $null -ne $bTcp.TCPNoDelay) {
                                 if ($bTcp.TCPNoDelay -eq -1 -or $bTcp.TCPNoDelay -eq 4294967295) {
-                                    Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7_Hardware"
+                                    Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7C_BusNet"
                                 } else {
-                                    Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value $bTcp.TCPNoDelay -Type DWord -Module "Z7_Hardware"
+                                    Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value $bTcp.TCPNoDelay -Type DWord -Module "Z7C_BusNet"
                                 }
-                                Remove-UltixRegItem -Path $bKey -Name "TCPNoDelay" -IgnoreMissing -Module "Z7_Hardware"
+                                Remove-UltixRegItem -Path $bKey -Name "TCPNoDelay" -IgnoreMissing -Module "Z7C_BusNet"
                             } else {
-                                Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7_Hardware"
+                                Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7C_BusNet"
                             }
                         }
                         "Power" {
@@ -1981,70 +2176,62 @@ function Start-NetworkOptimizationAsync {
                             $defVal     = if ($pMode -eq "WDF") { 1 } else { 0 }
                             $oldVal     = (Get-ItemProperty -LiteralPath $bKey -Name $regValName -ErrorAction SilentlyContinue).$regValName
 
-                            $revertPowerBlock = {
-                                if ($null -ne $oldVal) {
-                                    if ($oldVal -eq -1 -or $oldVal -eq 4294967295) {
-                                        Remove-UltixRegItem -Path $data.RegPath -Name $regValName -IgnoreMissing -Module "Z7_Hardware"
-                                    } else {
-                                        Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $oldVal -Type DWord -Module "Z7_Hardware"
-                                    }
-                                    Remove-UltixRegItem -Path $bKey -Name $regValName -IgnoreMissing -Module "Z7_Hardware"
+                            if ($null -ne $oldVal) {
+                                if ($oldVal -eq -1 -or $oldVal -eq 4294967295) {
+                                    Remove-UltixRegItem -Path $data.RegPath -Name $regValName -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
                                 } else {
-                                    Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $defVal -Type DWord -Module "Z7_Hardware"
+                                    Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $oldVal -Type DWord -EscalateAcl -Module "Z7C_BusNet"
                                 }
-                            }
-
-                            try {
-                                & $revertPowerBlock
-                            } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-                                [void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$($data.RegPath)'" -Action {
-                                    Grant-UltixRegistryKeyAccess -RegistryPath $data.RegPath
-                                } -SuccessOutput "Escalated ACL on NIC Power key" -Module "Z7_Hardware")
-                                & $revertPowerBlock
+                                Remove-UltixRegItem -Path $bKey -Name $regValName -IgnoreMissing -Module "Z7C_BusNet"
+                            } else {
+                                Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $defVal -Type DWord -EscalateAcl -Module "Z7C_BusNet"
                             }
                             Set-UltixRebootRequired -Reason "NIC Power"
                         }
                         "NDIS" {
                             $savedVal = (Get-ItemProperty -LiteralPath $bKey -Name $data.Key -ErrorAction SilentlyContinue).$($data.Key)
                             $targetVal = if (-not [string]::IsNullOrWhiteSpace($savedVal)) { $savedVal } else { $data.DefaultValue }
-                            $targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction SilentlyContinue |
+                            $targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction Stop |
                                 Where-Object { $_.RegistryKeyword -eq $data.Key } |
                                 Select-Object -First 1
 
-                            if ($null -ne $targetProp) {
-                                [void](Invoke-UltixStep -Command "Set-NetAdapterAdvancedProperty -Name '$name' -RegistryKeyword '$($data.Key)' -RegistryValue '$targetVal' -NoRestart" -Action {
-                                    $targetProp | Set-NetAdapterAdvancedProperty -RegistryValue $targetVal -NoRestart -ErrorAction Stop
-                                } -SuccessOutput "Restored $($data.Key)=$targetVal on [$name]" -Module "Z7_Hardware")
+                            if ($null -eq $targetProp) {
+                                throw "NDIS property '$($data.Key)' not found on adapter [$name]; backup entry preserved."
                             }
+
+                            [void](Invoke-UltixStep -Command "Set-NetAdapterAdvancedProperty -Name '$name' -RegistryKeyword '$($data.Key)' -RegistryValue '$targetVal' -NoRestart" -Action {
+                                $targetProp | Set-NetAdapterAdvancedProperty -RegistryValue $targetVal -NoRestart -ErrorAction Stop
+                            } -SuccessOutput "Restored $($data.Key)=$targetVal on [$name]" -Module "Z7C_BusNet")
+
                             if (Test-Path -LiteralPath $bKey) {
-                                Remove-UltixRegItem -Path $bKey -Name $data.Key -IgnoreMissing -Module "Z7_Hardware"
+                                Remove-UltixRegItem -Path $bKey -Name $data.Key -IgnoreMissing -Module "Z7C_BusNet"
                             }
                         }
                         "RSS" {
                             [void](Invoke-UltixStep -Command "Enable-NetAdapterRss -Name '$name' -NoRestart" -Action {
                                 Enable-NetAdapterRss -Name $name -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Restored RSS on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Restored RSS on [$name]" -Module "Z7C_BusNet")
                         }
                         "RSC" {
                             [void](Invoke-UltixStep -Command "Enable-NetAdapterRsc -Name '$name' -IPv4 -NoRestart" -Action {
                                 Enable-NetAdapterRsc -Name $name -IPv4 -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Restored IPv4 RSC on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Restored IPv4 RSC on [$name]" -Module "Z7C_BusNet")
                         }
                         "LSO" {
                             [void](Invoke-UltixStep -Command "Enable-NetAdapterLso -Name '$name' -IPv4 -NoRestart" -Action {
                                 Enable-NetAdapterLso -Name $name -IPv4 -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Restored IPv4 LSO on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Restored IPv4 LSO on [$name]" -Module "Z7C_BusNet")
                         }
                         "CSO" {
                             [void](Invoke-UltixStep -Command "Enable-NetAdapterChecksumOffload -Name '$name' -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart" -Action {
                                 Enable-NetAdapterChecksumOffload -Name $name -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart -ErrorAction Stop
-                            } -SuccessOutput "Restored IPv4 Checksum Offload on [$name]" -Module "Z7_Hardware")
+                            } -SuccessOutput "Restored IPv4 Checksum Offload on [$name]" -Module "Z7C_BusNet")
                         }
                     }
                     if (-not [string]::IsNullOrWhiteSpace($name)) { [void]$touchedAdapters.Add($name) }
                 } catch {
                     $failedCount++
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to revert: $($item.UIDisplayName) ($($_.Exception.Message))") }
+                    Write-GUI "    [ERROR] Failed to revert: $($item.UIDisplayName) ($($_.Exception.Message))"
                 }
             }
         }
@@ -2053,18 +2240,16 @@ function Start-NetworkOptimizationAsync {
             try {
                 [void](Invoke-UltixStep -Command "Restart-NetAdapter -Name '$aName'" -Action {
                     Restart-NetAdapter -Name $aName -ErrorAction Stop
-                } -SuccessOutput "Re-initialized adapter [$aName]" -Module "Z7_Hardware")
+                } -SuccessOutput "Re-initialized adapter [$aName]" -Module "Z7C_BusNet")
             } catch {
                 $failedCount++
-                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to restart adapter [$aName]: $($_.Exception.Message)") }
+                Write-GUI "    [ERROR] Failed to restart adapter [$aName]: $($_.Exception.Message)"
             }
         }
 
         if ($touchedAdapters.Count -gt 0) {
-            if ($null -ne $UltixSync) {
-                $UltixSync.Logs.Enqueue(" -> Waiting for NDIS adapter re-initialization (2s)...")
-                $UltixSync.Progress = 95
-            }
+            Write-GUI " -> Waiting for NDIS adapter re-initialization (2s)..."
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 95 }
             Start-Sleep -Seconds 2
         }
         if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
@@ -2081,42 +2266,65 @@ function Start-NetworkOptimizationAsync {
             Write-GUI " -> Network adapter $verb completed.`n"
         }
         Update-NetworkModalList -Modal $uiModal -ChkList $uiChkList -LocalData $uiLocalData -ControlsToDisable $uiButtons -NoteLabel $uiNoteLabel
+    }.GetNewClosure()) -OnError ({
+        param($errMsg)
+        Update-Progress 0
+        $errText = if ($null -ne $errMsg) { [string]$errMsg } else { "Unknown background worker error." }
+        Write-GUI " -> [ERROR] Network adapter $verb worker failed: $errText`n"
+        if ($null -ne $uiNoteLabel -and -not $uiNoteLabel.IsDisposed) {
+            $uiNoteLabel.Text = "[ERROR] Network $verb failed: $errText`r`nClick 'Refresh Audit' to reload adapter states."
+        }
     }.GetNewClosure())
 }
 
 function Show-NetworkModal {
     param ([string]$Title, [string]$Description)
-    
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(780, 620); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.MinimumSize = New-Object System.Drawing.Size(780, 620)
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fntDesc    = New-Object System.Drawing.Font("Segoe UI", 10)
-    $fntWarn    = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
-    $fntList    = New-Object System.Drawing.Font("Consolas", 10.5)
-    $fntNote    = New-Object System.Drawing.Font("Segoe UI", 9.0)
-    $localFonts.AddRange([System.Drawing.Font[]]@($fntDesc, $fntWarn, $fntList, $fntNote))
+    $netEngNote = "Original TCP, WDF/NDIS Power, and Advanced Property values are backed up to HKLM:\SOFTWARE\WinUltix\Network_Backup before modification. NetAdapterCx/WDF vs legacy NDIS power keys are auto-detected per physical NIC."
+    $modal = New-UltixModalDialog -Title $Title -Width 780 -Height 690 -MinWidth 780 -MinHeight 690 -EngineeringNote $netEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
 
-    $lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(730, 34); $lblDesc.Font = $fntDesc; $lblDesc.Anchor = 'Top, Left, Right'
-    
-    $lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] Applying or reverting NDIS settings will momentarily re-initialize the network adapter."; $lblWarning.Location = New-Object System.Drawing.Point(15, 52); $lblWarning.Size = New-Object System.Drawing.Size(495, 20); $lblWarning.Font = $fntWarn; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
+    $lblDesc = New-Object System.Windows.Forms.Label
+    $lblDesc.Text = $Description
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+    $lblDesc.Size = New-Object System.Drawing.Size(730, 38)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Anchor = 'Top, Left, Right'
 
-    $btnSelAllNet  = New-UltixButton -Parent $modal -Text "Select All" -X 515 -Y 47 -Width 110 -Height 28 -RGB @(50, 53, 58)
+    $lblWarning = New-Object System.Windows.Forms.Label
+    $lblWarning.Text = "[!] Applying or reverting NDIS settings will momentarily re-initialize the network adapter."
+    $lblWarning.UseMnemonic = $false
+    $lblWarning.Location = New-Object System.Drawing.Point(15, 54)
+    $lblWarning.Size = New-Object System.Drawing.Size(495, 20)
+    $lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+    $lblWarning.ForeColor = [System.Drawing.Color]::Orange
+    $lblWarning.Anchor = 'Top, Left, Right'
+
+    $btnSelAllNet  = New-UltixButton -Parent $modal -Text "Select All" -X 515 -Y 49 -Width 110 -Height 28 -RGB @(50, 53, 58)
     $btnSelAllNet.Anchor = 'Top, Right'
 
-    $btnSelNoneNet = New-UltixButton -Parent $modal -Text "Deselect All" -X 635 -Y 47 -Width 110 -Height 28 -RGB @(50, 53, 58)
+    $btnSelNoneNet = New-UltixButton -Parent $modal -Text "Deselect All" -X 635 -Y 49 -Width 110 -Height 28 -RGB @(50, 53, 58)
     $btnSelNoneNet.Anchor = 'Top, Right'
 
-    $chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 80); $chkList.Size = New-Object System.Drawing.Size(730, 360); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fntList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
+    $chkList = New-Object System.Windows.Forms.CheckedListBox
+    $chkList.Location = New-Object System.Drawing.Point(15, 82)
+    $chkList.Size = New-Object System.Drawing.Size(730, 358)
+    $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+    $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+    $chkList.BorderStyle = "FixedSingle"
+    $chkList.Font = Get-UltixFont -Role "GridMono"
+    $chkList.CheckOnClick = $false
+    $chkList.HorizontalScrollbar = $true
+    $chkList.Anchor = 'Top, Bottom, Left, Right'
 
     $lblItemNote = New-Object System.Windows.Forms.Label
+    $lblItemNote.UseMnemonic = $false
     $lblItemNote.Location = New-Object System.Drawing.Point(15, 448)
     $lblItemNote.Size = New-Object System.Drawing.Size(730, 66)
     $lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
     $lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-    $lblItemNote.Font = $fntNote
+    $lblItemNote.Font = Get-UltixFont -Role "ModalNote"
     $lblItemNote.BorderStyle = "FixedSingle"
     $lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
     $lblItemNote.Text = "Scanning physical adapters & NDIS properties..."
@@ -2156,7 +2364,7 @@ function Show-NetworkModal {
     $btnClose.DialogResult = "Cancel"
     $modal.CancelButton = $btnClose
 
-    $actionButtons = @($btnEngage, $btnRevert, $btnRefresh)
+    $actionButtons = @($btnEngage, $btnRevert, $btnRefresh, $btnSelAllNet, $btnSelNoneNet)
 
     $btnRefresh.Add_Click({
         Update-NetworkModalList -Modal $modal -ChkList $chkList -LocalData $localData -ControlsToDisable $actionButtons -NoteLabel $lblItemNote
@@ -2187,11 +2395,8 @@ function Show-NetworkModal {
     Update-NetworkModalList -Modal $modal -ChkList $chkList -LocalData $localData -ControlsToDisable $actionButtons -NoteLabel $lblItemNote
 
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void](Show-UltixModalDialog -Form $modal)
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) {
-            if ($null -ne $f) { $f.Dispose() }
-        }
     }
 }

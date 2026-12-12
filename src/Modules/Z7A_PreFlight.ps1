@@ -19,25 +19,60 @@ function New-PreFlightShortcut {
     $ps1Path = "$appDataFolder\PreFlight.ps1"
     $icoPath = "$appDataFolder\WinUltix.ico"
 
-    # Ensure local WinUltix.ico cache exists across all 3 launch modes (src\, standalone .exe, and irm | iex)
-    if (-not (Test-Path -LiteralPath $icoPath)) {
-        if (-not [string]::IsNullOrWhiteSpace($ScriptDir)) {
-            $parentDir = Split-Path -Path $ScriptDir -Parent
-            foreach ($cand in @((Join-Path $ScriptDir "assets\WinUltix.ico"), (Join-Path $parentDir "assets\WinUltix.ico"))) {
+    # Ensure local WinUltix.ico cache exists and is non-empty across all 3 launch modes (src\, standalone .exe, and irm | iex)
+    $hasValidIco = (Test-Path -LiteralPath $icoPath) -and ((Get-Item -LiteralPath $icoPath -ErrorAction SilentlyContinue).Length -gt 0)
+    if (-not $hasValidIco) {
+        if (Test-Path -LiteralPath $icoPath) {
+            try { Remove-Item -LiteralPath $icoPath -Force -ErrorAction Stop }
+            catch { Write-GUI "    [!] Failed to remove stale 0-byte icon cache '$icoPath': $($_.Exception.Message)" }
+        }
+
+        $resolvedScriptDir = $null
+        foreach ($scopeName in @('Global', 'Script')) {
+            $dirVar = Get-Variable -Name 'ScriptDir' -Scope $scopeName -ErrorAction SilentlyContinue
+            if ($null -ne $dirVar -and -not [string]::IsNullOrWhiteSpace([string]$dirVar.Value)) {
+                $resolvedScriptDir = [string]$dirVar.Value
+                break
+            }
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($resolvedScriptDir)) {
+            $parentDir = Split-Path -Path $resolvedScriptDir -Parent
+            foreach ($cand in @((Join-Path $resolvedScriptDir "assets\WinUltix.ico"), (Join-Path $parentDir "assets\WinUltix.ico"))) {
                 if (Test-Path -LiteralPath $cand) {
-                    Copy-Item -LiteralPath $cand -Destination $icoPath -Force -ErrorAction SilentlyContinue
+                    try {
+                        Copy-Item -LiteralPath $cand -Destination $icoPath -Force -ErrorAction Stop
+                        $hasValidIco = (Test-Path -LiteralPath $icoPath) -and ((Get-Item -LiteralPath $icoPath -ErrorAction SilentlyContinue).Length -gt 0)
+                    } catch {
+                        Write-GUI "    [!] Failed to copy WinUltix icon cache from '$cand': $($_.Exception.Message)"
+                    }
                     break
                 }
             }
         }
+
         # Fallback for standalone WinUltix.exe: persist embedded PE icon from memory to AppData cache
-        if (-not (Test-Path -LiteralPath $icoPath)) {
+        if (-not $hasValidIco) {
             Initialize-WinUltixIcon
             if ($null -ne $global:UltixAppIcon) {
+                $saveOk = $false
                 try {
                     $fs = [System.IO.File]::Create($icoPath)
-                    try { $global:UltixAppIcon.Save($fs) } finally { $fs.Dispose() }
-                } catch { }
+                    try {
+                        $global:UltixAppIcon.Save($fs)
+                        $saveOk = $true
+                    } finally {
+                        $fs.Dispose()
+                    }
+                } catch {
+                    Write-GUI "    [!] Failed to persist embedded WinUltix icon cache '$icoPath': $($_.Exception.Message)"
+                }
+
+                $hasValidIco = $saveOk -and (Test-Path -LiteralPath $icoPath) -and ((Get-Item -LiteralPath $icoPath -ErrorAction SilentlyContinue).Length -gt 0)
+                if (-not $hasValidIco -and (Test-Path -LiteralPath $icoPath)) {
+                    try { Remove-Item -LiteralPath $icoPath -Force -ErrorAction Stop }
+                    catch { Write-GUI "    [!] Failed to delete corrupt 0-byte icon cache '$icoPath': $($_.Exception.Message)" }
+                }
             }
         }
     }
@@ -105,6 +140,32 @@ function Get-Pcfg (`$g) {
     return `$null
 }
 
+function Invoke-PcfgApply ([int]`$ValEpp, [int]`$ValDemote, [int]`$ValPromote) {
+    `$cmds = @(
+        @('/setacvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '36687f9e-e3a5-4dbf-b1dc-15eb381c6863', [string]`$ValEpp),
+        @('/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '36687f9e-e3a5-4dbf-b1dc-15eb381c6863', [string]`$ValEpp),
+        @('/setacvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '4b92d758-5a24-4851-a470-815d78aee119', [string]`$ValDemote),
+        @('/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '4b92d758-5a24-4851-a470-815d78aee119', [string]`$ValDemote),
+        @('/setacvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '7b224883-b3cc-4d79-819f-8374152cbe7c', [string]`$ValPromote),
+        @('/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '7b224883-b3cc-4d79-819f-8374152cbe7c', [string]`$ValPromote),
+        @('/setactive', 'SCHEME_CURRENT')
+    )
+    `$okCount = 0
+    `$failures = [System.Collections.Generic.List[string]]::new()
+    foreach (`$argArr in `$cmds) {
+        `$outText = (& powercfg.exe @argArr 2>&1 | Out-String).Trim()
+        `$ec = `$LASTEXITCODE
+        if (`$ec -eq 0) {
+            `$okCount++
+        } else {
+            `$cmdLine = `$argArr -join ' '
+            `$detail = if ([string]::IsNullOrWhiteSpace(`$outText)) { "exit code `$ec" } else { "exit code `$ec (`$outText)" }
+            `$failures.Add("powercfg `$cmdLine -> `$detail")
+        }
+    }
+    return [PSCustomObject]@{ OkCount = `$okCount; Total = `$cmds.Count; Failures = `$failures }
+}
+
 `$curEpp = Get-Pcfg '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
 `$failsafeTask = Get-ScheduledTask -TaskName 'WinUltix_CPPC_Failsafe' -ErrorAction SilentlyContinue
 `$isEngaged = ((`$null -ne `$failsafeTask) -or (`$curEpp -eq 0))
@@ -120,17 +181,20 @@ function Get-Pcfg (`$g) {
 `$frm.TopMost = `$true
 `$frm.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30)
 `$frm.ForeColor = [System.Drawing.Color]::White
-`$frm.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+`$frmFont = New-Object System.Drawing.Font("Segoe UI", 9.5)
+`$frm.Font = `$frmFont
 `$icoFile = "`$env:LOCALAPPDATA\WinUltix\WinUltix.ico"
 if (Test-Path -LiteralPath `$icoFile) {
-    try { `$frm.Icon = New-Object System.Drawing.Icon(`$icoFile, 32, 32) } catch { }
+    try { `$frm.Icon = New-Object System.Drawing.Icon(`$icoFile, 32, 32) }
+    catch { Write-Warning ("Failed to load Pre-Flight window icon: " + `$_.Exception.Message) }
 }
 `$frm.Add_HandleCreated({ [WinUltix.PreFlightNative]::EnableDarkTitleBar(`$this.Handle) })
 
 `$lblStatus = New-Object System.Windows.Forms.Label
 `$lblStatus.Location = New-Object System.Drawing.Point(20, 12)
 `$lblStatus.Size = New-Object System.Drawing.Size(320, 22)
-`$lblStatus.Font = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
+`$lblStatusFont = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
+`$lblStatus.Font = `$lblStatusFont
 if (`$isEngaged) {
     `$lblStatus.Text = "STATUS: ENGAGED [EPP: `$eppDisp | ARMED]"
     `$lblStatus.ForeColor = [System.Drawing.Color]::LightGreen
@@ -179,87 +243,161 @@ if (`$isEngaged) {
 
 `$frm.Controls.AddRange(@(`$lblStatus, `$chkAff, `$chkCPPC, `$btnEngage, `$btnRelease, `$btnCancel))
 `$frm.CancelButton = `$btnCancel
-`$res = `$frm.ShowDialog()
-`$doAff  = `$chkAff.Checked
-`$doCppc = `$chkCPPC.Checked
-if (`$null -ne `$frm.Icon) { `$frm.Icon.Dispose() }
-`$frm.Dispose()
+`$res    = [System.Windows.Forms.DialogResult]::Cancel
+`$doAff  = `$false
+`$doCppc = `$false
+try {
+    `$res    = `$frm.ShowDialog()
+    `$doAff  = `$chkAff.Checked
+    `$doCppc = `$chkCPPC.Checked
+} finally {
+    if (`$null -ne `$frm.Icon) { `$frm.Icon.Dispose() }
+    `$frm.Dispose()
+    if (`$null -ne `$lblStatusFont) { `$lblStatusFont.Dispose() }
+    if (`$null -ne `$frmFont) { `$frmFont.Dispose() }
+}
+
+`$affErrors  = [System.Collections.Generic.List[string]]::new()
+`$cppcErrors = [System.Collections.Generic.List[string]]::new()
 
 if (`$res -eq "Yes") {
-    if (`$doAff -and (Test-Path -LiteralPath `$c)) { 
-        (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object { 
+    if (`$doAff -and (Test-Path -LiteralPath `$c)) {
+        (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object {
             `$n = `$_.Name -replace '\.exe`$',''
             foreach (`$proc in @(Get-Process -Name `$n -ErrorAction SilentlyContinue)) {
+                `$procId = `$proc.Id
                 try {
                     `$proc.ProcessorAffinity = [System.IntPtr]([int64]$maskInt64)
                     `$proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
-                } catch {} finally {
+                } catch {
+                    `$errEntry = "`$n (PID `$procId): " + `$_.Exception.Message
+                    `$affErrors.Add(`$errEntry)
+                    Write-Warning "Affinity engage failed for `$errEntry"
+                } finally {
                     `$proc.Dispose()
                 }
             }
-        } 
-    }
-    
-    if (`$doCppc) {
-        if (-not (Test-Path -LiteralPath `$p)) { New-Item -Path `$p -Force | Out-Null }
-        `$e  = Get-Pcfg '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
-        `$d  = Get-Pcfg '4b92d758-5a24-4851-a470-815d78aee119'
-        `$pr = Get-Pcfg '7b224883-b3cc-4d79-819f-8374152cbe7c'
-        
-        if (`$null -ne `$e -and `$null -ne `$d -and `$null -ne `$pr -and -not (`$e -eq 0 -and `$d -eq 100 -and `$pr -eq 100) -and -not (`$e -eq 0 -and `$d -eq 0 -and `$pr -eq 0)) {
-            Set-ItemProperty -LiteralPath `$p -Name 'EPP' -Value `$e -Type DWord -Force
-            Set-ItemProperty -LiteralPath `$p -Name 'Demote' -Value `$d -Type DWord -Force
-            Set-ItemProperty -LiteralPath `$p -Name 'Promote' -Value `$pr -Type DWord -Force
         }
-        
-        `$tsCmd = "`$bp='HKLM:\SOFTWARE\WinUltix\CPPC'; if(Test-Path -LiteralPath `$bp){ `$r=Get-ItemProperty -LiteralPath `$bp; if(`$null -ne `$r.EPP){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP}; if(`$null -ne `$r.Demote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote}; if(`$null -ne `$r.Promote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote}; powercfg.exe /setactive SCHEME_CURRENT }; Unregister-ScheduledTask -TaskName 'WinUltix_CPPC_Failsafe' -Confirm:`$false -ErrorAction SilentlyContinue"
-        `$tsAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -Command `"`$tsCmd`""
-        `$tsTriggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogon))
-        `$tsPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-        Register-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Action `$tsAction -Trigger `$tsTriggers -Principal `$tsPrincipal -Force | Out-Null
+    }
 
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 0; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 0
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 100; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 100
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c 100; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c 100; powercfg.exe /setactive SCHEME_CURRENT
+    if (`$doCppc) {
+        `$failsafeArmed = `$false
+        try {
+            if (-not (Test-Path -LiteralPath `$p)) { New-Item -Path `$p -Force -ErrorAction Stop | Out-Null }
+            `$e  = Get-Pcfg '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
+            `$d  = Get-Pcfg '4b92d758-5a24-4851-a470-815d78aee119'
+            `$pr = Get-Pcfg '7b224883-b3cc-4d79-819f-8374152cbe7c'
+
+            if (`$null -ne `$e -and `$null -ne `$d -and `$null -ne `$pr -and -not (`$e -eq 0 -and `$d -eq 100 -and `$pr -eq 100) -and -not (`$e -eq 0 -and `$d -eq 0 -and `$pr -eq 0)) {
+                Set-ItemProperty -LiteralPath `$p -Name 'EPP' -Value `$e -Type DWord -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath `$p -Name 'Demote' -Value `$d -Type DWord -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath `$p -Name 'Promote' -Value `$pr -Type DWord -Force -ErrorAction Stop
+            }
+
+            `$tsCmd = '`$bp=''HKLM:\SOFTWARE\WinUltix\CPPC''; if(Test-Path -LiteralPath `$bp){ `$r=Get-ItemProperty -LiteralPath `$bp; if(`$null -ne `$r.EPP){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP}; if(`$null -ne `$r.Demote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote}; if(`$null -ne `$r.Promote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote}; powercfg.exe /setactive SCHEME_CURRENT }; Unregister-ScheduledTask -TaskName ''WinUltix_CPPC_Failsafe'' -Confirm:`$false -ErrorAction SilentlyContinue'
+            `$tsAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoProfile -Command "' + `$tsCmd + '"') -ErrorAction Stop
+            `$tsTriggers = @((New-ScheduledTaskTrigger -AtStartup -ErrorAction Stop), (New-ScheduledTaskTrigger -AtLogon -ErrorAction Stop))
+            `$tsPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest -ErrorAction Stop
+            Register-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Action `$tsAction -Trigger `$tsTriggers -Principal `$tsPrincipal -Force -ErrorAction Stop | Out-Null
+            `$failsafeArmed = `$true
+        } catch {
+            `$cppcErrors.Add("Aborted Max CPPC engage because WinUltix_CPPC_Failsafe could not be armed: " + `$_.Exception.Message)
+        }
+
+        if (`$failsafeArmed) {
+            `$pcfgRes = Invoke-PcfgApply -ValEpp 0 -ValDemote 100 -ValPromote 100
+            if (`$pcfgRes.OkCount -lt `$pcfgRes.Total) {
+                `$okCnt = `$pcfgRes.OkCount
+                `$totCnt = `$pcfgRes.Total
+                `$cppcErrors.Add("Max CPPC engage partially failed (`$okCnt/`$totCnt powercfg calls succeeded; Failsafe remains ARMED):")
+                foreach (`$failLine in `$pcfgRes.Failures) { `$cppcErrors.Add(`$failLine) }
+            }
+        }
     }
 } elseif (`$res -eq "No") {
-    if (`$doAff) { 
+    if (`$doAff) {
         `$lpCount = [Environment]::ProcessorCount
         `$fullMaskVal = if (`$lpCount -ge 64) { -1 } else { ([int64]1 -shl `$lpCount) - 1 }
         `$sys = [System.IntPtr]`$fullMaskVal
-        if (Test-Path -LiteralPath `$c) { 
-            (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object { 
+        if (Test-Path -LiteralPath `$c) {
+            (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object {
                 `$n = `$_.Name -replace '\.exe`$',''
                 foreach (`$proc in @(Get-Process -Name `$n -ErrorAction SilentlyContinue)) {
+                    `$procId = `$proc.Id
                     try {
                         `$proc.ProcessorAffinity = `$sys
                         `$proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal
-                    } catch {} finally {
+                    } catch {
+                        `$errEntry = "`$n (PID `$procId): " + `$_.Exception.Message
+                        `$affErrors.Add(`$errEntry)
+                        Write-Warning "Affinity release failed for `$errEntry"
+                    } finally {
                         `$proc.Dispose()
                     }
                 }
-            } 
-        } 
+            }
+        }
     }
-    
+
     if (`$doCppc) {
         `$e = 50; `$d = 40; `$pr = 60
-        if (Test-Path -LiteralPath `$p) { 
+        if (Test-Path -LiteralPath `$p) {
             `$reg = Get-ItemProperty -LiteralPath `$p -ErrorAction SilentlyContinue
             if (`$null -ne `$reg.EPP -and `$null -ne `$reg.Demote -and `$null -ne `$reg.Promote) {
                 if (`$reg.EPP -eq 0 -and `$reg.Demote -eq 0 -and `$reg.Promote -eq 0) {
-                    Remove-ItemProperty -LiteralPath `$p -Name 'EPP', 'Demote', 'Promote' -Force -ErrorAction SilentlyContinue
+                    try {
+                        Remove-ItemProperty -LiteralPath `$p -Name 'EPP', 'Demote', 'Promote' -Force -ErrorAction Stop
+                    } catch {
+                        `$cppcErrors.Add("Failed to purge corrupt 0/0/0 CPPC backup values: " + `$_.Exception.Message)
+                    }
                 } else {
                     `$e = `$reg.EPP; `$d = `$reg.Demote; `$pr = `$reg.Promote
                 }
             }
         }
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$e; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$e
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$d; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$d
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$pr; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$pr; powercfg.exe /setactive SCHEME_CURRENT
-        
-        Unregister-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Confirm:`$false -ErrorAction SilentlyContinue | Out-Null
+
+        `$pcfgRes = Invoke-PcfgApply -ValEpp `$e -ValDemote `$d -ValPromote `$pr
+        if (`$pcfgRes.OkCount -eq `$pcfgRes.Total) {
+            `$existingFailsafe = Get-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -ErrorAction SilentlyContinue
+            if (`$null -ne `$existingFailsafe) {
+                try {
+                    Unregister-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Confirm:`$false -ErrorAction Stop | Out-Null
+                } catch {
+                    `$cppcErrors.Add("CPPC restored (7/7), but failed to unregister WinUltix_CPPC_Failsafe: " + `$_.Exception.Message)
+                }
+            }
+        } else {
+            `$okCnt = `$pcfgRes.OkCount
+            `$totCnt = `$pcfgRes.Total
+            `$cppcErrors.Add("CPPC release incomplete (`$okCnt/`$totCnt powercfg calls succeeded) - WinUltix_CPPC_Failsafe kept ARMED:")
+            foreach (`$failLine in `$pcfgRes.Failures) { `$cppcErrors.Add(`$failLine) }
+        }
     }
+}
+
+if (`$cppcErrors.Count -gt 0 -or `$affErrors.Count -gt 0) {
+    `$reportLines = [System.Collections.Generic.List[string]]::new()
+    if (`$cppcErrors.Count -gt 0) {
+        `$reportLines.Add("CPPC / Dead Man's Switch errors:")
+        foreach (`$ce in `$cppcErrors) { `$reportLines.Add(" - `$ce") }
+    }
+    if (`$affErrors.Count -gt 0) {
+        if (`$reportLines.Count -gt 0) { `$reportLines.Add("") }
+        `$affErrCount = `$affErrors.Count
+        `$reportLines.Add("Affinity Lasso warnings (`$affErrCount process(es)):")
+        `$shown = 0
+        foreach (`$ae in `$affErrors) {
+            if (`$shown -ge 10) {
+                `$remaining = `$affErrCount - `$shown
+                `$reportLines.Add(" ... and `$remaining more.")
+                break
+            }
+            `$reportLines.Add(" - `$ae")
+            `$shown++
+        }
+    }
+    `$msgIcon = if (`$cppcErrors.Count -gt 0) { [System.Windows.Forms.MessageBoxIcon]::Error } else { [System.Windows.Forms.MessageBoxIcon]::Warning }
+    [void][System.Windows.Forms.MessageBox]::Show((`$reportLines -join [Environment]::NewLine), "WinUltix Pre-Flight Report", [System.Windows.Forms.MessageBoxButtons]::OK, `$msgIcon)
 }
 "@
 
@@ -276,13 +414,13 @@ if (`$res -eq "Yes") {
                 $Shortcut.TargetPath = "powershell.exe"
                 $Shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$ps1Path`""
                 $Shortcut.WindowStyle = 7
-                $Shortcut.IconLocation = if (Test-Path -LiteralPath $icoPath) { "$icoPath, 0" } else { "shell32.dll, 137" }
+                $Shortcut.IconLocation = if ($hasValidIco -and (Test-Path -LiteralPath $icoPath)) { "$icoPath, 0" } else { "shell32.dll, 137" }
                 $Shortcut.Save()
             } finally {
                 if ($null -ne $Shortcut) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($Shortcut) } catch {} }
                 if ($null -ne $WshShell) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($WshShell) } catch {} }
             }
-        } -SuccessOutput "Generated PreFlight.ps1 & Desktop shortcut ($($topo.Label))" -Module "Z7_Hardware")
+        } -SuccessOutput "Generated PreFlight.ps1 & Desktop shortcut ($($topo.Label))" -Module "Z7A_PreFlight")
 
         Write-GUI " -> Generated Pre-Flight shortcut on Desktop ($($topo.Label))."
         [void][System.Windows.Forms.MessageBox]::Show("Pre-Flight Shortcut generated on Desktop.", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)

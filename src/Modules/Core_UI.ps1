@@ -1,8 +1,8 @@
 # ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
-# CORE_UI.PS1 - LOGGING, TYPOGRAPHY, FACTORIES & INTERACTIVE MODALS
-# Main diagnostic log, live hardware banner, reboot tracker, 4-color engineering palette, live font scaling engine, button factories, and searchable Action/Grid modals.
+# CORE_UI.PS1 - LOGGING, TYPOGRAPHY, FACTORIES, MODALS & AUDIT DISPATCHER
+# Main diagnostic log, live hardware banner, reboot tracker, 4-color engineering palette, live font scaling engine, button factories, searchable Action/Grid modals, and interactive audit flow dispatcher.
 # ==========================================
 
 # ------------------------------------------
@@ -27,10 +27,12 @@ function Write-GUI {
             $msgColor = [System.Drawing.Color]::LightGray
             if ($Message -match '^\s*(===|---)') {
                 $msgColor = [System.Drawing.Color]::Cyan
-            } elseif ($Message -match '\[ERROR\]|\[\-\]|(?i)\bfailed\b|(?i)(?<!Windows\s|Hardware\s)\berror\b(?!\s+Reporting)') {
+            } elseif ($Message -match '\[ERROR\]|\[\-\]|(?i)(?<!\b(?:0|no|zero)\s+)\bfailed\b|(?i)(?<!\b(?:Windows|Hardware|0|no|zero)\s+)\berror\b(?!\s+Reporting)') {
                 $msgColor = [System.Drawing.Color]::IndianRed
-            } elseif ($Message -match '\[!\]|(?i)\bWARNING\b|-> STATUS:') {
+            } elseif ($Message -match '\[!\]|(?i)(?<!\b(?:0|no|zero)\s+)\bwarnings?\b|-> STATUS:') {
                 $msgColor = [System.Drawing.Color]::Orange
+            } elseif ($Message -match '\[SKIP(?:PED)?\]') {
+                $msgColor = [System.Drawing.Color]::Khaki
             } elseif ($Message -match '\[OK\]|\[\+\]|\[ENABLED\]|(?i)\b(completed|online|restored|clean)\b') {
                 $msgColor = [System.Drawing.Color]::LightGreen
             } elseif ($Message -match '\[\*\]|\[DISABLED\]|^\s*->') {
@@ -90,9 +92,11 @@ function Write-UltixSystemBanner {
     $cpuName = (Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\CentralProcessor\0" -Name "ProcessorNameString" -ErrorAction SilentlyContinue).ProcessorNameString
     if ([string]::IsNullOrWhiteSpace($cpuName)) { $cpuName = "Unknown CPU" } else { $cpuName = $cpuName.Trim() }
 
-    $physCores = if (Get-Command Get-UltixPhysicalCoreMasks -ErrorAction SilentlyContinue) { (Get-UltixPhysicalCoreMasks).Count } else { [Environment]::ProcessorCount }
+    $coreMasks = @(Get-UltixPhysicalCoreMasks)
+    $physCores = if ($coreMasks.Count -gt 0) { $coreMasks.Count } else { [Environment]::ProcessorCount }
     $logCores  = [Environment]::ProcessorCount
-    $topoLabel = if (Get-Command Get-CPUTopologyProfile -ErrorAction SilentlyContinue) { (Get-CPUTopologyProfile).Label } else { "Standard" }
+    $topoProf  = Get-CPUTopologyProfile
+    $topoLabel = if ($null -ne $topoProf -and -not [string]::IsNullOrWhiteSpace($topoProf.Label)) { $topoProf.Label } else { "Standard" }
 
     $l3Str  = ""
     $l3List = @([WinUltix.CpuTopology]::GetL3Caches())
@@ -143,10 +147,12 @@ function Write-UltixSystemBanner {
 
     # 5. Active PCI GPU(s), 64-Bit VRAM, Negotiated PCIe Bus Link & Decoded Driver Version (<0.3ms)
     $gpuEntries = [System.Collections.Generic.List[PSCustomObject]]::new()
-    $pciRoot    = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
-    $classRoot  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
-    if ($null -ne $pciRoot -and $null -ne $classRoot) {
-        try {
+    $pciRoot    = $null
+    $classRoot  = $null
+    try {
+        $pciRoot   = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
+        $classRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
+        if ($null -ne $pciRoot -and $null -ne $classRoot) {
             foreach ($venName in $pciRoot.GetSubKeyNames()) {
                 $venKey = $pciRoot.OpenSubKey($venName, $false)
                 if ($null -eq $venKey) { continue }
@@ -244,10 +250,10 @@ function Write-UltixSystemBanner {
                     $venKey.Dispose()
                 }
             }
-        } finally {
-            $pciRoot.Dispose()
-            $classRoot.Dispose()
         }
+    } finally {
+        if ($null -ne $pciRoot)   { $pciRoot.Dispose() }
+        if ($null -ne $classRoot) { $classRoot.Dispose() }
     }
     $gpuStr = if ($gpuEntries.Count -gt 0) {
         @($gpuEntries | Sort-Object VramBytes -Descending | Select-Object -ExpandProperty Text) -join " + "
@@ -295,7 +301,7 @@ function Write-UltixSystemBanner {
         & $appendSeg "  * [ ? ] Buttons  : " $cKey
         & $appendSeg "Read-only audit printed directly into this log (zero OS changes).`r`n" $cText
 
-        & $appendSeg "  * [ OPTIONAL ]   : " ([System.Drawing.Color]::Gold)
+        & $appendSeg "  * [ ... | OPT ]  : " ([System.Drawing.Color]::Gold)
         & $appendSeg "Opt-In items stay unchecked (Camera, Mic, Printer, Xbox, VBS, USB).`r`n" $cText
 
         & $appendSeg "  * 1-Click Revert : " ([System.Drawing.Color]::LightGreen)
@@ -386,23 +392,41 @@ function Set-UltixRebootRequired {
     }
 }
 
+$global:UltixDnsLabel = $null
+
+function Register-UltixDnsLabel {
+    param([Parameter(Mandatory=$true)][System.Windows.Forms.Label]$Label)
+    $global:UltixDnsLabel = $Label
+}
+
 function Update-DNSLabel {
-    if ($null -eq $global:lblCurrentDNS -or $global:lblCurrentDNS.IsDisposed) { return }
+    param([System.Windows.Forms.Label]$TargetLabel = $null)
+
+    $lbl = if ($null -ne $TargetLabel) {
+        $TargetLabel
+    } elseif ($null -ne $global:UltixDnsLabel) {
+        $global:UltixDnsLabel
+    } elseif (Test-Path -LiteralPath "Variable:\global:lblCurrentDNS") {
+        $global:lblCurrentDNS
+    } else {
+        $null
+    }
+    if ($null -eq $lbl -or $lbl.IsDisposed) { return }
 
     try {
         $activeNic = @(Get-UltixActiveNetworkAdapters) | Select-Object -First 1
         if ($null -eq $activeNic) {
-            $global:lblCurrentDNS.Text = "Current DNS: No active internet route"
-            $global:lblCurrentDNS.AccessibleDescription = "No active network adapter with a default gateway was detected."
-            $global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::DarkGray
+            $lbl.Text = "Current DNS: No active internet route"
+            $lbl.AccessibleDescription = "No active network adapter with a default gateway was detected."
+            $lbl.ForeColor = [System.Drawing.Color]::DarkGray
             return
         }
 
         if ([string]::IsNullOrWhiteSpace($activeNic.StaticNameServer)) {
             $dhcpIp = if (-not [string]::IsNullOrWhiteSpace($activeNic.PrimaryV4)) { $activeNic.PrimaryV4 } else { "Auto" }
-            $global:lblCurrentDNS.Text = "Current DNS: Default (DHCP)`r`nActive IP  : $dhcpIp [$($activeNic.InterfaceAlias)]"
-            $global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] Adapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nMode: Automatic DHCP | IPv4: $(($activeNic.DnsV4 -join ', '))`r`nIPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
-            $global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
+            $lbl.Text = "Current DNS: Default (DHCP)`r`nActive IP  : $dhcpIp [$($activeNic.InterfaceAlias)]"
+            $lbl.AccessibleDescription = "[ACTIVE DNS] Adapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nMode: Automatic DHCP | IPv4: $(($activeNic.DnsV4 -join ', '))`r`nIPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
+            $lbl.ForeColor = [System.Drawing.Color]::LightSkyBlue
             return
         }
 
@@ -411,12 +435,29 @@ function Update-DNSLabel {
         $dohShort   = if ($activeNic.IsDohActive) { "[DoH]" } else { "[Plain]" }
         $dohFull    = if ($activeNic.IsDohActive) { "Native DoH Encrypted" } else { "Plaintext UDP/53" }
 
-        $global:lblCurrentDNS.Text = "Current DNS: $shortProv $dohShort`r`nActive IP  : $($activeNic.PrimaryV4) ($stackBadge)"
-        $global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] $($activeNic.ProviderName) | $dohFull`r`nAdapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nIPv4: $(($activeNic.DnsV4 -join ', ')) | IPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
-        $global:lblCurrentDNS.ForeColor = if ($activeNic.IsDohActive) { [System.Drawing.Color]::LightGreen } else { [System.Drawing.Color]::LightSkyBlue }
+        $lbl.Text = "Current DNS: $shortProv $dohShort`r`nActive IP  : $($activeNic.PrimaryV4) ($stackBadge)"
+        $lbl.AccessibleDescription = "[ACTIVE DNS] $($activeNic.ProviderName) | $dohFull`r`nAdapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nIPv4: $(($activeNic.DnsV4 -join ', ')) | IPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
+        $lbl.ForeColor = if ($activeNic.IsDohActive) { [System.Drawing.Color]::LightGreen } else { [System.Drawing.Color]::LightSkyBlue }
     } catch {
-        $global:lblCurrentDNS.Text = "Current DNS: Unknown"
+        $lbl.Text = "Current DNS: Unknown"
     }
+}
+
+function Format-UltixDnsDescription {
+    param([AllowEmptyString()][string]$Provider)
+    $catalog = Get-UltixDnsCatalog
+    if ([string]::IsNullOrWhiteSpace($Provider) -or -not $catalog.Contains($Provider)) {
+        return "Select a hardened or parental-control DNS profile, then click Apply DNS."
+    }
+
+    $cfg = $catalog[$Provider]
+    if ($cfg.Category -eq "Dhcp") {
+        return "[DNS] $Provider $($cfg.Badge)`r`n$($cfg.Summary)`r`nClears static IPv4/IPv6 NameServer entries & Dnscache DoH policies on all active NICs."
+    }
+
+    $v4Text = ($cfg.IPv4 -join ", ")
+    $v6Text = if (@($cfg.IPv6).Count -gt 0) { ($cfg.IPv6 -join ", ") } else { "Not offered (IPv4-only; disable DHCPv6 if needed)" }
+    return "[DNS] $Provider $($cfg.Badge) - $($cfg.Summary)`r`nIPv4: $v4Text | IPv6: $v6Text`r`nDoH : $($cfg.Template)"
 }
 
 # ------------------------------------------
@@ -459,7 +500,7 @@ try {
 
 function Get-UltixFont {
     param(
-        [ValidateSet("TabHeader", "MainButton", "CompactButton", "IconButton", "FooterButton", "ToolbarButton", "ModalAction", "SectionHeader", "ModalDesc", "GridText", "GridMono")]
+        [ValidateSet("TabHeader", "MainButton", "CompactButton", "IconButton", "FooterButton", "ToolbarButton", "ModalAction", "SectionHeader", "ModalDesc", "ModalLabel", "ModalInput", "ModalNote", "ModalMono", "ModalMonoBold", "GridText", "GridMono")]
         [string]$Role = "MainButton",
         [double]$CustomSize = 0.0
     )
@@ -481,6 +522,11 @@ function Get-UltixFont {
         "ModalAction"   { $family = $t.TextFamily; $size = [math]::Min(10.25, $t.ModalActionSize + $halfOffset); $style = [System.Drawing.FontStyle]::Bold    }
         "SectionHeader" { $family = $t.TextFamily; $size = [math]::Min(10.0, $t.SectionHdrSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Bold    }
         "ModalDesc"     { $family = $t.TextFamily; $size = [math]::Min(11.0, $t.ModalDescSize + $halfOffset);    $style = [System.Drawing.FontStyle]::Regular }
+        "ModalLabel"    { $family = $t.TextFamily; $size = [math]::Min(10.25, 9.5 + $halfOffset);                $style = [System.Drawing.FontStyle]::Bold    }
+        "ModalInput"    { $family = $t.TextFamily; $size = [math]::Min(10.75, 10.0 + $halfOffset);               $style = [System.Drawing.FontStyle]::Regular }
+        "ModalNote"     { $family = $t.TextFamily; $size = [math]::Min(9.5, 8.75 + $halfOffset);                 $style = [System.Drawing.FontStyle]::Regular }
+        "ModalMono"     { $family = $t.MonoFamily; $size = [math]::Min(9.75, 9.0 + $halfOffset);                 $style = [System.Drawing.FontStyle]::Regular }
+        "ModalMonoBold" { $family = $t.MonoFamily; $size = [math]::Min(10.25, 9.5 + $halfOffset);                $style = [System.Drawing.FontStyle]::Bold    }
         "GridText"      { $family = $t.TextFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
         "GridMono"      { $family = $t.MonoFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
     }
@@ -589,9 +635,13 @@ function Set-UltixFontScale {
     $global:UltixTypography.ScaleOffset = $newOffset
 
     try {
-        if (-not (Test-Path -LiteralPath "HKCU:\Software\WinUltix")) { New-Item -Path "HKCU:\Software\WinUltix" -Force | Out-Null }
-        Set-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -Value ($newOffset.ToString([System.Globalization.CultureInfo]::InvariantCulture)) -Type String -Force -ErrorAction SilentlyContinue
-    } catch { }
+        if (-not (Test-Path -LiteralPath "HKCU:\Software\WinUltix")) {
+            New-Item -Path "HKCU:\Software\WinUltix" -Force -ErrorAction Stop | Out-Null
+        }
+        Set-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -Value ($newOffset.ToString([System.Globalization.CultureInfo]::InvariantCulture)) -Type String -Force -ErrorAction Stop
+    } catch {
+        Write-GUI "  [!] Failed to persist UI font scale (HKCU:\Software\WinUltix\FontScaleOffset): $($_.Exception.Message)"
+    }
 
     if ($null -ne $global:form -and -not $global:form.IsDisposed) {
         $global:form.SuspendLayout()
@@ -630,6 +680,8 @@ function New-UltixButton {
         [int[]]$RGB = @(55, 58, 64),
         [System.Drawing.Color]$ForeColor = [System.Drawing.Color]::White,
         [System.Drawing.Font]$Font = $null,
+        [string]$Role = "",
+        [System.Windows.Forms.AnchorStyles]$Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left),
         [string]$Description = "",
         [scriptblock]$OnClick = $null,
         [System.Windows.Forms.Control]$Parent = $null
@@ -642,11 +694,19 @@ function New-UltixButton {
     $btn.ForeColor = $ForeColor
     $btn.FlatStyle = "Flat"
     $btn.UseMnemonic = $false
+    if ($PSBoundParameters.ContainsKey("Anchor")) {
+        $btn.Anchor = $Anchor
+    }
 
     if ($null -ne $Font) {
+        if (-not [string]::IsNullOrWhiteSpace($Role)) {
+            $btn.AccessibleName = $Role
+        }
         $btn.Font = $Font
     } else {
-        if ($Parent -is [System.Windows.Forms.Form]) {
+        if (-not [string]::IsNullOrWhiteSpace($Role)) {
+            $btn.AccessibleName = $Role
+        } elseif ($Parent -is [System.Windows.Forms.Form]) {
             if ($Height -le 30) {
                 $btn.AccessibleName = "ToolbarButton"
             } else {
@@ -660,11 +720,13 @@ function New-UltixButton {
             $btn.AccessibleName = "MainButton"
         }
         $btn.Font = Get-UltixFittedFont -Control $btn -Role $btn.AccessibleName
-        $btn.Add_TextChanged({
-            if (-not [string]::IsNullOrWhiteSpace($this.AccessibleName)) {
-                $this.Font = Get-UltixFittedFont -Control $this -Role $this.AccessibleName
-            }
-        })
+        if ($btn.AccessibleName -ne "FooterButton") {
+            $btn.Add_TextChanged({
+                if (-not [string]::IsNullOrWhiteSpace($this.AccessibleName)) {
+                    $this.Font = Get-UltixFittedFont -Control $this -Role $this.AccessibleName
+                }
+            })
+        }
     }
 
     if (-not [string]::IsNullOrWhiteSpace($Description)) {
@@ -704,8 +766,185 @@ function New-UltixActionRow {
 }
 
 # ------------------------------------------
-# 3. INTERACTIVE MODALS (ACTION MODAL & SORTABLE GRID MODAL)
+# 3. INTERACTIVE MODALS (FACTORIES, SORTER, ACTION MODAL & SORTABLE GRID MODAL)
 # ------------------------------------------
+function Test-UltixItemOptIn {
+    param([AllowNull()][object]$Item)
+
+    if ($null -eq $Item) { return $false }
+    if ($Item.PSObject.Properties.Match("OptIn").Count -gt 0 -and [bool]$Item.OptIn) {
+        return $true
+    }
+    if ($Item.PSObject.Properties.Match("ActionData").Count -gt 0 -and $null -ne $Item.ActionData) {
+        if ($Item.ActionData -is [hashtable] -and $Item.ActionData.ContainsKey("OptIn") -and [bool]$Item.ActionData["OptIn"]) {
+            return $true
+        }
+        if ($Item.ActionData.PSObject.Properties.Match("OptIn").Count -gt 0 -and [bool]$Item.ActionData.OptIn) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Register-UltixListViewSorter {
+    param(
+        [Parameter(Mandatory=$true)][System.Windows.Forms.ListView]$ListView,
+        [scriptblock]$AfterSort = $null
+    )
+
+    $sorter = New-Object WinUltix.ListViewColumnSorter
+    $ListView.ListViewItemSorter = $sorter
+
+    $lvRef    = $ListView
+    $postSort = $AfterSort
+    $lvRef.Add_ColumnClick({
+        param($src, $e)
+        $lvRef.BeginUpdate()
+        try {
+            if ($e.Column -eq $sorter.ColumnToSort) {
+                $sorter.OrderOfSort = if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Ascending) {
+                    [System.Windows.Forms.SortOrder]::Descending
+                } else {
+                    [System.Windows.Forms.SortOrder]::Ascending
+                }
+            } else {
+                $sorter.ColumnToSort = $e.Column
+                $sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
+            }
+            $lvRef.Sort()
+            if ($null -ne $postSort) {
+                & $postSort
+            }
+        } finally {
+            $lvRef.EndUpdate()
+        }
+    }.GetNewClosure())
+
+    return $sorter
+}
+
+function Show-UltixModalDialog {
+    param(
+        [Parameter(Mandatory=$true)][System.Windows.Forms.Form]$Form,
+        [System.Windows.Forms.IWin32Window]$Owner = $null
+    )
+
+    $targetOwner = if ($null -ne $Owner) { $Owner } else { $global:form }
+    $useOwner = (
+        $null -ne $targetOwner -and
+        (($targetOwner -isnot [System.Windows.Forms.Control]) -or (-not $targetOwner.IsDisposed -and -not $targetOwner.InvokeRequired))
+    )
+    if ($useOwner) {
+        return $Form.ShowDialog($targetOwner)
+    }
+    return $Form.ShowDialog()
+}
+
+function New-UltixModalDialog {
+    param(
+        [Parameter(Mandatory=$true)][string]$Title,
+        [int]$Width = 840,
+        [int]$Height = 695,
+        [int]$MinWidth = 0,
+        [int]$MinHeight = 0,
+        [ValidateSet("Sizable", "FixedDialog")][string]$BorderStyle = "Sizable",
+        [bool]$CloseOnEscape = $true,
+        [string]$EngineeringNote = "",
+        [string]$EngineeringNoteTitle = "ENGINEERING NOTE",
+        [ValidateSet("Top", "Bottom")][string]$EngineeringNotePosition = "Bottom",
+        [int]$EngineeringNoteHeight = 62,
+        [int]$EngineeringNoteY = -1
+    )
+
+    $modal = New-Object System.Windows.Forms.Form
+    $modal.Text = $Title
+    $modal.Size = New-Object System.Drawing.Size($Width, $Height)
+    if ($MinWidth -gt 0 -or $MinHeight -gt 0) {
+        $mw = if ($MinWidth -gt 0) { $MinWidth } else { $Width }
+        $mh = if ($MinHeight -gt 0) { $MinHeight } else { $Height }
+        $modal.MinimumSize = New-Object System.Drawing.Size($mw, $mh)
+    }
+    $modal.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $modal.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::$BorderStyle
+    if ($BorderStyle -eq "FixedDialog") {
+        $modal.MaximizeBox = $false
+        $modal.MinimizeBox = $false
+    }
+    $modal.KeyPreview = $true
+    $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
+    $modal.ForeColor = [System.Drawing.Color]::White
+    $modal.Font = Get-UltixFont -Role "ModalDesc"
+    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+    Enable-UltixDoubleBuffer -Control $modal
+
+    if ($CloseOnEscape) {
+        $modal.Add_KeyDown({
+            param($src, $e)
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and -not $e.Handled -and -not $e.SuppressKeyPress) {
+                if ($null -eq $src.CancelButton) {
+                    $e.SuppressKeyPress = $true
+                    $src.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+                    $src.Close()
+                }
+            }
+        })
+    }
+
+    $notePanel = $null
+    if (-not [string]::IsNullOrWhiteSpace($EngineeringNote)) {
+        $noteW = [math]::Max(200, $modal.ClientSize.Width - 30)
+        $noteH = [math]::Max(40, $EngineeringNoteHeight)
+        $noteY = if ($EngineeringNoteY -ge 0) {
+            $EngineeringNoteY
+        } elseif ($EngineeringNotePosition -eq "Top") {
+            10
+        } else {
+            [math]::Max(10, $modal.ClientSize.Height - $noteH - 12)
+        }
+
+        $notePanel = New-Object System.Windows.Forms.Panel
+        $notePanel.Location = New-Object System.Drawing.Point(15, $noteY)
+        $notePanel.Size = New-Object System.Drawing.Size($noteW, $noteH)
+        $notePanel.BackColor = [System.Drawing.Color]::FromArgb(255, 22, 24, 28)
+        $notePanel.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+        $notePanel.Anchor = if ($EngineeringNotePosition -eq "Top") { 'Top, Left, Right' } else { 'Bottom, Left, Right' }
+
+        $bodyTop = 6
+        if (-not [string]::IsNullOrWhiteSpace($EngineeringNoteTitle)) {
+            $lblNoteTitle = New-Object System.Windows.Forms.Label
+            $lblNoteTitle.Text = $EngineeringNoteTitle
+            $lblNoteTitle.UseMnemonic = $false
+            $lblNoteTitle.Location = New-Object System.Drawing.Point(8, 4)
+            $lblNoteTitle.Size = New-Object System.Drawing.Size(($noteW - 18), 20)
+            $lblNoteTitle.ForeColor = [System.Drawing.Color]::Gold
+            $lblNoteTitle.Font = Get-UltixFont -Role "ModalLabel"
+            $lblNoteTitle.Anchor = 'Top, Left, Right'
+            $notePanel.Controls.Add($lblNoteTitle)
+            $bodyTop = 24
+        }
+
+        $lblNoteBody = New-Object System.Windows.Forms.Label
+        $lblNoteBody.Text = $EngineeringNote
+        $lblNoteBody.UseMnemonic = $false
+        $lblNoteBody.Location = New-Object System.Drawing.Point(8, $bodyTop)
+        $lblNoteBody.Size = New-Object System.Drawing.Size(($noteW - 18), [math]::Max(16, $noteH - $bodyTop - 4))
+        $lblNoteBody.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 202, 212)
+        $lblNoteBody.Font = Get-UltixFont -Role "ModalNote"
+        $lblNoteBody.Anchor = 'Top, Bottom, Left, Right'
+        $notePanel.Controls.Add($lblNoteBody)
+
+        $modal.Controls.Add($notePanel)
+    }
+
+    Add-Member -InputObject $modal -MemberType NoteProperty -Name "UltixNotePanel" -Value $notePanel -Force
+    Add-Member -InputObject $modal -MemberType ScriptMethod -Name "ShowOwnedDialog" -Value {
+        param([System.Windows.Forms.IWin32Window]$Owner = $null)
+        return (Show-UltixModalDialog -Form $this -Owner $Owner)
+    } -Force
+
+    return $modal
+}
+
 function Show-ActionModal {
     param (
         [Parameter(Mandatory=$true)][string]$Title,
@@ -713,16 +952,7 @@ function Show-ActionModal {
         [Parameter(Mandatory=$true)][AllowEmptyCollection()][array]$AuditResults,
         [switch]$EnableRevert
     )
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title
-    $modal.Size = New-Object System.Drawing.Size(840, 695)
-    $modal.MinimumSize = New-Object System.Drawing.Size(840, 540)
-    $modal.StartPosition = "CenterParent"
-    $modal.FormBorderStyle = "Sizable"
-    $modal.KeyPreview = $true
-    $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-    $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+    $modal = New-UltixModalDialog -Title $Title -Width 840 -Height 695 -MinWidth 840 -MinHeight 540
 
     $lblDesc = New-Object System.Windows.Forms.Label
     $lblDesc.Text = $Description
@@ -734,12 +964,6 @@ function Show-ActionModal {
     $lblDesc.Anchor = 'Top, Left, Right'
 
     $hasValidItems = ($null -ne $AuditResults -and $AuditResults.Count -gt 0)
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fntSearchLbl = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-    $fntSearchTxt = New-Object System.Drawing.Font("Segoe UI", 10.0)
-    $fntCountLbl  = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
-    $fntDetailTxt = New-Object System.Drawing.Font("Consolas", 9.0)
-    $localFonts.AddRange([System.Drawing.Font[]]@($fntSearchLbl, $fntSearchTxt, $fntCountLbl, $fntDetailTxt))
 
     # Row 1: Filter Bar + Counter
     $lblSearch = New-Object System.Windows.Forms.Label
@@ -747,7 +971,7 @@ function Show-ActionModal {
     $lblSearch.UseMnemonic = $false
     $lblSearch.Location = New-Object System.Drawing.Point(15, 54)
     $lblSearch.Size = New-Object System.Drawing.Size(48, 22)
-    $lblSearch.Font = $fntSearchLbl
+    $lblSearch.Font = Get-UltixFont -Role "ModalLabel"
     $lblSearch.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
     $txtSearch = New-Object System.Windows.Forms.TextBox
@@ -756,7 +980,7 @@ function Show-ActionModal {
     $txtSearch.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
     $txtSearch.ForeColor = [System.Drawing.Color]::White
     $txtSearch.BorderStyle = "FixedSingle"
-    $txtSearch.Font = $fntSearchTxt
+    $txtSearch.Font = Get-UltixFont -Role "ModalInput"
     $txtSearch.Enabled = $hasValidItems
 
     $btnClearFilter = New-Object System.Windows.Forms.Button
@@ -773,7 +997,7 @@ function Show-ActionModal {
     $lblCount = New-Object System.Windows.Forms.Label
     $lblCount.Location = New-Object System.Drawing.Point(380, 54)
     $lblCount.Size = New-Object System.Drawing.Size(430, 22)
-    $lblCount.Font = $fntCountLbl
+    $lblCount.Font = Get-UltixFont -Role "ModalMonoBold"
     $lblCount.ForeColor = [System.Drawing.Color]::LightGray
     $lblCount.TextAlign = "MiddleRight"
     $lblCount.Anchor = 'Top, Right'
@@ -845,11 +1069,27 @@ function Show-ActionModal {
     $listView.Anchor = 'Top, Bottom, Left, Right'
     Enable-UltixDoubleBuffer -Control $listView
 
-    $sorter = New-Object WinUltix.ListViewColumnSorter
-    $listView.ListViewItemSorter = $sorter
+    $hasAnyOptIn = $false
+    if ($hasValidItems) {
+        foreach ($probeItem in $AuditResults) {
+            if (Test-UltixItemOptIn -Item $probeItem) {
+                $hasAnyOptIn = $true
+                break
+            }
+        }
+    }
+    $sampleStatusBadge = if ($hasAnyOptIn) { "[ OPTIMIZED | OPT ]" } else { "[ OPTIMIZED ]" }
+    $measuredStatusW   = [System.Windows.Forms.TextRenderer]::MeasureText(
+        $sampleStatusBadge,
+        $listView.Font,
+        [System.Drawing.Size]::new(1000, 100),
+        [System.Windows.Forms.TextFormatFlags]::SingleLine
+    ).Width + 34
+    $statusColW = [math]::Max(136, $measuredStatusW)
+    $targetColW = [math]::Max(260, 768 - $statusColW)
 
-    [void]$listView.Columns.Add("Status", 136)
-    [void]$listView.Columns.Add("Setting / Target", 632)
+    [void]$listView.Columns.Add("Status", $statusColW)
+    [void]$listView.Columns.Add("Setting / Target", $targetColW)
 
     $listView.Add_Resize({
         if ($listView.Columns.Count -ge 2) {
@@ -864,7 +1104,7 @@ function Show-ActionModal {
     $txtDetail.ForeColor = [System.Drawing.Color]::FromArgb(255, 185, 205, 225)
     $txtDetail.BorderStyle = "FixedSingle"
     $txtDetail.ReadOnly = $true
-    $txtDetail.Font = $fntDetailTxt
+    $txtDetail.Font = Get-UltixFont -Role "ModalMono"
     $txtDetail.Text = "Tip: Ctrl+F to filter, click column headers to sort, Ctrl+C to copy selected item."
     $txtDetail.Anchor = 'Bottom, Left, Right'
 
@@ -887,19 +1127,17 @@ function Show-ActionModal {
     if ($hasValidItems) {
         for ($i = 0; $i -lt $AuditResults.Count; $i++) {
             $item = $AuditResults[$i]
-            $isOptIn = (
-                ($item.PSObject.Properties.Match("OptIn").Count -gt 0 -and [bool]$item.OptIn) -or
-                ($null -ne $item.ActionData -and $item.ActionData -is [hashtable] -and $item.ActionData.OptIn -eq $true)
-            )
+            $isOptIn = Test-UltixItemOptIn -Item $item
             $statusKind = if ($item.IsDetected) {
-                if ($isOptIn) { "Optional" } else { "Detected" }
+                if ($isOptIn) { "DetectedOptIn" } else { "Detected" }
             } else {
-                "Optimized"
+                if ($isOptIn) { "OptimizedOptIn" } else { "Optimized" }
             }
             $statusText = switch ($statusKind) {
-                "Detected"  { "[ DETECTED ]" }
-                "Optional"  { "[ OPTIONAL ]" }
-                default     { "[ OPTIMIZED ]" }
+                "Detected"       { "[ DETECTED ]" }
+                "DetectedOptIn"  { "[ DETECTED | OPT ]" }
+                "OptimizedOptIn" { "[ OPTIMIZED | OPT ]" }
+                default          { "[ OPTIMIZED ]" }
             }
             $indexedData.Add([PSCustomObject]@{
                 RowId      = $i
@@ -923,7 +1161,7 @@ function Show-ActionModal {
             $it = $listView.Items[$r]
             if ($null -eq $it.Tag) { continue }
             $entry = $indexedData[[int]$it.Tag]
-            $rowBg = if ($entry.StatusKind -eq "Optional") {
+            $rowBg = if ($entry.StatusKind -eq "DetectedOptIn") {
                 $bgOpt
             } elseif (($r % 2) -eq 0) {
                 $bgEven
@@ -934,6 +1172,8 @@ function Show-ActionModal {
             foreach ($sub in $it.SubItems) { $sub.BackColor = $rowBg }
         }
     }.GetNewClosure())
+
+    $sorter = Register-UltixListViewSorter -ListView $listView -AfterSort $applyRowShading
 
     $populateList = ({
         param([string]$FilterText = "")
@@ -972,7 +1212,7 @@ function Show-ActionModal {
             $lvItem.ToolTipText = "$($entry.StatusText) $($entry.Label)"
             $lvItem.Checked = $checkedIds.Contains($entry.RowId)
 
-            $rowBg = if ($entry.StatusKind -eq "Optional") {
+            $rowBg = if ($entry.StatusKind -eq "DetectedOptIn") {
                 $bgOpt
             } elseif (($visIdx % 2) -eq 0) {
                 $bgEven
@@ -983,9 +1223,9 @@ function Show-ActionModal {
             $lvItem.BackColor   = $rowBg
             $subLabel.BackColor = $rowBg
             switch ($entry.StatusKind) {
-                "Detected"  { $lvItem.ForeColor = $fgBadgeDet; $subLabel.ForeColor = $fgTextDet }
-                "Optional"  { $lvItem.ForeColor = $fgBadgeOpt; $subLabel.ForeColor = $fgTextOpt }
-                default     { $lvItem.ForeColor = $fgBadgeOk;  $subLabel.ForeColor = $fgTextOk  }
+                "Detected"       { $lvItem.ForeColor = $fgBadgeDet; $subLabel.ForeColor = $fgTextDet }
+                "DetectedOptIn"  { $lvItem.ForeColor = $fgBadgeOpt; $subLabel.ForeColor = $fgTextOpt }
+                default          { $lvItem.ForeColor = $fgBadgeOk;  $subLabel.ForeColor = $fgTextOk  }
             }
 
             [void]$listView.Items.Add($lvItem)
@@ -1018,24 +1258,6 @@ function Show-ActionModal {
             $entry = $indexedData[[int]$listView.SelectedItems[0].Tag]
             $txtDetail.Text = "$($entry.StatusText) $($entry.Label)"
         }
-    }.GetNewClosure())
-
-    $listView.Add_ColumnClick({
-        param($src, $e)
-        $listView.BeginUpdate()
-        if ($e.Column -eq $sorter.ColumnToSort) {
-            $sorter.OrderOfSort = if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Ascending) {
-                [System.Windows.Forms.SortOrder]::Descending
-            } else {
-                [System.Windows.Forms.SortOrder]::Ascending
-            }
-        } else {
-            $sorter.ColumnToSort = $e.Column
-            $sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
-        }
-        $listView.Sort()
-        & $applyRowShading
-        $listView.EndUpdate()
     }.GetNewClosure())
 
     $txtSearch.Add_TextChanged({ & $populateList $txtSearch.Text }.GetNewClosure())
@@ -1099,7 +1321,8 @@ function Show-ActionModal {
             foreach ($lvItem in $listView.Items) {
                 if ($null -eq $lvItem.Tag) { continue }
                 $rowId = [int]$lvItem.Tag
-                $isOpt = ($indexedData[$rowId].StatusKind -eq "Optimized")
+                $sk    = $indexedData[$rowId].StatusKind
+                $isOpt = ($sk -eq "Optimized" -or $sk -eq "OptimizedOptIn")
                 $lvItem.Checked = $isOpt
                 if ($isOpt) { [void]$checkedIds.Add($rowId) }
             }
@@ -1203,8 +1426,7 @@ function Show-ActionModal {
     $modal.CancelButton = $btnCancel
 
     try {
-        $useOwner = ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired)
-        $result   = if ($useOwner) { $modal.ShowDialog($global:form) } else { $modal.ShowDialog() }
+        $result = Show-UltixModalDialog -Form $modal
         if ($hasValidItems -and ($result -eq "OK" -or $result -eq "Yes")) {
             $selectedItems = [System.Collections.Generic.List[object]]::new()
             foreach ($entry in $indexedData) {
@@ -1222,9 +1444,6 @@ function Show-ActionModal {
         return $null
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) {
-            if ($null -ne $f) { $f.Dispose() }
-        }
     }
 }
 
@@ -1239,16 +1458,7 @@ function Show-UltixGridModal {
         [switch]$SecondaryAlwaysEnabled
     )
 
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title
-    $modal.Size = New-Object System.Drawing.Size(980, 715)
-    $modal.MinimumSize = New-Object System.Drawing.Size(980, 590)
-    $modal.StartPosition = "CenterParent"
-    $modal.FormBorderStyle = "Sizable"
-    $modal.KeyPreview = $true
-    $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-    $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+    $modal = New-UltixModalDialog -Title $Title -Width 980 -Height 715 -MinWidth 980 -MinHeight 590
 
     $lblDesc = New-Object System.Windows.Forms.Label
     $lblDesc.Text = $Description
@@ -1259,18 +1469,12 @@ function Show-UltixGridModal {
     $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
     $lblDesc.Anchor = 'Top, Left, Right'
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fntSearchLbl = New-Object System.Drawing.Font("Segoe UI", 10.0, [System.Drawing.FontStyle]::Bold)
-    $fntSearchTxt = New-Object System.Drawing.Font("Segoe UI", 10.5)
-    $fntCountLbl  = New-Object System.Drawing.Font("Consolas", 10.0, [System.Drawing.FontStyle]::Bold)
-    $fntDetailTxt = New-Object System.Drawing.Font("Consolas", 8.75)
-    $localFonts.AddRange([System.Drawing.Font[]]@($fntSearchLbl, $fntSearchTxt, $fntCountLbl, $fntDetailTxt))
-
     $lblSearch = New-Object System.Windows.Forms.Label
     $lblSearch.Text = "Filter:"
+    $lblSearch.UseMnemonic = $false
     $lblSearch.Location = New-Object System.Drawing.Point(15, 55)
     $lblSearch.Size = New-Object System.Drawing.Size(52, 22)
-    $lblSearch.Font = $fntSearchLbl
+    $lblSearch.Font = Get-UltixFont -Role "ModalLabel"
     $lblSearch.ForeColor = [System.Drawing.Color]::LightSkyBlue
 
     $txtSearch = New-Object System.Windows.Forms.TextBox
@@ -1279,7 +1483,7 @@ function Show-UltixGridModal {
     $txtSearch.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
     $txtSearch.ForeColor = [System.Drawing.Color]::White
     $txtSearch.BorderStyle = "FixedSingle"
-    $txtSearch.Font = $fntSearchTxt
+    $txtSearch.Font = Get-UltixFont -Role "ModalInput"
 
     $btnSelVis = New-Object System.Windows.Forms.Button
     $btnSelVis.Text = "Select Visible"
@@ -1304,7 +1508,7 @@ function Show-UltixGridModal {
     $lblCount = New-Object System.Windows.Forms.Label
     $lblCount.Location = New-Object System.Drawing.Point(605, 55)
     $lblCount.Size = New-Object System.Drawing.Size(340, 22)
-    $lblCount.Font = $fntCountLbl
+    $lblCount.Font = Get-UltixFont -Role "ModalMonoBold"
     $lblCount.ForeColor = [System.Drawing.Color]::LightGray
     $lblCount.TextAlign = "MiddleRight"
     $lblCount.Anchor = 'Top, Right'
@@ -1324,9 +1528,6 @@ function Show-UltixGridModal {
     $listView.Anchor = 'Top, Bottom, Left, Right'
 
     Enable-UltixDoubleBuffer -Control $listView
-
-    $sorter = New-Object WinUltix.ListViewColumnSorter
-    $listView.ListViewItemSorter = $sorter
 
     $totalColWidth = 0
     for ($cIdx = 0; $cIdx -lt $Columns.Count; $cIdx++) {
@@ -1380,6 +1581,8 @@ function Show-UltixGridModal {
             }
         }
     }.GetNewClosure())
+
+    $sorter = Register-UltixListViewSorter -ListView $listView -AfterSort $applyRowShading
 
     $populateList = ({
         param([string]$FilterText = "")
@@ -1480,24 +1683,6 @@ function Show-UltixGridModal {
         & $updateCounter
     }.GetNewClosure())
 
-    $listView.Add_ColumnClick({
-        param($src, $e)
-        $listView.BeginUpdate()
-        if ($e.Column -eq $sorter.ColumnToSort) {
-            if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Ascending) {
-                $sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Descending
-            } else {
-                $sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
-            }
-        } else {
-            $sorter.ColumnToSort = $e.Column
-            $sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
-        }
-        $listView.Sort()
-        & $applyRowShading
-        $listView.EndUpdate()
-    }.GetNewClosure())
-
     $txtSearch.Add_TextChanged({
         & $populateList $txtSearch.Text
     }.GetNewClosure())
@@ -1544,7 +1729,7 @@ function Show-UltixGridModal {
     $txtRowDetail.ReadOnly = $true
     $txtRowDetail.WordWrap = $true
     $txtRowDetail.ScrollBars = "Vertical"
-    $txtRowDetail.Font = $fntDetailTxt
+    $txtRowDetail.Font = Get-UltixFont -Role "ModalMono"
     $txtRowDetail.Text = "Click any row to inspect full untruncated values. Use Ctrl+C (or Right-Click) to copy, Ctrl+F to filter."
     $txtRowDetail.Anchor = 'Bottom, Left, Right'
 
@@ -1720,8 +1905,7 @@ function Show-UltixGridModal {
     $modal.CancelButton = $btnCancel
 
     try {
-        $useOwner = ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired)
-        $dlgRes   = if ($useOwner) { $modal.ShowDialog($global:form) } else { $modal.ShowDialog() }
+        $dlgRes = Show-UltixModalDialog -Form $modal
         if ($dlgRes -eq [System.Windows.Forms.DialogResult]::Yes -and $SecondaryAlwaysEnabled.IsPresent) {
             $selectedList = [System.Collections.Generic.List[object]]::new()
             foreach ($entry in $indexedData) {
@@ -1751,8 +1935,102 @@ function Show-UltixGridModal {
     } finally {
         $ctxMenu.Dispose()
         $modal.Dispose()
-        foreach ($f in $localFonts) {
-            if ($null -ne $f) { $f.Dispose() }
-        }
     }
+}
+
+# ------------------------------------------
+# 4. INTERACTIVE AUDIT FLOW DISPATCHER
+# ------------------------------------------
+function Invoke-UltixAuditFlow {
+    param(
+        [Parameter(Mandatory=$true)][string]$ScannerFunction,
+        [array]$ScannerArguments = @(),
+        [Parameter(Mandatory=$true)][string]$AuditLabel,
+        [string]$ModalTitle = "",
+        [string]$ModalDescription = "",
+        [string]$ExecutorFunction = "",
+        [hashtable]$ExecutorExtraParams = @{},
+        [scriptblock]$PostExecuteScript = $null,
+        [System.Windows.Forms.Control[]]$ControlsToDisable = @(),
+        [switch]$AuditOnly,
+        [switch]$EnableRevert,
+        [switch]$SkipModalIfClean,
+        [string]$AuditPrefix = "Detected"
+    )
+
+    if ($AuditOnly) {
+        Write-GUI "--- AUDIT: $AuditLabel (Background Thread) ---"
+    } else {
+        Write-GUI " -> Scanning $AuditLabel (Background Thread)..."
+    }
+    Update-Progress 5
+
+    $sb          = (Get-Command -Name $ScannerFunction).ScriptBlock
+    $isAuditOnly = $AuditOnly.IsPresent
+    $skipClean   = $SkipModalIfClean.IsPresent
+    $useRevert   = $EnableRevert.IsPresent
+
+    Invoke-AsyncTask -ScriptBlock $sb -Arguments $ScannerArguments -ControlsToDisable $ControlsToDisable -OnComplete ({
+        param($output)
+        Update-Progress 0
+        [array]$auditData = @($output | Where-Object { $null -ne $_ })
+        $detected = @($auditData | Where-Object { $_.IsDetected })
+
+        if ($isAuditOnly) {
+            if ($detected.Count -gt 0) {
+                $recCount = 0
+                $optCount = 0
+                foreach ($d in $detected) {
+                    $isOpt = Test-UltixItemOptIn -Item $d
+                    if ($isOpt) {
+                        $optCount++
+                        Write-GUI "  [*] Optional (${AuditPrefix}): $($d.UIDisplayName)"
+                    } else {
+                        $recCount++
+                        Write-GUI "  [!] ${AuditPrefix}: $($d.UIDisplayName)"
+                    }
+                }
+                if ($optCount -gt 0) {
+                    Write-GUI "-> STATUS: $recCount recommended, $optCount optional item(s) flagged.`n"
+                } else {
+                    Write-GUI "-> STATUS: $($detected.Count) item(s) flagged.`n"
+                }
+            } else {
+                Write-GUI "  [OK] Optimized / Clean.`n"
+            }
+            return
+        }
+
+        if ($skipClean -and $detected.Count -eq 0) {
+            Write-GUI "  [OK] System is completely clean. Nothing to process.`n"
+            return
+        }
+
+        $modalRes = Show-ActionModal -Title $ModalTitle -Description $ModalDescription -AuditResults $auditData -EnableRevert:$useRevert
+        if ($null -ne $modalRes -and $null -ne $modalRes.Items -and $modalRes.Items.Count -gt 0) {
+            if (-not [string]::IsNullOrWhiteSpace($ExecutorFunction)) {
+                $execCmd = Get-Command -Name $ExecutorFunction -ErrorAction SilentlyContinue
+                if ($null -ne $execCmd) {
+                    $invokeParams = @{ SelectedItems = $modalRes.Items }
+                    if ($execCmd.Parameters.ContainsKey("Operation")) {
+                        $invokeParams["Operation"] = $modalRes.Action
+                    }
+                    if ($execCmd.Parameters.ContainsKey("ControlsToDisable")) {
+                        $invokeParams["ControlsToDisable"] = $ControlsToDisable
+                    }
+                    foreach ($kvp in $ExecutorExtraParams.GetEnumerator()) {
+                        $invokeParams[$kvp.Key] = $kvp.Value
+                    }
+                    & $ExecutorFunction @invokeParams
+                } else {
+                    Write-GUI "  [ERROR] Executor function '$ExecutorFunction' was not found. Selected action ($($modalRes.Action)) could not be dispatched.`n"
+                }
+            }
+            if ($null -ne $PostExecuteScript) {
+                & $PostExecuteScript $modalRes.Items $modalRes.Action
+            }
+        } else {
+            Write-GUI " -> Operation cancelled.`n"
+        }
+    }.GetNewClosure())
 }

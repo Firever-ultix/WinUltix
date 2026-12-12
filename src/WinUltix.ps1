@@ -1,19 +1,34 @@
-﻿# ==========================================
+# ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # MODULAR MAIN LAUNCHER
 # ==========================================
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
+$ps51Exe   = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$isDesktop = ($PSVersionTable.PSEdition -eq 'Desktop' -or $PSVersionTable.PSVersion.Major -le 5)
+$isAdmin   = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+if (-not $isDesktop -or -not $isAdmin) {
     if (-not [string]::IsNullOrWhiteSpace($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
-        Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+        $spArgs = @{
+            FilePath     = $ps51Exe
+            ArgumentList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File `"$PSCommandPath`""
+        }
+        if (-not $isAdmin) {
+            $spArgs.Verb = "RunAs"
+        }
+        if (-not $isDesktop) {
+            Write-Warning "WinUltix targets Windows PowerShell 5.1 (.NET Framework 4.x). Relaunching in Windows PowerShell 5.1..."
+        }
+        Start-Process @spArgs
+    } elseif (-not $isDesktop) {
+        Write-Warning "WinUltix requires Windows PowerShell 5.1 (powershell.exe), not PowerShell 7 (pwsh)."
     } else {
-        Write-Warning "WinUltix requires Administrator privileges. Please launch PowerShell / Terminal as Administrator."
+        Write-Warning "WinUltix requires Administrator privileges. Please launch Windows PowerShell as Administrator."
     }
     return
 }
 
-$Global:AppVersion = "v3.33"
+$Global:AppVersion = "v3.45"
 
 # ------------------------------------------
 # 1. MODULE LOADING (ARCHITECTURE MANIFESTS)
@@ -21,10 +36,10 @@ $Global:AppVersion = "v3.33"
 $ScriptDir = Split-Path $script:MyInvocation.MyCommand.Path
 $ModulesDir = Join-Path $ScriptDir "Modules"
 
-# Snapshot built-in PowerShell session functions before loading WinUltix modules
-$baselineFunctions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+# Snapshot existing session Function -> ScriptBlock references before loading WinUltix modules
+$baselineFunctions = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($fn in (Get-ChildItem -Path Function:\)) {
-    [void]$baselineFunctions.Add($fn.Name)
+    $baselineFunctions[$fn.Name] = $fn.ScriptBlock
 }
 
 # Core_Runtime: Single-pass C# P/Invoke runtime (DWM, DPI, Shell, SCM Privileges, COM AppActivator, SMBIOS, CPU Topology, NtDll Timer/DPC, Kernel ETW, CfgMgr32 PnpTree, USB IOCTL, Dark WinForms controls & STA ExpertConsole) + icon/DWM helpers.
@@ -35,9 +50,6 @@ foreach ($fn in (Get-ChildItem -Path Function:\)) {
 
 # Core_UI: Main diagnostic log, live hardware banner, tab hints, reboot tracker, 4-color palette, live font scaling engine, button factories, and searchable Action/Grid modals.
 . (Join-Path $ModulesDir "Core_UI.ps1")
-
-# Core_Profiles: Asynchronous JSON profile snapshotter (export, 2-pane Zero-Black-Boxes category preview modal, and selective isolated importer).
-. (Join-Path $ModulesDir "Core_Profiles.ps1")
 
 # Z1_Cleanup: Deep disk & orphan hygiene (WU/CBS cache, Temp/Dumps, 3rd-party/GPU shader caches, Event Logs, DriverStore OEM INF Sweeper, Windows Installer MSI/MSP Sweeper, Surgical Registry Orphan Sweeper, Ghost Services, and NTFS Recycle Bin).
 . (Join-Path $ModulesDir "Z1_Cleanup.ps1")
@@ -60,22 +72,26 @@ foreach ($fn in (Get-ChildItem -Path Function:\)) {
 # Z7A_PreFlight: Standalone Pre-Flight Game Mode generator (PerMonitorV2 DPI-aware desktop shortcut & PowerShell toggle for Affinity Lasso + Max CPPC with SYSTEM Dead Man's Switch).
 . (Join-Path $ModulesDir "Z7A_PreFlight.ps1")
 
+# Z7D_UsbClassifier: Shared USB/HID device role & friendly-name resolver used by Z7B_Diagnostics (USB XHCI Topology Map) and Z7C_BusNetwork (MSI Modal Endpoint Inspector).
+. (Join-Path $ModulesDir "Z7D_UsbClassifier.ps1")
+
 # Z7B_Diagnostics: Read-Only hardware diagnostics (USB XHCI Root-Hub Topology & Contention Mapper, WHEA OC Error Decoder, and 1Hz Live Kernel Interrupt/DPC Monitor).
 . (Join-Path $ModulesDir "Z7B_Diagnostics.ps1")
 
 # Z7C_BusNetwork: PCI MSI & Core 0 IRQ Affinity Enforcer with live Kernel ETW .sys DPC profiling, PCI endpoint inspector, and NDIS/TCP low-latency network tuner.
 . (Join-Path $ModulesDir "Z7C_BusNetwork.ps1")
 
-# Z7D_UsbClassifier: Shared USB/HID device role & friendly-name resolver used by Z7B_Diagnostics (USB XHCI Topology Map) and Z7C_BusNetwork (MSI Modal Endpoint Inspector).
-. (Join-Path $ModulesDir "Z7D_UsbClassifier.ps1")
-
 # Z7_Hardware: CPU, timer & storage tuners (Topology-Aware Affinity Lasso, CPPC Unhider + Dead Man's Switch, Quantum Scheduler Matrix, 0.5ms TSC Timer, NVMe/PCIe ASPM & MMAgent locks, JSON Snapshotter, and Hardware Tab UI).
 . (Join-Path $ModulesDir "Z7_Hardware.ps1")
 
-# Promote only WinUltix toolkit functions to Global scope and register them for Runspace hydration
+# Core_Profiles: Asynchronous JSON profile snapshotter (export, 2-pane Zero-Black-Boxes category preview modal, and selective isolated importer).
+. (Join-Path $ModulesDir "Core_Profiles.ps1")
+
+# Promote only functions defined/redefined by WinUltix modules to Global scope and register them for Runspace hydration
 $Global:UltixToolkitFunctions = [System.Collections.Generic.List[string]]::new()
 foreach ($fn in (Get-ChildItem -Path Function:\)) {
-    if (-not $baselineFunctions.Contains($fn.Name)) {
+    $isToolkitFn = (-not $baselineFunctions.ContainsKey($fn.Name)) -or (-not [object]::ReferenceEquals($baselineFunctions[$fn.Name], $fn.ScriptBlock))
+    if ($isToolkitFn) {
         $Global:UltixToolkitFunctions.Add($fn.Name)
         Set-Item -Path "Function:\global:$($fn.Name)" -Value $fn.ScriptBlock -Force -ErrorAction SilentlyContinue
     }
@@ -88,7 +104,7 @@ foreach ($fn in (Get-ChildItem -Path Function:\)) {
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $global:form = New-Object System.Windows.Forms.Form
-$global:form.Text = "WinUltix - Ultimate System Toolkit $AppVersion"
+$global:form.Text = "WinUltix - Ultimate System Toolkit $Global:AppVersion"
 $global:form.Size = New-Object System.Drawing.Size(1280, 800)
 $global:form.MinimumSize = New-Object System.Drawing.Size(1280, 750)
 $global:form.StartPosition = "CenterScreen"
@@ -153,125 +169,74 @@ Restore-Log
 # ------------------------------------------
 # 4. GLOBAL FOOTER BUTTONS
 # ------------------------------------------
-$footerFont = Get-UltixFont -Role "FooterButton"
-
-$global:btnExpertConsole = New-Object System.Windows.Forms.Button
-$global:btnExpertConsole.Text = "[ Expert: OFF ]"
-$global:btnExpertConsole.UseMnemonic = $false
-$global:btnExpertConsole.Location = New-Object System.Drawing.Point(708, 724)
-$global:btnExpertConsole.Size = New-Object System.Drawing.Size(138, 28)
-$global:btnExpertConsole.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$global:btnExpertConsole.ForeColor = [System.Drawing.Color]::LightGray
-$global:btnExpertConsole.FlatStyle = "Flat"
-$global:btnExpertConsole.Anchor = 'Bottom, Right'
-$global:btnExpertConsole.AccessibleName = "FooterButton"
-$global:btnExpertConsole.Font = Get-UltixFittedFont -Control $global:btnExpertConsole -Role "FooterButton"
+$script:UltixExpertIconSet = $false
+$global:btnExpertConsole = New-UltixButton -Parent $global:form -X 708 -Y 724 -Width 138 -Height 28 -RGB @(45, 45, 48) `
+    -ForeColor ([System.Drawing.Color]::LightGray) -Anchor 'Bottom, Right' -Role "FooterButton" `
+    -Text "[ Expert: OFF ]" `
+    -Description "Toggles the dedicated live Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." `
+    -OnClick {
+        if (-not $script:UltixExpertIconSet) {
+            Initialize-WinUltixIcon
+            if ($null -ne $global:UltixAppIcon) {
+                [WinUltix.ExpertConsole]::SetIcon($global:UltixAppIcon)
+                $script:UltixExpertIconSet = $true
+            }
+        }
+        $isNowOpen = [WinUltix.ExpertConsole]::Toggle()
+        if ($isNowOpen) {
+            Write-UltixExpertCommand -CommandText "Expert Command & Output Stream attached (PID: $PID | Dedicated STA Console Active)" -Module "SYSTEM"
+            Write-UltixExpertResult -OutputText "[TIP] Closing [X] safely hides this window. Use toolbar for Clear, Copy All, Auto-Scroll, or On Top." -ExitCode 0 -Module "SYSTEM"
+        }
+    }
 [WinUltix.ExpertConsole]::BindHostButton($global:btnExpertConsole)
 
-$global:btnExpertConsole.Add_MouseEnter({ Show-Description "Toggles the dedicated live Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." })
-$global:btnExpertConsole.Add_MouseLeave({ Restore-Log })
-$global:btnExpertConsole.Add_Click({
-    Initialize-WinUltixIcon
-    if ($null -ne $global:UltixAppIcon) {
-        [WinUltix.ExpertConsole]::SetIcon($global:UltixAppIcon)
-    }
-    $isNowOpen = [WinUltix.ExpertConsole]::Toggle()
-    if ($isNowOpen) {
-        Write-UltixExpertCommand -CommandText "Expert Command & Output Stream attached (PID: $PID | Dedicated STA Console Active)" -Module "SYSTEM"
-        Write-UltixExpertResult -OutputText "[TIP] Closing [X] safely hides this window. Use toolbar for Clear, Copy All, Auto-Scroll, or On Top." -ExitCode 0 -Module "SYSTEM"
-    }
-})
-
-$global:btnFontDec = New-Object System.Windows.Forms.Button
-$global:btnFontDec.Text = "A-"
-$global:btnFontDec.UseMnemonic = $false
-$global:btnFontDec.Location = New-Object System.Drawing.Point(856, 724)
-$global:btnFontDec.Size = New-Object System.Drawing.Size(42, 28)
-$global:btnFontDec.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$global:btnFontDec.ForeColor = [System.Drawing.Color]::LightSkyBlue
-$global:btnFontDec.FlatStyle = "Flat"
-$global:btnFontDec.Anchor = 'Bottom, Right'
-$global:btnFontDec.Font = $footerFont
+$global:btnFontDec = New-UltixButton -Parent $global:form -X 856 -Y 724 -Width 42 -Height 28 -RGB @(45, 45, 48) `
+    -ForeColor ([System.Drawing.Color]::LightSkyBlue) -Anchor 'Bottom, Right' -Role "FooterButton" `
+    -Text "A-" `
+    -Description "Decreases UI & modal button font size by 0.5 pt (Lower safety limit: -1.0 pt)." `
+    -OnClick { Set-UltixFontScale -Delta -0.5 }
 $global:btnFontDec.Enabled = ($global:UltixTypography.ScaleOffset -gt -1.0)
-$global:btnFontDec.Add_MouseEnter({ Show-Description "Decreases UI & modal button font size by 0.5 pt (Lower safety limit: -1.0 pt)." })
-$global:btnFontDec.Add_MouseLeave({ Restore-Log })
-$global:btnFontDec.Add_Click({ Set-UltixFontScale -Delta -0.5 })
 
-$global:btnFontInc = New-Object System.Windows.Forms.Button
-$global:btnFontInc.Text = "A+"
-$global:btnFontInc.UseMnemonic = $false
-$global:btnFontInc.Location = New-Object System.Drawing.Point(904, 724)
-$global:btnFontInc.Size = New-Object System.Drawing.Size(42, 28)
-$global:btnFontInc.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$global:btnFontInc.ForeColor = [System.Drawing.Color]::LightSkyBlue
-$global:btnFontInc.FlatStyle = "Flat"
-$global:btnFontInc.Anchor = 'Bottom, Right'
-$global:btnFontInc.Font = $footerFont
+$global:btnFontInc = New-UltixButton -Parent $global:form -X 904 -Y 724 -Width 42 -Height 28 -RGB @(45, 45, 48) `
+    -ForeColor ([System.Drawing.Color]::LightSkyBlue) -Anchor 'Bottom, Right' -Role "FooterButton" `
+    -Text "A+" `
+    -Description "Increases UI & modal button font size by 0.5 pt (Upper safety limit: +1.5 pt)." `
+    -OnClick { Set-UltixFontScale -Delta 0.5 }
 $global:btnFontInc.Enabled = ($global:UltixTypography.ScaleOffset -lt 1.5)
-$global:btnFontInc.Add_MouseEnter({ Show-Description "Increases UI & modal button font size by 0.5 pt (Upper safety limit: +1.5 pt)." })
-$global:btnFontInc.Add_MouseLeave({ Restore-Log })
-$global:btnFontInc.Add_Click({ Set-UltixFontScale -Delta 0.5 })
 
-$btnExportLog = New-Object System.Windows.Forms.Button
-$btnExportLog.Text = "Export Log to Desktop"
-$btnExportLog.UseMnemonic = $false
-$btnExportLog.Location = New-Object System.Drawing.Point(956, 724)
-$btnExportLog.Size = New-Object System.Drawing.Size(164, 28)
-$btnExportLog.BackColor = [System.Drawing.Color]::FromArgb(255, 55, 58, 64)
-$btnExportLog.ForeColor = [System.Drawing.Color]::White
-$btnExportLog.FlatStyle = "Flat"
-$btnExportLog.Anchor = 'Bottom, Right'
-$btnExportLog.AccessibleName = "FooterButton"
-$btnExportLog.Font = Get-UltixFittedFont -Control $btnExportLog -Role "FooterButton"
-$btnExportLog.Add_MouseEnter({ Show-Description "Exports the current main diagnostic log to a UTF-8 timestamped .txt file on your Desktop." })
-$btnExportLog.Add_MouseLeave({ Restore-Log })
-$btnExportLog.Add_Click({
-    if ($global:infoBox.Text.Length -gt 0) { 
-        try {
-            $desktop = [Environment]::GetFolderPath("Desktop")
-            $logPath = Join-Path $desktop "WinUltix_Log_$(Get-Date -Format 'yyyyMMdd_HHmmss').txt"
-            [System.IO.File]::WriteAllText($logPath, $global:infoBox.Text, [System.Text.UTF8Encoding]::new($false))
-            Write-GUI "-> Log successfully exported to: $logPath" 
-        } catch {
-            Write-GUI "  [ERROR] Failed to export log: $($_.Exception.Message)"
+$btnExportLog = New-UltixButton -Parent $global:form -X 956 -Y 724 -Width 164 -Height 28 -RGB @(55, 58, 64) `
+    -Anchor 'Bottom, Right' -Role "FooterButton" `
+    -Text "Export Log to Desktop" `
+    -Description "Exports the current main diagnostic log to a UTF-8 timestamped .txt file on your Desktop." `
+    -OnClick {
+        if ($global:infoBox.Text.Length -gt 0) {
+            try {
+                $desktop = [Environment]::GetFolderPath("Desktop")
+                $logPath = Join-Path $desktop "WinUltix_Log_$(Get-Date -Format 'yyyyMMdd_HHmmss').txt"
+                [System.IO.File]::WriteAllText($logPath, $global:infoBox.Text, [System.Text.UTF8Encoding]::new($false))
+                Write-GUI "-> Log successfully exported to: $logPath"
+            } catch {
+                Write-GUI "  [ERROR] Failed to export log: $($_.Exception.Message)"
+            }
+        } else {
+            [System.Windows.Forms.MessageBox]::Show("Log is empty.", "Export Failed")
         }
-    } else { 
-        [System.Windows.Forms.MessageBox]::Show("Log is empty.", "Export Failed") 
-    } 
-})
+    }
 
-$btnClearLog = New-Object System.Windows.Forms.Button
-$btnClearLog.Text = "[ Clear Log ]"
-$btnClearLog.UseMnemonic = $false
-$btnClearLog.Location = New-Object System.Drawing.Point(1130, 724)
-$btnClearLog.Size = New-Object System.Drawing.Size(110, 28)
-$btnClearLog.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$btnClearLog.ForeColor = [System.Drawing.Color]::LightGray
-$btnClearLog.FlatStyle = "Flat"
-$btnClearLog.Anchor = 'Bottom, Right'
-$btnClearLog.AccessibleName = "FooterButton"
-$btnClearLog.Font = Get-UltixFittedFont -Control $btnClearLog -Role "FooterButton"
-$btnClearLog.Add_MouseEnter({ Show-Description "Clears the main log output and reprints the live hardware & OS system banner." })
-$btnClearLog.Add_MouseLeave({ Restore-Log })
-$btnClearLog.Add_Click({
-    $global:infoBox.Clear()
-    Write-UltixSystemBanner -StatusMessage "Ready for deployment."
-})
+$btnClearLog = New-UltixButton -Parent $global:form -X 1130 -Y 724 -Width 110 -Height 28 -RGB @(45, 45, 48) `
+    -ForeColor ([System.Drawing.Color]::LightGray) -Anchor 'Bottom, Right' -Role "FooterButton" `
+    -Text "[ Clear Log ]" `
+    -Description "Clears the main log output and reprints the live hardware & OS system banner." `
+    -OnClick {
+        $global:infoBox.Clear()
+        Write-UltixSystemBanner -StatusMessage "Ready for deployment."
+    }
 
-$btnCredits = New-Object System.Windows.Forms.Button
-$btnCredits.Text = "[ About / GitHub ]"
-$btnCredits.UseMnemonic = $false
-$btnCredits.Location = New-Object System.Drawing.Point(10, 724)
-$btnCredits.Size = New-Object System.Drawing.Size(130, 28)
-$btnCredits.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$btnCredits.ForeColor = [System.Drawing.Color]::LightGray
-$btnCredits.FlatStyle = "Flat"
-$btnCredits.Anchor = 'Bottom, Left'
-$btnCredits.AccessibleName = "FooterButton"
-$btnCredits.Font = Get-UltixFittedFont -Control $btnCredits -Role "FooterButton"
-$btnCredits.Add_MouseEnter({ Show-Description "Displays WinUltix version info, engineering credits, GitHub repository, and support links." })
-$btnCredits.Add_MouseLeave({ Restore-Log })
-$btnCredits.Add_Click({
+[void](New-UltixButton -Parent $global:form -X 10 -Y 724 -Width 130 -Height 28 -RGB @(45, 45, 48) `
+    -ForeColor ([System.Drawing.Color]::LightGray) -Anchor 'Bottom, Left' -Role "FooterButton" `
+    -Text "[ About / GitHub ]" `
+    -Description "Displays WinUltix version info, engineering credits, GitHub repository, and support links." `
+    -OnClick {
     $aboutForm = New-Object System.Windows.Forms.Form
     $aboutForm.Text = "About WinUltix"
     $aboutForm.Size = New-Object System.Drawing.Size(420, 270)
@@ -322,7 +287,7 @@ $btnCredits.Add_Click({
     $lblTitle.Size = New-Object System.Drawing.Size(295, 24)
     $lblTitle.ForeColor = [System.Drawing.Color]::Cyan
     $lblTitle.Font = $fntAboutTitle
-    $lblTitle.Text = "WinUltix $AppVersion"
+    $lblTitle.Text = "WinUltix $Global:AppVersion"
 
     $lblAbout = New-Object System.Windows.Forms.Label
     $lblAbout.Location = New-Object System.Drawing.Point(98, 46)
@@ -330,7 +295,7 @@ $btnCredits.Add_Click({
     $lblAbout.ForeColor = [System.Drawing.Color]::LightGray
     $lblAbout.Font = $fntAboutBody
     $lblAbout.Text = "Ultimate Windows System and Hardware Toolkit`nArchitecture, Low-Level Engineering, Tests: Firever`n100% Native Zero-WMI | Symmetric Revert Engine"
-    
+
     $linkGit = New-Object System.Windows.Forms.LinkLabel
     $linkGit.Location = New-Object System.Drawing.Point(20, 120)
     $linkGit.Size = New-Object System.Drawing.Size(370, 20)
@@ -338,8 +303,14 @@ $btnCredits.Add_Click({
     $linkGit.ActiveLinkColor = [System.Drawing.Color]::Cyan
     $linkGit.Font = $fntAboutLink
     $linkGit.Text = "https://github.com/Firever-ultix/WinUltix"
-    $linkGit.Add_LinkClicked({ Start-Process "https://github.com/Firever-ultix/WinUltix" -ErrorAction SilentlyContinue })
-    
+    $linkGit.Add_LinkClicked({
+        try {
+            Start-Process -FilePath "https://github.com/Firever-ultix/WinUltix" -ErrorAction Stop
+        } catch {
+            Write-GUI "  [ERROR] Failed to open GitHub link: $($_.Exception.Message)"
+        }
+    })
+
     $linkcoffee = New-Object System.Windows.Forms.LinkLabel
     $linkcoffee.Location = New-Object System.Drawing.Point(20, 145)
     $linkcoffee.Size = New-Object System.Drawing.Size(370, 20)
@@ -347,7 +318,13 @@ $btnCredits.Add_Click({
     $linkcoffee.ActiveLinkColor = [System.Drawing.Color]::Cyan
     $linkcoffee.Font = $fntAboutLink
     $linkcoffee.Text = "https://buymeacoffee.com/firever"
-    $linkcoffee.Add_LinkClicked({ Start-Process "https://buymeacoffee.com/firever" -ErrorAction SilentlyContinue })
+    $linkcoffee.Add_LinkClicked({
+        try {
+            Start-Process -FilePath "https://buymeacoffee.com/firever" -ErrorAction Stop
+        } catch {
+            Write-GUI "  [ERROR] Failed to open support link: $($_.Exception.Message)"
+        }
+    })
     
     $btnAboutOK = New-Object System.Windows.Forms.Button
     $btnAboutOK.Text = "Close"
@@ -373,35 +350,17 @@ $btnCredits.Add_Click({
     }
 })
 
-$btnExportProfile = New-Object System.Windows.Forms.Button
-$btnExportProfile.Text = "[ Export Profile ]"
-$btnExportProfile.UseMnemonic = $false
-$btnExportProfile.Location = New-Object System.Drawing.Point(150, 724)
-$btnExportProfile.Size = New-Object System.Drawing.Size(130, 28)
-$btnExportProfile.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 85, 125)
-$btnExportProfile.ForeColor = [System.Drawing.Color]::White
-$btnExportProfile.FlatStyle = "Flat"
-$btnExportProfile.Anchor = 'Bottom, Left'
-$btnExportProfile.AccessibleName = "FooterButton"
-$btnExportProfile.Font = Get-UltixFittedFont -Control $btnExportProfile -Role "FooterButton"
-$btnExportProfile.Add_MouseEnter({ Show-Description "Exports your active Registry tweaks, Start Menu layout, DNS/DoH profile, Quantum Scheduler, Power & Display settings, USB Guard, SRP locks, Services, and Hardware locks into a portable JSON snapshot." })
-$btnExportProfile.Add_MouseLeave({ Restore-Log })
-$btnExportProfile.Add_Click({ Export-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) })
+$btnExportProfile = New-UltixButton -Parent $global:form -X 150 -Y 724 -Width 130 -Height 28 -RGB @(45, 85, 125) `
+    -Anchor 'Bottom, Left' -Role "FooterButton" `
+    -Text "[ Export Profile ]" `
+    -Description "Exports your active Registry tweaks, Start Menu layout, DNS/DoH profile, Quantum Scheduler, Power & Display settings, USB Guard, SRP locks, Services, and Hardware locks into a portable JSON snapshot." `
+    -OnClick { Export-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) }
 
-$btnImportProfile = New-Object System.Windows.Forms.Button
-$btnImportProfile.Text = "[ Import Profile ]"
-$btnImportProfile.UseMnemonic = $false
-$btnImportProfile.Location = New-Object System.Drawing.Point(290, 724)
-$btnImportProfile.Size = New-Object System.Drawing.Size(130, 28)
-$btnImportProfile.BackColor = [System.Drawing.Color]::FromArgb(255, 135, 50, 50)
-$btnImportProfile.ForeColor = [System.Drawing.Color]::White
-$btnImportProfile.FlatStyle = "Flat"
-$btnImportProfile.Anchor = 'Bottom, Left'
-$btnImportProfile.AccessibleName = "FooterButton"
-$btnImportProfile.Font = Get-UltixFittedFont -Control $btnImportProfile -Role "FooterButton"
-$btnImportProfile.Add_MouseEnter({ Show-Description "Imports and enforces a previously saved WinUltix JSON configuration snapshot on this machine." })
-$btnImportProfile.Add_MouseLeave({ Restore-Log })
-$btnImportProfile.Add_Click({ Import-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) })
+$btnImportProfile = New-UltixButton -Parent $global:form -X 290 -Y 724 -Width 130 -Height 28 -RGB @(135, 50, 50) `
+    -Anchor 'Bottom, Left' -Role "FooterButton" `
+    -Text "[ Import Profile ]" `
+    -Description "Imports and enforces a previously saved WinUltix JSON configuration snapshot on this machine." `
+    -OnClick { Import-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) }
 
 $logCtxMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $miLogCopy = $logCtxMenu.Items.Add("Copy Selected Text   [Ctrl+C]")
@@ -426,31 +385,27 @@ $logCtxMenu.Add_Opening({
 $global:infoBox.ContextMenuStrip = $logCtxMenu
 
 $global:form.Controls.AddRange(@(
-    $global:btnExpertConsole, $global:btnFontDec, $global:btnFontInc, $btnClearLog, $btnExportLog, $global:progBar, 
-    $btnCredits, $btnExportProfile, $btnImportProfile, 
-    $global:descBox, $global:tabControl, $global:infoBox
+    $global:progBar, $global:descBox, $global:tabControl, $global:infoBox
 ))
 
 # ------------------------------------------
 # 5. INITIALIZE AND LAUNCH
 # ------------------------------------------
-foreach ($tab in $global:tabControl.TabPages) { 
-    foreach ($ctrl in $tab.Controls) { 
-        if ($ctrl -is [System.Windows.Forms.Button]) {
-            $ctrl.Add_MouseLeave({ Restore-Log }) 
-        } elseif ($ctrl -is [System.Windows.Forms.Label]) {
+foreach ($tab in $global:tabControl.TabPages) {
+    foreach ($ctrl in $tab.Controls) {
+        if ($ctrl -is [System.Windows.Forms.Label]) {
             $ctrl.UseMnemonic = $false
             if ($ctrl.ForeColor -eq [System.Drawing.Color]::DarkGray -and $ctrl.Font.Bold) {
                 $ctrl.AccessibleName = "SectionHeader"
                 $ctrl.Font = Get-UltixFont -Role "SectionHeader"
             }
         }
-    } 
+    }
 }
 
 $global:form.Add_Shown({
     try {
-        $ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\WinUltix_Splash_Close")
+        $ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\WinUltix_Splash_Close_$PID")
         [void]$ev.Set()
         $ev.Dispose()
     } catch { }
@@ -469,6 +424,7 @@ try {
         }
         $global:UltixActiveTasks.Clear()
     }
+    try { [WinUltix.DpcDriverProfiler]::Stop() } catch { }
     try { [WinUltix.ExpertConsole]::Shutdown() } catch { }
     if ($null -ne $logCtxMenu) { $logCtxMenu.Dispose() }
     $global:form.Dispose()

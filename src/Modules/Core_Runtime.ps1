@@ -13,7 +13,9 @@ Add-Type -AssemblyName System.ServiceProcess
 # 1. UNIFIED WIN32 / NTDLL / KERNEL32 / CFGMGR32 P/INVOKE RUNTIME
 # ------------------------------------------
 if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Type) {
-    Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -TypeDefinition @"
+    $compileErrors = $null
+    try {
+        Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -ErrorVariable compileErrors -ErrorAction Continue -TypeDefinition @"
     using System;
     using System.Collections;
     using System.Collections.Concurrent;
@@ -383,24 +385,53 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                 }
             }
 
+            private static bool TryOpenServiceWithEscalation(
+                string serviceName, uint access,
+                out IntPtr hScm, out IntPtr hSvc, out int lastError) {
+                hScm = IntPtr.Zero;
+                hSvc = IntPtr.Zero;
+                lastError = 0;
+
+                hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (hScm == IntPtr.Zero) {
+                    lastError = Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                hSvc = OpenServiceW(hScm, serviceName, access);
+                if (hSvc == IntPtr.Zero) {
+                    lastError = Marshal.GetLastWin32Error();
+                    if (GrantAdminServiceAccess(hScm, serviceName)) {
+                        hSvc = OpenServiceW(hScm, serviceName, access);
+                        if (hSvc == IntPtr.Zero) {
+                            lastError = Marshal.GetLastWin32Error();
+                        }
+                    }
+                }
+
+                if (hSvc == IntPtr.Zero) {
+                    CloseServiceHandle(hScm);
+                    hScm = IntPtr.Zero;
+                    return false;
+                }
+
+                lastError = 0;
+                return true;
+            }
+
             public static bool SetServiceConfigLive(string serviceName, int startType, bool startNow) {
                 if (string.IsNullOrWhiteSpace(serviceName)) return false;
                 bool changeConfig = (startType >= 0 && startType <= 4);
                 uint access = (changeConfig ? SERVICE_CHANGE_CONFIG : 0U) | (startNow ? SERVICE_START : 0U);
                 if (access == 0U) return false;
 
-                IntPtr hScm = IntPtr.Zero;
-                IntPtr hSvc = IntPtr.Zero;
+                IntPtr hScm, hSvc;
+                int openErr;
+                if (!TryOpenServiceWithEscalation(serviceName, access, out hScm, out hSvc, out openErr)) {
+                    return false;
+                }
 
                 try {
-                    hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                    if (hScm == IntPtr.Zero) return false;
-                    hSvc = OpenServiceW(hScm, serviceName, access);
-                    if (hSvc == IntPtr.Zero && GrantAdminServiceAccess(hScm, serviceName)) {
-                        hSvc = OpenServiceW(hScm, serviceName, access);
-                    }
-                    if (hSvc == IntPtr.Zero) return false;
-
                     bool ok = true;
                     if (changeConfig) {
                         ok = ChangeServiceConfigW(
@@ -419,53 +450,44 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                     }
                     return ok;
                 } finally {
-                    if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
-                    if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
+                    CloseServiceHandle(hSvc);
+                    CloseServiceHandle(hScm);
                 }
             }
 
             public static bool StopServiceLive(string serviceName) {
                 if (string.IsNullOrWhiteSpace(serviceName)) return false;
-                IntPtr hScm = IntPtr.Zero;
-                IntPtr hSvc = IntPtr.Zero;
+
+                IntPtr hScm, hSvc;
+                int openErr;
+                if (!TryOpenServiceWithEscalation(serviceName, SERVICE_STOP, out hScm, out hSvc, out openErr)) {
+                    return false;
+                }
 
                 try {
-                    hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                    if (hScm == IntPtr.Zero) return false;
-                    hSvc = OpenServiceW(hScm, serviceName, SERVICE_STOP);
-                    if (hSvc == IntPtr.Zero && GrantAdminServiceAccess(hScm, serviceName)) {
-                        hSvc = OpenServiceW(hScm, serviceName, SERVICE_STOP);
-                    }
-                    if (hSvc == IntPtr.Zero) return false;
-
                     SERVICE_STATUS status;
                     return ControlService(hSvc, SERVICE_CONTROL_STOP, out status);
                 } finally {
-                    if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
-                    if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
+                    CloseServiceHandle(hSvc);
+                    CloseServiceHandle(hScm);
                 }
             }
 
             public static int DeleteServiceLive(string serviceName) {
                 if (string.IsNullOrWhiteSpace(serviceName)) return 87;
-                IntPtr hScm = IntPtr.Zero;
-                IntPtr hSvc = IntPtr.Zero;
+
+                IntPtr hScm, hSvc;
+                int openErr;
+                if (!TryOpenServiceWithEscalation(serviceName, DELETE, out hScm, out hSvc, out openErr)) {
+                    return openErr;
+                }
 
                 try {
-                    hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                    if (hScm == IntPtr.Zero) return Marshal.GetLastWin32Error();
-
-                    hSvc = OpenServiceW(hScm, serviceName, DELETE);
-                    if (hSvc == IntPtr.Zero && GrantAdminServiceAccess(hScm, serviceName)) {
-                        hSvc = OpenServiceW(hScm, serviceName, DELETE);
-                    }
-                    if (hSvc == IntPtr.Zero) return Marshal.GetLastWin32Error();
-
                     if (DeleteService(hSvc)) return 0;
                     return Marshal.GetLastWin32Error();
                 } finally {
-                    if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
-                    if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
+                    CloseServiceHandle(hSvc);
+                    CloseServiceHandle(hScm);
                 }
             }
         }
@@ -838,10 +860,9 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                 return new uint[] { max, min, cur };
             }
 
-            public static uint SetTimerResolution(uint desired100Ns, bool enable) {
+            public static int SetTimerResolution(uint desired100Ns, bool enable) {
                 uint cur = 0;
-                NtSetTimerResolution(desired100Ns, enable, out cur);
-                return cur;
+                return NtSetTimerResolution(desired100Ns, enable, out cur);
             }
 
             public static uint[] GetProcessorDpcCounts() {
@@ -1264,7 +1285,7 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             private const uint CM_PROB_DISABLED = 22;
 
             [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+            internal static extern int CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
 
             [DllImport("cfgmgr32.dll")]
             private static extern int CM_Get_Parent(out uint pdnDevInst, uint dnDevInst, uint ulFlags);
@@ -1345,13 +1366,13 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             }
 
             [StructLayout(LayoutKind.Sequential)]
-            private struct DEVPROPKEY {
+            internal struct DEVPROPKEY {
                 public Guid fmtid;
                 public uint pid;
             }
 
             [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Get_DevNode_PropertyW(
+            internal static extern int CM_Get_DevNode_PropertyW(
                 uint dnDevInst,
                 ref DEVPROPKEY PropertyKey,
                 out uint PropertyType,
@@ -1426,24 +1447,6 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
         }
 
         public static class UsbProberV2 {
-            [StructLayout(LayoutKind.Sequential)]
-            private struct DEVPROPKEY {
-                public Guid fmtid;
-                public uint pid;
-            }
-
-            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
-
-            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Get_DevNode_PropertyW(
-                uint dnDevInst,
-                ref DEVPROPKEY PropertyKey,
-                out uint PropertyType,
-                IntPtr PropertyBuffer,
-                ref uint PropertyBufferSize,
-                uint ulFlags);
-
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
             private static extern IntPtr CreateFileW(
                 string lpFileName, uint dwDesiredAccess, uint dwShareMode,
@@ -1470,20 +1473,21 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             private const uint IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2 = 0x0022045C;
 
             // DEVPKEY_Device_BusReportedDeviceDesc ({540b947e-8b40-45bc-a8a2-6a0b894cbda2}, 4)
-            private static DEVPROPKEY KEY_BUS_REPORTED_DESC = new DEVPROPKEY {
+            private static readonly PnpTree.DEVPROPKEY KEY_BUS_REPORTED_DESC = new PnpTree.DEVPROPKEY {
                 fmtid = new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2"),
                 pid = 4
             };
 
             public static string GetBusReportedDesc(string instanceId) {
                 uint devInst;
-                if (CM_Locate_DevNodeW(out devInst, instanceId, 0) != 0) return "";
+                if (PnpTree.CM_Locate_DevNodeW(out devInst, instanceId, 0) != 0) return "";
 
+                PnpTree.DEVPROPKEY propKey = KEY_BUS_REPORTED_DESC;
                 uint propType = 0;
                 uint bufSize = 512;
                 IntPtr buf = Marshal.AllocHGlobal((int)bufSize);
                 try {
-                    int cr = CM_Get_DevNode_PropertyW(devInst, ref KEY_BUS_REPORTED_DESC, out propType, buf, ref bufSize, 0);
+                    int cr = PnpTree.CM_Get_DevNode_PropertyW(devInst, ref propKey, out propType, buf, ref bufSize, 0);
                     if (cr == 0 && propType == 18 && bufSize > 2) {
                         string val = Marshal.PtrToStringUni(buf);
                         return (val != null) ? val.Trim() : "";
@@ -1847,23 +1851,35 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             }
 
             public static void SetIcon(Icon icon) {
+                Icon newIcon = null;
+                if (icon != null) {
+                    try { newIcon = (Icon)icon.Clone(); } catch { newIcon = null; }
+                }
+
                 lock (_lifecycleLock) {
-                    if (_ownedIcon != null) {
-                        try { _ownedIcon.Dispose(); } catch { }
-                        _ownedIcon = null;
-                    }
-                    if (icon != null) {
-                        try { _ownedIcon = (Icon)icon.Clone(); } catch { }
-                    }
-                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated && _ownedIcon != null) {
-                        Icon icoCopy = _ownedIcon;
+                    Icon oldIcon = _ownedIcon;
+                    _ownedIcon = newIcon;
+                    Form targetForm = _form;
+
+                    if (targetForm != null && !targetForm.IsDisposed && targetForm.IsHandleCreated) {
                         try {
-                            _form.BeginInvoke((Action)delegate() {
-                                if (_form != null && !_form.IsDisposed) {
-                                    _form.Icon = icoCopy;
+                            targetForm.BeginInvoke((Action)delegate() {
+                                try {
+                                    if (!targetForm.IsDisposed) {
+                                        targetForm.Icon = newIcon;
+                                    }
+                                } catch { } finally {
+                                    if (oldIcon != null && !object.ReferenceEquals(oldIcon, newIcon)) {
+                                        try { oldIcon.Dispose(); } catch { }
+                                    }
                                 }
                             });
+                            return;
                         } catch { }
+                    }
+
+                    if (oldIcon != null && !object.ReferenceEquals(oldIcon, newIcon)) {
+                        try { oldIcon.Dispose(); } catch { }
                     }
                 }
             }
@@ -1885,7 +1901,16 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                 }
 
                 _shuttingDown = false;
-                ManualResetEvent ready = new ManualResetEvent(false);
+                object readyLock = new object();
+                bool isReady = false;
+                Action signalReady = delegate() {
+                    lock (readyLock) {
+                        if (!isReady) {
+                            isReady = true;
+                            Monitor.PulseAll(readyLock);
+                        }
+                    }
+                };
 
                 _uiThread = new Thread(delegate() {
                     Font monoFont = null;
@@ -2074,11 +2099,11 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                         _form = f;
                         _rtb = rtb;
                         _flushTimer = timer;
-                        ready.Set();
+                        signalReady();
 
                         Application.Run(f);
                     } catch {
-                        ready.Set();
+                        signalReady();
                     } finally {
                         if (_flushTimer != null) {
                             try { _flushTimer.Stop(); _flushTimer.Dispose(); } catch { }
@@ -2098,8 +2123,15 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
                 _uiThread.Name = "WinUltix_ExpertConsoleUI";
                 _uiThread.Start();
 
-                ready.WaitOne(3000);
-                ready.Dispose();
+                lock (readyLock) {
+                    int startTick = Environment.TickCount;
+                    while (!isReady) {
+                        int elapsed = unchecked(Environment.TickCount - startTick);
+                        int remaining = 3000 - elapsed;
+                        if (remaining <= 0) break;
+                        Monitor.Wait(readyLock, remaining);
+                    }
+                }
             }
 
             public static bool Toggle() {
@@ -2189,7 +2221,30 @@ if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Typ
             }
         }
     }
-"@ -ErrorAction SilentlyContinue
+"@
+        if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Type) {
+            throw "WinUltix.NativeMethods type was not loaded after Add-Type."
+        }
+    } catch {
+        $diagLines = [System.Collections.Generic.List[string]]::new()
+        if ($null -ne $compileErrors) {
+            foreach ($ce in @($compileErrors)) {
+                $msg = if ($null -ne $ce) { $ce.ToString() } else { "" }
+                if (-not [string]::IsNullOrWhiteSpace($msg) -and -not $diagLines.Contains($msg)) {
+                    [void]$diagLines.Add($msg)
+                }
+            }
+        }
+        $ex = $_.Exception
+        while ($null -ne $ex) {
+            if (-not [string]::IsNullOrWhiteSpace($ex.Message) -and -not $diagLines.Contains($ex.Message)) {
+                [void]$diagLines.Add($ex.Message)
+            }
+            $ex = $ex.InnerException
+        }
+        $diagText = ($diagLines -join [Environment]::NewLine)
+        throw "WinUltix C# runtime compilation failed (Core_Runtime.ps1):`n$diagText"
+    }
 }
 
 # ------------------------------------------
@@ -2253,10 +2308,17 @@ function Initialize-WinUltixIcon {
     if ($null -ne $global:UltixAppIcon) { return }
     try {
         # 1. Compiled Standalone .EXE Mode: Check WINULTIX_HOST_EXE passed by C# wrapper or own process PE header
-        $hostExe = if (-not [string]::IsNullOrWhiteSpace($env:WINULTIX_HOST_EXE) -and (Test-Path -LiteralPath $env:WINULTIX_HOST_EXE)) {
-            $env:WINULTIX_HOST_EXE
+        $hostExe = $null
+        if (-not [string]::IsNullOrWhiteSpace($env:WINULTIX_HOST_EXE) -and (Test-Path -LiteralPath $env:WINULTIX_HOST_EXE)) {
+            $hostExe = $env:WINULTIX_HOST_EXE
         } else {
-            [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+            $curProc = $null
+            try {
+                $curProc = [System.Diagnostics.Process]::GetCurrentProcess()
+                $hostExe = $curProc.MainModule.FileName
+            } finally {
+                if ($null -ne $curProc) { $curProc.Dispose() }
+            }
         }
 
         if ($hostExe -and $hostExe -notmatch '(?i)(powershell|pwsh|ise)\.exe$' -and (Test-Path -LiteralPath $hostExe)) {

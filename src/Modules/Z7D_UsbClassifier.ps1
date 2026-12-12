@@ -1,9 +1,153 @@
 # ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
-# Z7D_USBCLASSIFIER.PS1 - SHARED USB ENDPOINT CLASSIFIER
-# Z7D_UsbClassifier: Shared USB/HID device role & friendly-name resolver used by Z7B_Diagnostics (USB XHCI Topology Map) and Z7C_BusNetwork (MSI Modal Endpoint Inspector).
+# Z7D_USBCLASSIFIER.PS1 - SHARED USB PNP WALKER & ENDPOINT CLASSIFIER
+# Z7D_UsbClassifier: Shared USB PnP physical device tree walker and USB/HID role & friendly-name resolver used by Z7B_Diagnostics (USB XHCI Topology Map) and Z7C_BusNetwork (MSI Modal Endpoint Inspector).
 # ==========================================
+
+function Get-UltixUsbPhysicalDevices {
+    param(
+        [Parameter(Mandatory=$true)][string]$InstanceId,
+        [Microsoft.Win32.RegistryKey]$EnumRoot = $null,
+        [switch]$ProbeHubSpeeds
+    )
+
+    $ownsEnumRoot = $false
+    if ($null -eq $EnumRoot) {
+        $EnumRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
+        $ownsEnumRoot = ($null -ne $EnumRoot)
+    }
+
+    $rootHubInfo = $null
+    $hubSpeedMap = @{}
+    $physDevices = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $currentPhys = $null
+
+    try {
+        foreach ($entry in @([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
+            $parts = $entry -split '\|', 2
+            if ($parts.Count -lt 2) { continue }
+            $depth = [int]$parts[0]
+            $devId = $parts[1]
+
+            foreach ($staleDepth in @($hubSpeedMap.Keys)) {
+                if ($staleDepth -ge $depth) {
+                    [void]$hubSpeedMap.Remove($staleDepth)
+                }
+            }
+
+            if ($devId -match '^(?i)(BTHENUM|BTHLE|SWD|MMDEVAPI)\\') { continue }
+            if ([WinUltix.PnpTree]::GetDeviceConfigStatus($devId) -ne 0) { continue }
+
+            if ($devId -match '^USB\\ROOT_HUB') {
+                if ($ProbeHubSpeeds.IsPresent) {
+                    $rootHubInfo = [WinUltix.UsbProberV2]::ProbeHub($devId)
+                    $hubSpeedMap[$depth] = if ($null -ne $rootHubInfo -and $null -ne $rootHubInfo.PortSpeeds) { $rootHubInfo.PortSpeeds } else { @{} }
+                } else {
+                    $hubSpeedMap[$depth] = $null
+                }
+                continue
+            }
+
+            if ($null -eq $EnumRoot) { continue }
+            $dKey = $EnumRoot.OpenSubKey($devId, $false)
+            if ($null -eq $dKey) { continue }
+
+            $dRawDesc = ""
+            $dFriend  = ""
+            $dSvc     = ""
+            $dCls     = ""
+            $dLoc     = ""
+            $dAddrObj = $null
+            try {
+                $dRawDesc = [string]$dKey.GetValue("DeviceDesc", "")
+                $dFriend  = [string]$dKey.GetValue("FriendlyName", "")
+                $dSvc     = [string]$dKey.GetValue("Service", "")
+                $dCls     = [string]$dKey.GetValue("Class", "")
+                if ($ProbeHubSpeeds.IsPresent) {
+                    $dLoc     = [string]$dKey.GetValue("LocationInformation", "")
+                    $dAddrObj = $dKey.GetValue("Address", $null)
+                }
+            } finally {
+                $dKey.Dispose()
+            }
+
+            $rawDName = if ($dRawDesc -match '^@(usb|input|keyboard|msmouse|usbhub3|hidclass|hidserv)\.inf,') { $dRawDesc } elseif (-not [string]::IsNullOrWhiteSpace($dFriend)) { $dFriend } else { $dRawDesc }
+            $dName    = Format-UltixDeviceName -RawName $rawDName
+            $busDesc  = if ($devId -match '^USB\\') { [WinUltix.UsbProberV2]::GetBusReportedDesc($devId) } else { "" }
+
+            if ($dSvc -match '^(?i)(USBHUB3|usbhub)$') {
+                if ($ProbeHubSpeeds.IsPresent) {
+                    $subHub = [WinUltix.UsbProberV2]::ProbeHub($devId)
+                    $hubSpeedMap[$depth] = if ($null -ne $subHub -and $null -ne $subHub.PortSpeeds) { $subHub.PortSpeeds } else { @{} }
+                } else {
+                    $hubSpeedMap[$depth] = $null
+                }
+            }
+
+            $parentHubDepth     = $depth - 1
+            $isDirectChildOfHub = $hubSpeedMap.ContainsKey($parentHubDepth)
+            $isPhysicalUsbNode  = (
+                $isDirectChildOfHub -and
+                $devId -match '^USB\\(?!ROOT_HUB)[^\\]+\\[^\\]+$' -and
+                $devId -notmatch '(?i)&MI_' -and
+                (-not [string]::IsNullOrWhiteSpace($dSvc))
+            )
+
+            if ($isPhysicalUsbNode) {
+                $portNum  = 0
+                $negSpeed = ""
+                if ($ProbeHubSpeeds.IsPresent) {
+                    $rawAddr = 0L
+                    if ($null -ne $dAddrObj -and ($dAddrObj -is [int] -or $dAddrObj -is [long] -or $dAddrObj -is [uint32] -or $dAddrObj -is [uint64])) {
+                        $rawAddr = [int64]$dAddrObj
+                    } elseif ($null -ne $dAddrObj) {
+                        [void][int64]::TryParse([string]$dAddrObj, [ref]$rawAddr)
+                    }
+                    $portNum = if ($rawAddr -ge 1 -and $rawAddr -le 255) {
+                        [int]$rawAddr
+                    } elseif ($dLoc -match 'Port_#0*(\d+)') {
+                        [int]$matches[1]
+                    } else { 0 }
+
+                    $parentSpeedTable = $hubSpeedMap[$parentHubDepth]
+                    if ($portNum -gt 0 -and $null -ne $parentSpeedTable -and $parentSpeedTable.ContainsKey($portNum)) {
+                        $negSpeed = [string]$parentSpeedTable[$portNum]
+                    }
+                }
+
+                $currentPhys = [PSCustomObject]@{
+                    Depth       = $depth
+                    DevId       = $devId
+                    PortNumber  = $portNum
+                    LinkSpeed   = $negSpeed
+                    BusName     = $busDesc
+                    BaseName    = $dName
+                    BaseService = $dSvc
+                    BaseClass   = $dCls
+                    Children    = [System.Collections.Generic.List[PSCustomObject]]::new()
+                }
+                $physDevices.Add($currentPhys)
+            } elseif ($null -ne $currentPhys -and $depth -gt $currentPhys.Depth) {
+                $currentPhys.Children.Add([PSCustomObject]@{
+                    Depth   = $depth
+                    DevId   = $devId
+                    Name    = $dName
+                    BusName = $busDesc
+                    Service = $dSvc
+                    Class   = $dCls
+                })
+            }
+        }
+    } finally {
+        if ($ownsEnumRoot -and $null -ne $EnumRoot) { $EnumRoot.Dispose() }
+    }
+
+    return [PSCustomObject]@{
+        RootHubInfo = $rootHubInfo
+        Devices     = $physDevices
+    }
+}
 
 function Resolve-UltixUsbEndpointInfo {
     param(

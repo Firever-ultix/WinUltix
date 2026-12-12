@@ -1,4 +1,4 @@
-﻿# ==========================================
+# ==========================================
 # WINULTIX - CLEAN IN-PROCESS RUNSPACE COMPILER
 # Zero-P/Invoke Managed Host, Native In-Process Runspace & Crisp 256px Splash
 # ==========================================
@@ -16,7 +16,21 @@ $mainFile    = Join-Path $rootDir "src\WinUltix.ps1"
 $modulesDir  = Join-Path $rootDir "src\Modules"
 $iconFile    = Join-Path $rootDir "assets\WinUltix.ico"
 $cscPath     = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-$smaDllPath  = [psobject].Assembly.Location
+$gacSmaRoot  = "$env:SystemRoot\Microsoft.NET\assembly\GAC_MSIL\System.Management.Automation"
+$smaDllPath  = $null
+if (Test-Path -LiteralPath $gacSmaRoot) {
+    $smaDllPath = Get-ChildItem -LiteralPath $gacSmaRoot -Filter "System.Management.Automation.dll" -Recurse -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match 'v4\.0_' } |
+        Sort-Object -Property FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if ([string]::IsNullOrWhiteSpace($smaDllPath) -and ($PSVersionTable.PSEdition -eq 'Desktop' -or $PSVersionTable.PSVersion.Major -le 5)) {
+    $smaDllPath = [psobject].Assembly.Location
+}
+if ([string]::IsNullOrWhiteSpace($smaDllPath) -or -not (Test-Path -LiteralPath $smaDllPath)) {
+    Write-Error "[!] Windows PowerShell 5.1 (.NET Framework 4.x) System.Management.Automation.dll not found in GAC."
+    exit 1
+}
 
 if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
 if (-not (Test-Path $mainFile)) { Write-Error "[!] Entry point $mainFile not found."; exit 1 }
@@ -165,7 +179,8 @@ function ConvertTo-AsciiSafePowerShell {
 Write-Host "Linking & compacting modular architecture ($appVersion)..." -ForegroundColor Cyan
 $sbPs1 = [System.Text.StringBuilder]::new()
 [void]$sbPs1.AppendLine("# WINULTIX $appVersion - ZERO-WMI MONOLITH (https://github.com/Firever-ultix/WinUltix)")
-$mainLines = Get-Content -Path $mainFile -Encoding UTF8
+$safeMain  = ConvertTo-AsciiSafePowerShell -Content $mainRaw -Compact
+$mainLines = $safeMain -split "\r?\n"
 
 foreach ($line in $mainLines) {
     if ($line -match '^\s*\.\s*\(Join-Path\s+\$ModulesDir\s+"([^"]+)"\)') {
@@ -184,10 +199,7 @@ foreach ($line in $mainLines) {
     } elseif ($line -match '^\s*\$ModulesDir\s*=') {
         continue
     } else {
-        $safeLine = ConvertTo-AsciiSafePowerShell -Content $line -Compact
-        if ($safeLine.Length -gt 0) {
-            [void]$sbPs1.AppendLine($safeLine)
-        }
+        [void]$sbPs1.AppendLine($line)
     }
 }
 
@@ -195,8 +207,8 @@ $utf8NoBom   = [System.Text.UTF8Encoding]::new($false)
 $monolithStr = $sbPs1.ToString()
 $nonAscii    = [regex]::Matches($monolithStr, '[^\x00-\x7F]')
 if ($nonAscii.Count -gt 0) {
-    $sampleChars = @($nonAscii | ForEach-Object { $_.Value } | Select-Object -Unique) -join ", "
-    Write-Warning "[!] Non-ASCII characters detected in Monolith ($($nonAscii.Count) occurrences: $sampleChars). Check ConvertTo-AsciiSafePowerShell!"
+    $sampleCodes = @($nonAscii | ForEach-Object { "U+{0:X4}" -f [int][char]$_.Value[0] } | Select-Object -Unique) -join ", "
+    throw "[!] Build aborted: Non-ASCII characters detected in Monolith ($($nonAscii.Count) occurrences: $sampleCodes). Check ConvertTo-AsciiSafePowerShell!"
 } else {
     Write-Host "  [+] Verified 100% 7-bit ASCII purity for 'irm | iex' streaming." -ForegroundColor Cyan
 }
@@ -358,8 +370,13 @@ namespace WinUltixLauncher {
 
             Environment.SetEnvironmentVariable("WINULTIX_HOST_EXE", asm.Location);
 
+            string splashEventName = @"Local\WinUltix_Splash_Close_" + System.Diagnostics.Process.GetCurrentProcess().Id.ToString();
             bool createdNew;
-            using (EventWaitHandle splashReadyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\WinUltix_Splash_Close", out createdNew)) {
+            using (EventWaitHandle splashReadyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, splashEventName, out createdNew)) {
+                if (!createdNew) {
+                    splashReadyEvent.Reset();
+                }
+
                 Thread splashThread = new Thread(delegate() {
                     try {
                         using (DarkSplashForm splash = new DarkSplashForm(asm.Location)) {
@@ -390,11 +407,15 @@ namespace WinUltixLauncher {
                             ps.AddScript(script);
                             ps.Invoke();
 
-                            if (ps.HadErrors && ps.Streams.Error.Count > 0) {
+                            bool guiShown = splashReadyEvent.WaitOne(0);
+                            if (!guiShown && ps.HadErrors && ps.Streams.Error.Count > 0) {
                                 splashReadyEvent.Set();
                                 ErrorRecord err = ps.Streams.Error[0];
-                                string posMsg = (err.InvocationInfo != null) ? err.InvocationInfo.PositionMessage : string.Empty;
-                                string errText = err.Exception.ToString() + Environment.NewLine + Environment.NewLine + posMsg;
+                                string excText = (err != null && err.Exception != null)
+                                    ? err.Exception.ToString()
+                                    : (err != null ? err.ToString() : "Unknown PowerShell startup error.");
+                                string posMsg = (err != null && err.InvocationInfo != null) ? err.InvocationInfo.PositionMessage : string.Empty;
+                                string errText = string.IsNullOrEmpty(posMsg) ? excText : (excText + Environment.NewLine + Environment.NewLine + posMsg);
                                 MessageBox.Show(errText, "WinUltix - Startup Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                             }
                         }
@@ -404,6 +425,9 @@ namespace WinUltixLauncher {
                     MessageBox.Show(ex.ToString(), "WinUltix - Fatal Host Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 } finally {
                     splashReadyEvent.Set();
+                    if (splashThread != null && splashThread.IsAlive) {
+                        splashThread.Join(1000);
+                    }
                 }
             }
         }

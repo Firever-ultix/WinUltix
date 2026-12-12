@@ -1,24 +1,40 @@
-# WINULTIX v3.33 - ZERO-WMI MONOLITH (https://github.com/Firever-ultix/WinUltix)
-$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
+# WINULTIX v3.45 - ZERO-WMI MONOLITH (https://github.com/Firever-ultix/WinUltix)
+$ps51Exe   = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$isDesktop = ($PSVersionTable.PSEdition -eq 'Desktop' -or $PSVersionTable.PSVersion.Major -le 5)
+$isAdmin   = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isDesktop -or -not $isAdmin) {
 if (-not [string]::IsNullOrWhiteSpace($PSCommandPath) -and (Test-Path -LiteralPath $PSCommandPath)) {
-Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+$spArgs = @{
+FilePath     = $ps51Exe
+ArgumentList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Minimized -File `"$PSCommandPath`""
+}
+if (-not $isAdmin) {
+$spArgs.Verb = "RunAs"
+}
+if (-not $isDesktop) {
+Write-Warning "WinUltix targets Windows PowerShell 5.1 (.NET Framework 4.x). Relaunching in Windows PowerShell 5.1..."
+}
+Start-Process @spArgs
+} elseif (-not $isDesktop) {
+Write-Warning "WinUltix requires Windows PowerShell 5.1 (powershell.exe), not PowerShell 7 (pwsh)."
 } else {
-Write-Warning "WinUltix requires Administrator privileges. Please launch PowerShell / Terminal as Administrator."
+Write-Warning "WinUltix requires Administrator privileges. Please launch Windows PowerShell as Administrator."
 }
 return
 }
-$Global:AppVersion = "v3.33"
+$Global:AppVersion = "v3.45"
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } elseif ($script:MyInvocation.MyCommand.Path) { Split-Path $script:MyInvocation.MyCommand.Path } else { [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd("\") }
-$baselineFunctions = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$baselineFunctions = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($fn in (Get-ChildItem -Path Function:\)) {
-[void]$baselineFunctions.Add($fn.Name)
+$baselineFunctions[$fn.Name] = $fn.ScriptBlock
 }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.ServiceProcess
 if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Type) {
-Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -TypeDefinition @"
+$compileErrors = $null
+try {
+Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -ErrorVariable compileErrors -ErrorAction Continue -TypeDefinition @"
     using System;
     using System.Collections;
     using System.Collections.Concurrent;
@@ -388,24 +404,53 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                 }
             }
 
+            private static bool TryOpenServiceWithEscalation(
+                string serviceName, uint access,
+                out IntPtr hScm, out IntPtr hSvc, out int lastError) {
+                hScm = IntPtr.Zero;
+                hSvc = IntPtr.Zero;
+                lastError = 0;
+
+                hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+                if (hScm == IntPtr.Zero) {
+                    lastError = Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                hSvc = OpenServiceW(hScm, serviceName, access);
+                if (hSvc == IntPtr.Zero) {
+                    lastError = Marshal.GetLastWin32Error();
+                    if (GrantAdminServiceAccess(hScm, serviceName)) {
+                        hSvc = OpenServiceW(hScm, serviceName, access);
+                        if (hSvc == IntPtr.Zero) {
+                            lastError = Marshal.GetLastWin32Error();
+                        }
+                    }
+                }
+
+                if (hSvc == IntPtr.Zero) {
+                    CloseServiceHandle(hScm);
+                    hScm = IntPtr.Zero;
+                    return false;
+                }
+
+                lastError = 0;
+                return true;
+            }
+
             public static bool SetServiceConfigLive(string serviceName, int startType, bool startNow) {
                 if (string.IsNullOrWhiteSpace(serviceName)) return false;
                 bool changeConfig = (startType >= 0 && startType <= 4);
                 uint access = (changeConfig ? SERVICE_CHANGE_CONFIG : 0U) | (startNow ? SERVICE_START : 0U);
                 if (access == 0U) return false;
 
-                IntPtr hScm = IntPtr.Zero;
-                IntPtr hSvc = IntPtr.Zero;
+                IntPtr hScm, hSvc;
+                int openErr;
+                if (!TryOpenServiceWithEscalation(serviceName, access, out hScm, out hSvc, out openErr)) {
+                    return false;
+                }
 
                 try {
-                    hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                    if (hScm == IntPtr.Zero) return false;
-                    hSvc = OpenServiceW(hScm, serviceName, access);
-                    if (hSvc == IntPtr.Zero && GrantAdminServiceAccess(hScm, serviceName)) {
-                        hSvc = OpenServiceW(hScm, serviceName, access);
-                    }
-                    if (hSvc == IntPtr.Zero) return false;
-
                     bool ok = true;
                     if (changeConfig) {
                         ok = ChangeServiceConfigW(
@@ -424,53 +469,44 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                     }
                     return ok;
                 } finally {
-                    if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
-                    if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
+                    CloseServiceHandle(hSvc);
+                    CloseServiceHandle(hScm);
                 }
             }
 
             public static bool StopServiceLive(string serviceName) {
                 if (string.IsNullOrWhiteSpace(serviceName)) return false;
-                IntPtr hScm = IntPtr.Zero;
-                IntPtr hSvc = IntPtr.Zero;
+
+                IntPtr hScm, hSvc;
+                int openErr;
+                if (!TryOpenServiceWithEscalation(serviceName, SERVICE_STOP, out hScm, out hSvc, out openErr)) {
+                    return false;
+                }
 
                 try {
-                    hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                    if (hScm == IntPtr.Zero) return false;
-                    hSvc = OpenServiceW(hScm, serviceName, SERVICE_STOP);
-                    if (hSvc == IntPtr.Zero && GrantAdminServiceAccess(hScm, serviceName)) {
-                        hSvc = OpenServiceW(hScm, serviceName, SERVICE_STOP);
-                    }
-                    if (hSvc == IntPtr.Zero) return false;
-
                     SERVICE_STATUS status;
                     return ControlService(hSvc, SERVICE_CONTROL_STOP, out status);
                 } finally {
-                    if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
-                    if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
+                    CloseServiceHandle(hSvc);
+                    CloseServiceHandle(hScm);
                 }
             }
 
             public static int DeleteServiceLive(string serviceName) {
                 if (string.IsNullOrWhiteSpace(serviceName)) return 87;
-                IntPtr hScm = IntPtr.Zero;
-                IntPtr hSvc = IntPtr.Zero;
+
+                IntPtr hScm, hSvc;
+                int openErr;
+                if (!TryOpenServiceWithEscalation(serviceName, DELETE, out hScm, out hSvc, out openErr)) {
+                    return openErr;
+                }
 
                 try {
-                    hScm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-                    if (hScm == IntPtr.Zero) return Marshal.GetLastWin32Error();
-
-                    hSvc = OpenServiceW(hScm, serviceName, DELETE);
-                    if (hSvc == IntPtr.Zero && GrantAdminServiceAccess(hScm, serviceName)) {
-                        hSvc = OpenServiceW(hScm, serviceName, DELETE);
-                    }
-                    if (hSvc == IntPtr.Zero) return Marshal.GetLastWin32Error();
-
                     if (DeleteService(hSvc)) return 0;
                     return Marshal.GetLastWin32Error();
                 } finally {
-                    if (hSvc != IntPtr.Zero) CloseServiceHandle(hSvc);
-                    if (hScm != IntPtr.Zero) CloseServiceHandle(hScm);
+                    CloseServiceHandle(hSvc);
+                    CloseServiceHandle(hScm);
                 }
             }
         }
@@ -843,10 +879,9 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                 return new uint[] { max, min, cur };
             }
 
-            public static uint SetTimerResolution(uint desired100Ns, bool enable) {
+            public static int SetTimerResolution(uint desired100Ns, bool enable) {
                 uint cur = 0;
-                NtSetTimerResolution(desired100Ns, enable, out cur);
-                return cur;
+                return NtSetTimerResolution(desired100Ns, enable, out cur);
             }
 
             public static uint[] GetProcessorDpcCounts() {
@@ -1269,7 +1304,7 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             private const uint CM_PROB_DISABLED = 22;
 
             [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
+            internal static extern int CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
 
             [DllImport("cfgmgr32.dll")]
             private static extern int CM_Get_Parent(out uint pdnDevInst, uint dnDevInst, uint ulFlags);
@@ -1350,13 +1385,13 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             }
 
             [StructLayout(LayoutKind.Sequential)]
-            private struct DEVPROPKEY {
+            internal struct DEVPROPKEY {
                 public Guid fmtid;
                 public uint pid;
             }
 
             [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Get_DevNode_PropertyW(
+            internal static extern int CM_Get_DevNode_PropertyW(
                 uint dnDevInst,
                 ref DEVPROPKEY PropertyKey,
                 out uint PropertyType,
@@ -1431,24 +1466,6 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
         }
 
         public static class UsbProberV2 {
-            [StructLayout(LayoutKind.Sequential)]
-            private struct DEVPROPKEY {
-                public Guid fmtid;
-                public uint pid;
-            }
-
-            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Locate_DevNodeW(out uint pdnDevInst, string pDeviceID, uint ulFlags);
-
-            [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
-            private static extern int CM_Get_DevNode_PropertyW(
-                uint dnDevInst,
-                ref DEVPROPKEY PropertyKey,
-                out uint PropertyType,
-                IntPtr PropertyBuffer,
-                ref uint PropertyBufferSize,
-                uint ulFlags);
-
             [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
             private static extern IntPtr CreateFileW(
                 string lpFileName, uint dwDesiredAccess, uint dwShareMode,
@@ -1475,20 +1492,21 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             private const uint IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX_V2 = 0x0022045C;
 
             // DEVPKEY_Device_BusReportedDeviceDesc ({540b947e-8b40-45bc-a8a2-6a0b894cbda2}, 4)
-            private static DEVPROPKEY KEY_BUS_REPORTED_DESC = new DEVPROPKEY {
+            private static readonly PnpTree.DEVPROPKEY KEY_BUS_REPORTED_DESC = new PnpTree.DEVPROPKEY {
                 fmtid = new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2"),
                 pid = 4
             };
 
             public static string GetBusReportedDesc(string instanceId) {
                 uint devInst;
-                if (CM_Locate_DevNodeW(out devInst, instanceId, 0) != 0) return "";
+                if (PnpTree.CM_Locate_DevNodeW(out devInst, instanceId, 0) != 0) return "";
 
+                PnpTree.DEVPROPKEY propKey = KEY_BUS_REPORTED_DESC;
                 uint propType = 0;
                 uint bufSize = 512;
                 IntPtr buf = Marshal.AllocHGlobal((int)bufSize);
                 try {
-                    int cr = CM_Get_DevNode_PropertyW(devInst, ref KEY_BUS_REPORTED_DESC, out propType, buf, ref bufSize, 0);
+                    int cr = PnpTree.CM_Get_DevNode_PropertyW(devInst, ref propKey, out propType, buf, ref bufSize, 0);
                     if (cr == 0 && propType == 18 && bufSize > 2) {
                         string val = Marshal.PtrToStringUni(buf);
                         return (val != null) ? val.Trim() : "";
@@ -1852,23 +1870,35 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             }
 
             public static void SetIcon(Icon icon) {
+                Icon newIcon = null;
+                if (icon != null) {
+                    try { newIcon = (Icon)icon.Clone(); } catch { newIcon = null; }
+                }
+
                 lock (_lifecycleLock) {
-                    if (_ownedIcon != null) {
-                        try { _ownedIcon.Dispose(); } catch { }
-                        _ownedIcon = null;
-                    }
-                    if (icon != null) {
-                        try { _ownedIcon = (Icon)icon.Clone(); } catch { }
-                    }
-                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated && _ownedIcon != null) {
-                        Icon icoCopy = _ownedIcon;
+                    Icon oldIcon = _ownedIcon;
+                    _ownedIcon = newIcon;
+                    Form targetForm = _form;
+
+                    if (targetForm != null && !targetForm.IsDisposed && targetForm.IsHandleCreated) {
                         try {
-                            _form.BeginInvoke((Action)delegate() {
-                                if (_form != null && !_form.IsDisposed) {
-                                    _form.Icon = icoCopy;
+                            targetForm.BeginInvoke((Action)delegate() {
+                                try {
+                                    if (!targetForm.IsDisposed) {
+                                        targetForm.Icon = newIcon;
+                                    }
+                                } catch { } finally {
+                                    if (oldIcon != null && !object.ReferenceEquals(oldIcon, newIcon)) {
+                                        try { oldIcon.Dispose(); } catch { }
+                                    }
                                 }
                             });
+                            return;
                         } catch { }
+                    }
+
+                    if (oldIcon != null && !object.ReferenceEquals(oldIcon, newIcon)) {
+                        try { oldIcon.Dispose(); } catch { }
                     }
                 }
             }
@@ -1890,7 +1920,16 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                 }
 
                 _shuttingDown = false;
-                ManualResetEvent ready = new ManualResetEvent(false);
+                object readyLock = new object();
+                bool isReady = false;
+                Action signalReady = delegate() {
+                    lock (readyLock) {
+                        if (!isReady) {
+                            isReady = true;
+                            Monitor.PulseAll(readyLock);
+                        }
+                    }
+                };
 
                 _uiThread = new Thread(delegate() {
                     Font monoFont = null;
@@ -2079,11 +2118,11 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                         _form = f;
                         _rtb = rtb;
                         _flushTimer = timer;
-                        ready.Set();
+                        signalReady();
 
                         Application.Run(f);
                     } catch {
-                        ready.Set();
+                        signalReady();
                     } finally {
                         if (_flushTimer != null) {
                             try { _flushTimer.Stop(); _flushTimer.Dispose(); } catch { }
@@ -2103,8 +2142,15 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
                 _uiThread.Name = "WinUltix_ExpertConsoleUI";
                 _uiThread.Start();
 
-                ready.WaitOne(3000);
-                ready.Dispose();
+                lock (readyLock) {
+                    int startTick = Environment.TickCount;
+                    while (!isReady) {
+                        int elapsed = unchecked(Environment.TickCount - startTick);
+                        int remaining = 3000 - elapsed;
+                        if (remaining <= 0) break;
+                        Monitor.Wait(readyLock, remaining);
+                    }
+                }
             }
 
             public static bool Toggle() {
@@ -2194,7 +2240,30 @@ Add-Type -ReferencedAssemblies @("System.Windows.Forms", "System.Drawing") -Type
             }
         }
     }
-"@ -ErrorAction SilentlyContinue
+"@
+if (-not ([System.Management.Automation.PSTypeName]'WinUltix.NativeMethods').Type) {
+throw "WinUltix.NativeMethods type was not loaded after Add-Type."
+}
+} catch {
+$diagLines = [System.Collections.Generic.List[string]]::new()
+if ($null -ne $compileErrors) {
+foreach ($ce in @($compileErrors)) {
+$msg = if ($null -ne $ce) { $ce.ToString() } else { "" }
+if (-not [string]::IsNullOrWhiteSpace($msg) -and -not $diagLines.Contains($msg)) {
+[void]$diagLines.Add($msg)
+}
+}
+}
+$ex = $_.Exception
+while ($null -ne $ex) {
+if (-not [string]::IsNullOrWhiteSpace($ex.Message) -and -not $diagLines.Contains($ex.Message)) {
+[void]$diagLines.Add($ex.Message)
+}
+$ex = $ex.InnerException
+}
+$diagText = ($diagLines -join [Environment]::NewLine)
+throw "WinUltix C# runtime compilation failed (Core_Runtime.ps1):`n$diagText"
+}
 }
 function Read-HighResBitmapFromIco {
 param([Parameter(Mandatory=$true)][string]$IcoFilePath)
@@ -2246,10 +2315,17 @@ return $null
 function Initialize-WinUltixIcon {
 if ($null -ne $global:UltixAppIcon) { return }
 try {
-$hostExe = if (-not [string]::IsNullOrWhiteSpace($env:WINULTIX_HOST_EXE) -and (Test-Path -LiteralPath $env:WINULTIX_HOST_EXE)) {
-$env:WINULTIX_HOST_EXE
+$hostExe = $null
+if (-not [string]::IsNullOrWhiteSpace($env:WINULTIX_HOST_EXE) -and (Test-Path -LiteralPath $env:WINULTIX_HOST_EXE)) {
+$hostExe = $env:WINULTIX_HOST_EXE
 } else {
-[System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+$curProc = $null
+try {
+$curProc = [System.Diagnostics.Process]::GetCurrentProcess()
+$hostExe = $curProc.MainModule.FileName
+} finally {
+if ($null -ne $curProc) { $curProc.Dispose() }
+}
 }
 if ($hostExe -and $hostExe -notmatch '(?i)(powershell|pwsh|ise)\.exe$' -and (Test-Path -LiteralPath $hostExe)) {
 $global:UltixAppIcon     = [System.Drawing.Icon]::ExtractAssociatedIcon($hostExe)
@@ -2415,6 +2491,160 @@ $dirStack.Push($subDir)
 }
 return $totalBytes
 }
+function Remove-UltixDirectoryTree {
+param(
+[Parameter(Mandatory=$true)][string]$Path,
+[switch]$KeepRoot,
+[string]$Module = ""
+)
+$deleted    = 0
+$skipped    = 0
+[int64]$bytesFreed = 0
+$firstError = ""
+if ([string]::IsNullOrWhiteSpace($Path)) {
+return [PSCustomObject]@{ Deleted = 0; Skipped = 0; BytesFreed = [int64]0; FirstError = "" }
+}
+$isFile = [System.IO.File]::Exists($Path)
+$isDir  = [System.IO.Directory]::Exists($Path)
+if (-not $isFile -and -not $isDir) {
+return [PSCustomObject]@{ Deleted = 0; Skipped = 0; BytesFreed = [int64]0; FirstError = "" }
+}
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+$keepFlag = if ($KeepRoot.IsPresent) { " -KeepRoot" } else { "" }
+Write-UltixExpertCommand -CommandText "Remove-UltixDirectoryTree -Path '$Path'$keepFlag" -Module $Module
+}
+$stripMask = [int]([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System)
+if ($isFile) {
+try {
+[int64]$fLen = 0
+try { $fLen = ([System.IO.FileInfo]::new($Path)).Length } catch { $fLen = 0 }
+$fAttr = [int][System.IO.File]::GetAttributes($Path)
+if (($fAttr -band $stripMask) -ne 0) {
+$newAttr = $fAttr -band (-bnot $stripMask)
+if ($newAttr -eq 0) { $newAttr = [int][System.IO.FileAttributes]::Normal }
+[System.IO.File]::SetAttributes($Path, [System.IO.FileAttributes]$newAttr)
+}
+[System.IO.File]::Delete($Path)
+$deleted++
+$bytesFreed += $fLen
+} catch {
+$skipped++
+$firstError = $_.Exception.Message
+}
+} else {
+$rootNorm    = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+$walkStack   = [System.Collections.Generic.Stack[string]]::new()
+$dirOrder    = [System.Collections.Generic.Stack[string]]::new()
+$reparseDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$rootIsReparse = $false
+try {
+$rootAttr = [System.IO.File]::GetAttributes($Path)
+$rootIsReparse = (($rootAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+} catch {
+$skipped++
+$firstError = $_.Exception.Message
+}
+if ($rootIsReparse) {
+if (-not $KeepRoot.IsPresent) {
+[void]$reparseDirs.Add($Path)
+$dirOrder.Push($Path)
+}
+} elseif ($skipped -eq 0) {
+$walkStack.Push($Path)
+while ($walkStack.Count -gt 0) {
+$curDir = $walkStack.Pop()
+$dirOrder.Push($curDir)
+try {
+foreach ($subDir in [System.IO.Directory]::EnumerateDirectories($curDir)) {
+try {
+$subAttr = [System.IO.File]::GetAttributes($subDir)
+if (($subAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+[void]$reparseDirs.Add($subDir)
+$dirOrder.Push($subDir)
+} else {
+$walkStack.Push($subDir)
+}
+} catch {
+$skipped++
+if ([string]::IsNullOrEmpty($firstError)) { $firstError = $_.Exception.Message }
+}
+}
+} catch {
+$skipped++
+if ([string]::IsNullOrEmpty($firstError)) { $firstError = $_.Exception.Message }
+}
+}
+}
+while ($dirOrder.Count -gt 0) {
+$dir       = $dirOrder.Pop()
+$isReparse = $reparseDirs.Contains($dir)
+if (-not $isReparse) {
+try {
+foreach ($filePath in [System.IO.Directory]::EnumerateFiles($dir)) {
+try {
+[int64]$fLen = 0
+try { $fLen = ([System.IO.FileInfo]::new($filePath)).Length } catch { $fLen = 0 }
+$fAttr = [int][System.IO.File]::GetAttributes($filePath)
+if (($fAttr -band $stripMask) -ne 0) {
+$newAttr = $fAttr -band (-bnot $stripMask)
+if ($newAttr -eq 0) { $newAttr = [int][System.IO.FileAttributes]::Normal }
+[System.IO.File]::SetAttributes($filePath, [System.IO.FileAttributes]$newAttr)
+}
+[System.IO.File]::Delete($filePath)
+$deleted++
+$bytesFreed += $fLen
+} catch {
+$skipped++
+if ([string]::IsNullOrEmpty($firstError)) { $firstError = $_.Exception.Message }
+}
+}
+} catch {
+$skipped++
+if ([string]::IsNullOrEmpty($firstError)) { $firstError = $_.Exception.Message }
+}
+}
+$curNorm = [System.IO.Path]::GetFullPath($dir).TrimEnd('\')
+if ($KeepRoot.IsPresent -and [string]::Equals($curNorm, $rootNorm, [System.StringComparison]::OrdinalIgnoreCase)) {
+continue
+}
+$hasRemaining = $false
+if (-not $isReparse) {
+try {
+foreach ($remEntry in [System.IO.Directory]::EnumerateFileSystemEntries($dir)) {
+$hasRemaining = $true
+break
+}
+} catch {
+$hasRemaining = $false
+}
+}
+if ($hasRemaining) { continue }
+try {
+$dAttr = [int][System.IO.File]::GetAttributes($dir)
+if (($dAttr -band $stripMask) -ne 0) {
+[System.IO.File]::SetAttributes($dir, [System.IO.FileAttributes]($dAttr -band (-bnot $stripMask)))
+}
+[System.IO.Directory]::Delete($dir, $false)
+$deleted++
+} catch {
+$skipped++
+if ([string]::IsNullOrEmpty($firstError)) { $firstError = $_.Exception.Message }
+}
+}
+}
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+$freedMb = [math]::Round($bytesFreed / 1MB, 2)
+$errNote = if ($skipped -gt 0 -and -not [string]::IsNullOrEmpty($firstError)) { " | FirstError: $firstError" } else { "" }
+$ec      = if ($skipped -eq 0) { 0 } else { 1 }
+Write-UltixExpertResult -OutputText "Deleted: $deleted | Skipped: $skipped | Freed: ${freedMb} MB$errNote" -ExitCode $ec -Module $Module
+}
+return [PSCustomObject]@{
+Deleted    = $deleted
+Skipped    = $skipped
+BytesFreed = $bytesFreed
+FirstError = $firstError
+}
+}
 function Grant-UltixRegistryKeyAccess {
 param(
 [Parameter(Mandatory=$true)][string]$RegistryPath,
@@ -2522,6 +2752,117 @@ if ($PassThru.IsPresent) { return $true }
 if ($PassThru.IsPresent) { return $false }
 throw
 }
+}
+function Resolve-UltixRegHivePath {
+param([Parameter(Mandatory=$true)][string]$Path)
+if ([string]::IsNullOrWhiteSpace($Path)) {
+throw [System.ArgumentException]::new("Registry path cannot be empty.")
+}
+$trimmed = $Path.Trim()
+$baseHive   = $null
+$prefix     = ""
+$subKeyPath = ""
+if ($trimmed -match '^(?i)(HKLM:\\|Registry::HKEY_LOCAL_MACHINE\\)(.+)$') {
+$baseHive   = [Microsoft.Win32.Registry]::LocalMachine
+$prefix     = "HKLM:\"
+$subKeyPath = $matches[2].TrimEnd('\')
+} elseif ($trimmed -match '^(?i)(HKCU:\\|Registry::HKEY_CURRENT_USER\\)(.+)$') {
+$baseHive   = [Microsoft.Win32.Registry]::CurrentUser
+$prefix     = "HKCU:\"
+$subKeyPath = $matches[2].TrimEnd('\')
+} elseif ($trimmed -match '^(?i)(HKCR:\\|Registry::HKEY_CLASSES_ROOT\\)(.+)$') {
+$baseHive   = [Microsoft.Win32.Registry]::ClassesRoot
+$prefix     = "Registry::HKEY_CLASSES_ROOT\"
+$subKeyPath = $matches[2].TrimEnd('\')
+} elseif ($trimmed -match '^(?i)(HKU:\\|Registry::HKEY_USERS\\)(.+)$') {
+$baseHive   = [Microsoft.Win32.Registry]::Users
+$prefix     = "Registry::HKEY_USERS\"
+$subKeyPath = $matches[2].TrimEnd('\')
+} elseif ($trimmed -match '^(?i)(HKCC:\\|Registry::HKEY_CURRENT_CONFIG\\)(.+)$') {
+$baseHive   = [Microsoft.Win32.Registry]::CurrentConfig
+$prefix     = "Registry::HKEY_CURRENT_CONFIG\"
+$subKeyPath = $matches[2].TrimEnd('\')
+}
+if ($null -eq $baseHive -or [string]::IsNullOrWhiteSpace($subKeyPath)) {
+throw [System.ArgumentException]::new("Unsupported registry path format: $Path")
+}
+return [PSCustomObject]@{
+BaseHive   = $baseHive
+Prefix     = $prefix
+SubKeyPath = $subKeyPath
+}
+}
+function Resolve-UltixRegAncestorPath {
+param([Parameter(Mandatory=$true)][string]$Path)
+$hiveInfo = Resolve-UltixRegHivePath -Path $Path
+$probeRel = $hiveInfo.SubKeyPath
+while (-not [string]::IsNullOrWhiteSpace($probeRel)) {
+$exists   = $false
+$probeKey = $null
+try {
+$probeKey = $hiveInfo.BaseHive.OpenSubKey($probeRel, $false)
+if ($null -ne $probeKey) { $exists = $true }
+} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+$exists = $true
+} finally {
+if ($null -ne $probeKey) { $probeKey.Dispose() }
+}
+if ($exists) { return "$($hiveInfo.Prefix)$probeRel" }
+$lastSlash = $probeRel.LastIndexOf('\')
+if ($lastSlash -le 0) { break }
+$probeRel = $probeRel.Substring(0, $lastSlash)
+}
+return $Path
+}
+function Open-UltixWritableRegKey {
+param(
+[Parameter(Mandatory=$true)][string]$Path,
+[switch]$EscalateAcl,
+[string]$Module = ""
+)
+$hiveInfo = Resolve-UltixRegHivePath -Path $Path
+try {
+return $hiveInfo.BaseHive.OpenSubKey($hiveInfo.SubKeyPath, $true)
+} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+if (-not $EscalateAcl.IsPresent) {
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertResult -OutputText "Failed to open writable key '$Path': $($_.Exception.Message)" -ExitCode 1 -Module $Module
+}
+throw
+}
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertCommand -CommandText "Grant-UltixRegistryKeyAccess -RegistryPath '$Path'" -Module $Module
+}
+try {
+Grant-UltixRegistryKeyAccess -RegistryPath $Path
+$opened = $hiveInfo.BaseHive.OpenSubKey($hiveInfo.SubKeyPath, $true)
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertResult -OutputText "Opened writable key: $Path | ACL: Escalated" -ExitCode 0 -Module $Module
+}
+return $opened
+} catch {
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+}
+throw
+}
+}
+}
+function Get-UltixRegValueMap {
+param([Parameter(Mandatory=$true)][string]$Path)
+$map      = [ordered]@{}
+$hiveInfo = Resolve-UltixRegHivePath -Path $Path
+$regKey   = $null
+try {
+$regKey = $hiveInfo.BaseHive.OpenSubKey($hiveInfo.SubKeyPath, $false)
+if ($null -eq $regKey) { return $map }
+foreach ($valName in @($regKey.GetValueNames() | Sort-Object)) {
+$map[$valName] = $regKey.GetValue($valName)
+}
+} finally {
+if ($null -ne $regKey) { $regKey.Dispose() }
+}
+return $map
 }
 function Set-ProtectedServiceStart {
 param(
@@ -2752,11 +3093,9 @@ if ([string]::IsNullOrWhiteSpace($TargetPath)) {
 if ($PassThru.IsPresent) { return $false }
 return
 }
-try {
 [WinUltix.PrivilegeEnabler]::EnablePrivilege("SeTakeOwnershipPrivilege")
 [WinUltix.PrivilegeEnabler]::EnablePrivilege("SeRestorePrivilege")
 [WinUltix.PrivilegeEnabler]::EnablePrivilege("SeBackupPrivilege")
-} catch { }
 $ecOwner = Invoke-UltixExe -FilePath "icacls.exe" -Arguments @($TargetPath, "/setowner", "*S-1-5-32-544", "/T", "/C", "/Q") -Module $Module
 $ecGrant = Invoke-UltixExe -FilePath "icacls.exe" -Arguments @($TargetPath, "/grant", "*S-1-5-32-544:F", "/T", "/C", "/Q") -Module $Module
 if ($PassThru.IsPresent) {
@@ -2809,20 +3148,28 @@ if ($needsExplorerRestart) {
 Write-GUI " -> Policy change requires shell reload. Restarting explorer.exe..."
 [void](Stop-UltixProcess -Name "explorer" -Module $Module)
 Start-Sleep -Milliseconds 400
-$expProcs = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-if ($expProcs.Count -eq 0) {
+Restart-UltixExplorerSafe -Module $Module
+} else {
+Write-GUI " -> Shell & Taskbar refreshed live via Win32 WM_SETTINGCHANGE / SHChangeNotify."
+}
+}
+function Restart-UltixExplorerSafe {
+param([string]$Module = "CORE")
+$expProcs  = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
+$isRunning = ($expProcs.Count -gt 0)
+try {
+if ($isRunning) { return }
+} finally {
+foreach ($ep in $expProcs) {
+if ($null -ne $ep) { $ep.Dispose() }
+}
+}
 try {
 [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
 Start-Process -FilePath "explorer.exe" -ErrorAction Stop
 } -SuccessOutput "Explorer shell restarted" -Module $Module)
 } catch {
 Write-GUI "    [!] Failed to restart explorer.exe: $($_.Exception.Message)"
-}
-} else {
-foreach ($ep in $expProcs) { if ($null -ne $ep) { $ep.Dispose() } }
-}
-} else {
-Write-GUI " -> Shell & Taskbar refreshed live via Win32 WM_SETTINGCHANGE / SHChangeNotify."
 }
 }
 function Format-UltixDeviceName {
@@ -2892,6 +3239,149 @@ $clean = $basePart
 }
 return $clean.Trim()
 }
+$script:UltixCoreMasks   = $null
+$script:UltixCpuTopology = $null
+function Get-UltixPhysicalCoreMasks {
+if ($null -eq $script:UltixCoreMasks) {
+$cores = @([WinUltix.CpuTopology]::GetProcessorCores())
+if ($cores.Count -gt 0) {
+$script:UltixCoreMasks = @($cores | ForEach-Object { [int64]$_.Mask })
+} else {
+$lpCount  = [math]::Min(64, [Environment]::ProcessorCount)
+$fallback = [System.Collections.Generic.List[int64]]::new()
+for ($i = 0; $i -lt $lpCount; $i += 2) {
+$m = ([int64]1 -shl $i)
+if (($i + 1) -lt $lpCount) { $m = $m -bor ([int64]1 -shl ($i + 1)) }
+$fallback.Add($m)
+}
+$script:UltixCoreMasks = @($fallback)
+}
+}
+return $script:UltixCoreMasks
+}
+function Get-CPUTopologyProfile {
+if ($null -ne $script:UltixCpuTopology) {
+return $script:UltixCpuTopology
+}
+$nativeCores  = @([WinUltix.CpuTopology]::GetProcessorCores())
+$nativeCaches = @([WinUltix.CpuTopology]::GetL3Caches())
+$logical = [int][Environment]::ProcessorCount
+$cores   = if ($nativeCores.Count -gt 0) { $nativeCores.Count } else { [math]::Max(1, [int]($logical / 2)) }
+$smt     = ($logical -gt $cores)
+$name = (Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\CentralProcessor\0" -Name "ProcessorNameString" -ErrorAction SilentlyContinue).ProcessorNameString
+if ([string]::IsNullOrWhiteSpace($name)) { $name = "Unknown CPU" }
+$profileResult = $null
+if ($nativeCores.Count -ge 6) {
+$effClasses = @($nativeCores | Select-Object -ExpandProperty EfficiencyClass -Unique | Sort-Object)
+if ($effClasses.Count -gt 1) {
+$maxEff = $effClasses[$effClasses.Count - 1]
+[int64]$eCoreMask = 0
+$eCoreCount = 0
+foreach ($c in $nativeCores) {
+if ($c.EfficiencyClass -lt $maxEff) {
+$eCoreMask = $eCoreMask -bor $c.Mask
+$eCoreCount++
+}
+}
+if ($eCoreMask -gt 0) {
+$profileResult = [PSCustomObject]@{
+IsSupported = $true
+Mask        = [System.IntPtr]$eCoreMask
+Label       = "Intel Hybrid ($eCoreCount E-Cores)"
+CoreDesc    = "E-Core Cluster (Mask: 0x$($eCoreMask.ToString('X')))"
+SmtEnabled  = $smt
+}
+}
+}
+}
+if ($null -eq $profileResult -and $name -match "AMD" -and $cores -eq 8) {
+[int64]$c01Mask = if ($nativeCores.Count -ge 2) {
+$nativeCores[0].Mask -bor $nativeCores[1].Mask
+} elseif ($smt) { 15 } else { 3 }
+$desc = if ($smt) { "Cores 0-1 (Threads 0-3)" } else { "Cores 0-1 (No SMT)" }
+$profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$c01Mask; Label = "AMD 8C Single-CCD"; CoreDesc = $desc; SmtEnabled = $smt }
+}
+if ($null -eq $profileResult -and $name -match "AMD" -and $cores -gt 8 -and $logical -ge 12) {
+if ($nativeCaches.Count -ge 2) {
+$sortedL3 = @($nativeCaches | Sort-Object SizeBytes)
+$smallestL3 = $sortedL3[0]
+$largestL3  = $sortedL3[$sortedL3.Count - 1]
+$isAsymmetricX3D = ($largestL3.SizeBytes -gt $smallestL3.SizeBytes)
+$targetDomain = if ($isAsymmetricX3D) { $smallestL3 } else { $nativeCaches[$nativeCaches.Count - 1] }
+$tailMask = [WinUltix.CpuTopology]::GetTailThreadsMask($targetDomain.Mask, 4)
+if ($tailMask -eq 0) { $tailMask = $targetDomain.Mask }
+$l3MB = [math]::Round($targetDomain.SizeBytes / 1MB, 0)
+$labelStr = if ($isAsymmetricX3D) { "AMD Dual-CCD X3D" } else { "AMD Dual-CCD" }
+$profileResult = [PSCustomObject]@{
+IsSupported = $true
+Mask        = [System.IntPtr]$tailMask
+Label       = $labelStr
+CoreDesc    = "Secondary CCD (${l3MB}MB L3 Tail, Mask: 0x$($tailMask.ToString('X')))"
+SmtEnabled  = $smt
+}
+} else {
+$shift = [math]::Max(0, ($logical - 4))
+$maskVal = [int64]15 -shl $shift
+$profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$maskVal; Label = "AMD Dual-CCD"; CoreDesc = "CCD1 Tail (Threads $shift-$($logical - 1))"; SmtEnabled = $smt }
+}
+}
+if ($null -eq $profileResult -and $cores -ge 6 -and $logical -ge 8) {
+$shift = [math]::Max(0, ($logical - 4))
+$maskVal = [int64]15 -shl $shift
+$profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$maskVal; Label = "Multi-Core CPU"; CoreDesc = "Tail Threads ($shift-$($logical - 1))"; SmtEnabled = $smt }
+}
+if ($null -eq $profileResult) {
+$profileResult = [PSCustomObject]@{ IsSupported = $false; Mask = [System.IntPtr]15; Label = "Standard (<6C - Lasso Off)"; CoreDesc = "N/A"; SmtEnabled = $smt }
+}
+$script:UltixCpuTopology = $profileResult
+return $script:UltixCpuTopology
+}
+function ConvertTo-UltixCoreMaskUInt64 {
+param([AllowNull()]$Mask)
+if ($null -eq $Mask) { return [uint64]0 }
+if ($Mask -is [uint64]) { return [uint64]$Mask }
+if ($Mask -is [uint32] -or $Mask -is [uint16] -or $Mask -is [byte]) { return [uint64]$Mask }
+if ($Mask -is [System.IntPtr]) {
+return [System.BitConverter]::ToUInt64([System.BitConverter]::GetBytes([int64]$Mask.ToInt64()), 0)
+}
+if ($Mask -is [int32]) {
+return [uint64][System.BitConverter]::ToUInt32([System.BitConverter]::GetBytes([int32]$Mask), 0)
+}
+return [System.BitConverter]::ToUInt64([System.BitConverter]::GetBytes([int64]$Mask), 0)
+}
+function Get-UltixAffinityOverrideMask {
+param([AllowNull()]$RawValue)
+if ($null -eq $RawValue) { return [uint64]0 }
+if ($RawValue -is [byte[]]) {
+if ($RawValue.Length -eq 0) { return [uint64]0 }
+$buf = New-Object byte[] 8
+$copyLen = [math]::Min(8, $RawValue.Length)
+[System.Array]::Copy($RawValue, 0, $buf, 0, $copyLen)
+return [System.BitConverter]::ToUInt64($buf, 0)
+}
+if ($RawValue -is [System.Array]) {
+if ($RawValue.Length -eq 0) { return [uint64]0 }
+$buf = New-Object byte[] 8
+$copyLen = [math]::Min(8, $RawValue.Length)
+for ($i = 0; $i -lt $copyLen; $i++) {
+$buf[$i] = [byte]$RawValue[$i]
+}
+return [System.BitConverter]::ToUInt64($buf, 0)
+}
+if ($RawValue -is [string]) {
+$s = $RawValue.Trim()
+if ([string]::IsNullOrWhiteSpace($s)) { return [uint64]0 }
+if ($s -match '^(?i)0x([0-9a-f]+)$') {
+return [System.Convert]::ToUInt64($matches[1], 16)
+}
+[uint64]$uOut = 0
+if ([uint64]::TryParse($s, [ref]$uOut)) { return $uOut }
+[int64]$iOut = 0
+if ([int64]::TryParse($s, [ref]$iOut)) { return (ConvertTo-UltixCoreMaskUInt64 -Mask $iOut) }
+return [uint64]0
+}
+return (ConvertTo-UltixCoreMaskUInt64 -Mask $RawValue)
+}
 function Write-UltixExpertCommand {
 param(
 [Parameter(Mandatory=$true)][string]$CommandText,
@@ -2915,13 +3405,76 @@ $color = if ($ExitCode -eq 0) { "90" } else { "91" }
 $cleanOut = if ([string]::IsNullOrWhiteSpace($OutputText)) { "OK (No stdout)" } else { $OutputText.Trim() }
 [WinUltix.ExpertConsole]::WriteLine("[$ts] $modPad|-> [EXIT: $ExitCode] $cleanOut", $color)
 }
+function New-UltixRegKey {
+param(
+[Parameter(Mandatory=$true)][string]$Path,
+[string]$Module = "CORE",
+[switch]$EscalateAcl
+)
+$hiveInfo = Resolve-UltixRegHivePath -Path $Path
+$probeKey = $null
+$alreadyPresent = $false
+try {
+$probeKey = $hiveInfo.BaseHive.OpenSubKey($hiveInfo.SubKeyPath, $false)
+if ($null -ne $probeKey) { $alreadyPresent = $true }
+} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+$alreadyPresent = $false
+} finally {
+if ($null -ne $probeKey) { $probeKey.Dispose() }
+}
+if ($alreadyPresent) { return }
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertCommand -CommandText "New-Item -Path '$Path' -Force" -Module $Module
+}
+$escalated = $false
+$created   = $null
+try {
+try {
+$created = $hiveInfo.BaseHive.CreateSubKey($hiveInfo.SubKeyPath)
+} finally {
+if ($null -ne $created) { $created.Dispose(); $created = $null }
+}
+} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+if (-not $EscalateAcl.IsPresent) {
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+}
+throw
+}
+$escalated = $true
+try {
+$grantTarget = Resolve-UltixRegAncestorPath -Path $Path
+Grant-UltixRegistryKeyAccess -RegistryPath $grantTarget
+try {
+$created = $hiveInfo.BaseHive.CreateSubKey($hiveInfo.SubKeyPath)
+} finally {
+if ($null -ne $created) { $created.Dispose(); $created = $null }
+}
+} catch {
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+}
+throw
+}
+} catch {
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+}
+throw
+}
+if (-not [string]::IsNullOrWhiteSpace($Module)) {
+$aclSuffix = if ($escalated) { " | ACL: Escalated" } else { "" }
+Write-UltixExpertResult -OutputText "Created key: $Path$aclSuffix" -ExitCode 0 -Module $Module
+}
+}
 function Set-UltixRegValue {
 param(
 [Parameter(Mandatory=$true)][string]$Path,
 [AllowEmptyString()][string]$Name = "",
-[Parameter(Mandatory=$true)]$Value,
+[Parameter(Mandatory=$true)][AllowEmptyString()][AllowEmptyCollection()]$Value,
 [string]$Type = "DWord",
-[string]$Module = "CORE"
+[string]$Module = "CORE",
+[switch]$EscalateAcl
 )
 $isDefaultVal = ($Name -eq "" -or $Name -eq "(Default)")
 $fmtVal = if ($Type -eq "Binary" -and $Value -is [byte[]]) {
@@ -2939,24 +3492,52 @@ Write-UltixExpertCommand -CommandText "Set-Item -LiteralPath '$Path' -Value $fmt
 } else {
 Write-UltixExpertCommand -CommandText "Set-ItemProperty -LiteralPath '$Path' -Name '$Name' -Value $fmtVal -Type $Type -Force" -Module $Module
 }
-try {
+$writeCore = {
 if (-not (Test-Path -LiteralPath $Path)) {
-New-Item -Path $Path -Force -ErrorAction Stop | Out-Null
+$createdKey = $null
+try {
+$hiveInfo   = Resolve-UltixRegHivePath -Path $Path
+$createdKey = $hiveInfo.BaseHive.CreateSubKey($hiveInfo.SubKeyPath)
+} finally {
+if ($null -ne $createdKey -and $createdKey -is [System.IDisposable]) { $createdKey.Dispose() }
+}
 }
 if ($isDefaultVal) {
 Set-Item -LiteralPath $Path -Value ([string]$Value) -Force -ErrorAction Stop | Out-Null
-Write-UltixExpertResult -OutputText "(Default) = '$Value'" -ExitCode 0 -Module $Module
 } else {
 $writeVal = $Value
 if ($Type -eq "DWord" -and ($writeVal -is [long] -or $writeVal -is [uint32] -or $writeVal -is [uint64]) -and $writeVal -gt [int]::MaxValue -and $writeVal -le [uint32]::MaxValue) {
 $writeVal = [BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$writeVal), 0)
 }
 Set-ItemProperty -LiteralPath $Path -Name $Name -Value $writeVal -Type $Type -Force -ErrorAction Stop | Out-Null
-Write-UltixExpertResult -OutputText "$Name = $fmtVal ($Type)" -ExitCode 0 -Module $Module
+}
+}
+$escalated = $false
+try {
+& $writeCore
+} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+if (-not $EscalateAcl.IsPresent) {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+throw
+}
+$escalated = $true
+try {
+$grantTarget = Resolve-UltixRegAncestorPath -Path $Path
+Grant-UltixRegistryKeyAccess -RegistryPath $grantTarget
+& $writeCore
+} catch {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+throw
 }
 } catch {
 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
 throw
+}
+$aclSuffix = if ($escalated) { " | ACL: Escalated" } else { "" }
+if ($isDefaultVal) {
+Write-UltixExpertResult -OutputText "(Default) = '$Value'$aclSuffix" -ExitCode 0 -Module $Module
+} else {
+Write-UltixExpertResult -OutputText "$Name = $fmtVal ($Type)$aclSuffix" -ExitCode 0 -Module $Module
 }
 }
 function Remove-UltixRegItem {
@@ -2964,7 +3545,8 @@ param(
 [Parameter(Mandatory=$true)][string]$Path,
 [AllowEmptyString()][string]$Name = "",
 [switch]$IgnoreMissing,
-[string]$Module = "CORE"
+[string]$Module = "CORE",
+[switch]$EscalateAcl
 )
 $isKeyDelete = [string]::IsNullOrEmpty($Name)
 if (-not (Test-Path -LiteralPath $Path)) {
@@ -2975,17 +3557,39 @@ Write-UltixExpertCommand -CommandText "Remove-Item -LiteralPath '$Path' -Recurse
 } else {
 Write-UltixExpertCommand -CommandText "Remove-ItemProperty -LiteralPath '$Path' -Name '$Name' -Force" -Module $Module
 }
-try {
+$removeCore = {
 if ($isKeyDelete) {
 Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop | Out-Null
-Write-UltixExpertResult -OutputText "Deleted key: $Path" -ExitCode 0 -Module $Module
 } else {
 Remove-ItemProperty -LiteralPath $Path -Name $Name -Force -ErrorAction Stop | Out-Null
-Write-UltixExpertResult -OutputText "Deleted value: $Name" -ExitCode 0 -Module $Module
 }
+}
+$escalated = $false
+try {
+& $removeCore
 } catch [System.Management.Automation.PSArgumentException], [System.Management.Automation.ItemNotFoundException] {
 if ($IgnoreMissing.IsPresent) {
 Write-UltixExpertResult -OutputText "Already absent (No-op)" -ExitCode 0 -Module $Module
+return
+}
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+throw
+} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+if (-not $EscalateAcl.IsPresent) {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+throw
+}
+$escalated = $true
+try {
+if ($isKeyDelete) {
+Grant-UltixRegistryKeyAccess -RegistryPath $Path -Recursive
+} else {
+Grant-UltixRegistryKeyAccess -RegistryPath $Path
+}
+& $removeCore
+} catch [System.Management.Automation.PSArgumentException], [System.Management.Automation.ItemNotFoundException] {
+if ($IgnoreMissing.IsPresent) {
+Write-UltixExpertResult -OutputText "Already absent (No-op) | ACL: Escalated" -ExitCode 0 -Module $Module
 return
 }
 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
@@ -2994,12 +3598,23 @@ throw
 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
 throw
 }
+} catch {
+Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
+throw
+}
+$aclSuffix = if ($escalated) { " | ACL: Escalated" } else { "" }
+if ($isKeyDelete) {
+Write-UltixExpertResult -OutputText "Deleted key: $Path$aclSuffix" -ExitCode 0 -Module $Module
+} else {
+Write-UltixExpertResult -OutputText "Deleted value: $Name$aclSuffix" -ExitCode 0 -Module $Module
+}
 }
 function Invoke-UltixExe {
 param(
 [Parameter(Mandatory=$true)][string]$FilePath,
 [string[]]$Arguments = @(),
-[string]$Module = "CORE"
+[string]$Module = "CORE",
+[switch]$CaptureOutput
 )
 $argLine = ($Arguments | ForEach-Object {
 if ($_ -eq "") {
@@ -3040,6 +3655,13 @@ $stderr
 $cleanOut = ($rawMsg -replace '\x00', '' -replace '\s+', ' ').Trim()
 if ($cleanOut.Length -gt 180) { $cleanOut = $cleanOut.Substring(0, 177) + "..." }
 Write-UltixExpertResult -OutputText $cleanOut -ExitCode $ec -Module $Module
+if ($CaptureOutput.IsPresent) {
+return [PSCustomObject]@{
+ExitCode = [int]$ec
+StdOut   = if ($null -ne $stdout) { $stdout } else { "" }
+StdErr   = if ($null -ne $stderr) { $stderr } else { "" }
+}
+}
 return $ec
 } catch {
 $errMsg = $_.Exception.Message
@@ -3214,20 +3836,6 @@ Summary  = "Reverts all active adapters to router/ISP DHCP DNS and clears DoH lo
 }
 }
 }
-function Format-UltixDnsDescription {
-param([AllowEmptyString()][string]$Provider)
-$catalog = Get-UltixDnsCatalog
-if ([string]::IsNullOrWhiteSpace($Provider) -or -not $catalog.Contains($Provider)) {
-return "Select a hardened or parental-control DNS profile, then click Apply DNS."
-}
-$cfg = $catalog[$Provider]
-if ($cfg.Category -eq "Dhcp") {
-return "[DNS] $Provider $($cfg.Badge)`r`n$($cfg.Summary)`r`nClears static IPv4/IPv6 NameServer entries & Dnscache DoH policies on all active NICs."
-}
-$v4Text = ($cfg.IPv4 -join ", ")
-$v6Text = if (@($cfg.IPv6).Count -gt 0) { ($cfg.IPv6 -join ", ") } else { "Not offered (IPv4-only; disable DHCPv6 if needed)" }
-return "[DNS] $Provider $($cfg.Badge) - $($cfg.Summary)`r`nIPv4: $v4Text | IPv6: $v6Text`r`nDoH : $($cfg.Template)"
-}
 function Get-UltixActiveNetworkAdapters {
 $dnsCatalog = Get-UltixDnsCatalog
 $ipToProvider = @{}
@@ -3302,11 +3910,12 @@ param(
 [int]$PollIntervalMs = 150
 )
 if ($null -ne $UltixSync) {
-$prevLock = $UltixSync.LockProgress
-$prevProg = $UltixSync.Progress
+$prevLock  = $UltixSync.LockProgress
+$prevProg  = $UltixSync.Progress
+$nestedOut = [System.Management.Automation.PSDataCollection[PSObject]]::new()
 $UltixSync.LockProgress = $true
 try {
-$nestedOut = & $ScriptBlock @Arguments
+& $ScriptBlock @Arguments | ForEach-Object { $nestedOut.Add($_) }
 if ($null -ne $OnComplete) { & $OnComplete $nestedOut }
 } catch {
 $errDetail = $_.Exception.Message
@@ -3322,6 +3931,7 @@ if ($null -ne $OnError) {
 & $OnError $errDetail
 }
 } finally {
+if ($null -ne $nestedOut) { try { $nestedOut.Dispose() } catch { } }
 $UltixSync.LockProgress = $prevLock
 $UltixSync.Progress     = $prevProg
 }
@@ -3343,16 +3953,86 @@ $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefau
 $fnRoster = if ($null -ne $Global:UltixToolkitFunctions -and $Global:UltixToolkitFunctions.Count -gt 0) {
 $Global:UltixToolkitFunctions
 } else {
-@("Get-UltixUserProfiles", "Get-UltixFastSize", "Set-ProtectedServiceStart", "Get-UltixPowerAcIndex")
+@(
+"Get-UltixUserProfiles",
+"Get-UltixFastSize",
+"Remove-UltixDirectoryTree",
+"Grant-UltixRegistryKeyAccess",
+"Resolve-UltixRegHivePath",
+"Resolve-UltixRegAncestorPath",
+"Open-UltixWritableRegKey",
+"Get-UltixRegValueMap",
+"Set-ProtectedServiceStart",
+"Stop-UltixService",
+"Stop-UltixProcess",
+"Unlock-UltixTrustedInstaller",
+"Grant-UltixDirectoryAdminAccess",
+"Get-UltixPowerAcIndex",
+"Update-ShellEnvironment",
+"Restart-UltixExplorerSafe",
+"Format-UltixDeviceName",
+"Get-UltixPhysicalCoreMasks",
+"Get-CPUTopologyProfile",
+"ConvertTo-UltixCoreMaskUInt64",
+"Get-UltixAffinityOverrideMask",
+"Write-UltixExpertCommand",
+"Write-UltixExpertResult",
+"New-UltixRegKey",
+"Set-UltixRegValue",
+"Remove-UltixRegItem",
+"Invoke-UltixExe",
+"Invoke-UltixStep",
+"Get-UltixDnsCatalog",
+"Get-UltixActiveNetworkAdapters",
+"Invoke-AsyncTask",
+"Get-UltixTaskResult",
+"Invoke-RegistryAudit",
+"Invoke-ApplyRegistry"
+)
 }
+$uiExcludeRegex = '^(?i)(' + (@(
+'Write-GUI',
+'Update-Progress',
+'Show-Description',
+'Restore-Log',
+'Set-UltixRebootRequired',
+'Update-DNSLabel',
+'Initialize-Z.*UI',
+'Show-.*',
+'New-Ultix(Button|ActionRow)',
+'Set-UltixFontScale',
+'Get-Ultix.*Font',
+'Write-UltixSystemBanner',
+'Enable-WinUltixDarkTitleBar',
+'Enable-UltixDoubleBuffer',
+'Initialize-WinUltixIcon',
+'Read-HighResBitmapFromIco',
+'Invoke-UltixAuditFlow',
+'Export-WinUltixProfile',
+'Import-WinUltixProfile',
+'Confirm-Z6Operation',
+'New-PreFlightShortcut',
+'Update-UltixDpcMonitorUI',
+'Update-NetworkModalList',
+'Format-UltixDnsDescription',
+'Clear-NetworkStack',
+'Clear-ShellIconCache',
+'Invoke-(GarbageCollector|InteractiveCleanup|Remove(Bloatware|Capabilities|CapabilityStubs|OneDrive)|StartMenuAudit|SystemHealthAudit|WMIAudit)',
+'Optimize-WinSXS',
+'Remove-GhostServices',
+'Repair-.*',
+'Start-(Classic.*|ExternalConsoleAsync|NetworkOptimizationAsync)',
+'Write-UltixDpcReport',
+'.*_Worker'
+) -join '|') + ')$'
 foreach ($fnName in $fnRoster) {
-if ($fnName -in @("Write-GUI", "Update-Progress", "Show-Description", "Restore-Log", "Set-UltixRebootRequired")) { continue }
+if ($fnName -match $uiExcludeRegex) { continue }
 $cmd = Get-Command -Name $fnName -CommandType Function -ErrorAction SilentlyContinue
 if ($null -ne $cmd) {
 $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList $fnName, $cmd.Definition))
 }
 }
-$iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList "Write-GUI", 'param([AllowEmptyString()][string]$Message, [switch]$DeferUpdate) if ($null -ne $UltixSync -and -not [string]::IsNullOrWhiteSpace($Message)) { $UltixSync.Logs.Enqueue($Message) }'))
+$iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList "Write-GUI", 'param([AllowEmptyString()][string]$Message = "", [switch]$DeferUpdate) if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Message) }'))
 $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList "Update-Progress", 'param([int]$Percent) if ($null -ne $UltixSync -and -not $UltixSync.LockProgress) { $UltixSync.Progress = $Percent }'))
 $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList "Set-UltixRebootRequired", 'param([string]$Reason = "Pending Changes") if ($null -ne $UltixSync -and $null -ne $UltixSync.RebootReasons) { $UltixSync.RebootReasons.Enqueue($Reason) }'))
 if ($null -eq $global:UltixActiveTasks) {
@@ -3393,24 +4073,41 @@ LastProgress = -1
 $timer.Tag = $taskEntry
 [void]$global:UltixActiveTasks.Add($taskEntry)
 } catch {
+$initErr = $_.Exception.Message
+if ($null -ne $_.Exception.InnerException -and -not [string]::IsNullOrWhiteSpace($_.Exception.InnerException.Message)) {
+$initErr = $_.Exception.InnerException.Message
+}
+if ($null -ne $taskEntry -and $null -ne $global:UltixActiveTasks) {
+[void]$global:UltixActiveTasks.Remove($taskEntry)
+}
+if ($null -ne $timer) { try { $timer.Stop(); $timer.Dispose() } catch { } }
 if ($null -ne $ps) { try { $ps.Dispose() } catch { } }
-if ($null -ne $runspace) { try { $runspace.Close(); $runspace.Dispose() } catch { } }
+if ($null -ne $runspace) {
+try { $runspace.Close() } catch { }
+try { $runspace.Dispose() } catch { }
+}
 foreach ($ctrl in $ControlsToDisable) {
 if ($null -ne $ctrl -and -not $ctrl.IsDisposed) { $ctrl.Enabled = $true }
 }
-Write-GUI "  [ERROR] Failed to initialize background Runspace: $($_.Exception.Message)"
+Write-GUI "  [ERROR] Failed to initialize background Runspace: $initErr"
+Write-UltixExpertResult -OutputText "Failed to initialize background Runspace: $initErr" -ExitCode 1 -Module "CORE"
+if ($null -ne $OnError) {
+& $OnError $initErr
+}
 return
 }
 $timer.Add_Tick({
 $state = $this.Tag
 $sync  = $state.SyncContext
+$drainSyncQueues = {
+param($SyncCtx)
 $dequeuedAny = $false
 $logLine = $null
-while ($sync.Logs.TryDequeue([ref]$logLine)) {
-if ($sync.TrackFailureLogs -and
+while ($SyncCtx.Logs.TryDequeue([ref]$logLine)) {
+if ($SyncCtx.TrackFailureLogs -and
 $logLine -notmatch '^\s*\[ERROR\]\s*(Nested task failed|Category '')' -and
 $logLine -match '(?i)\[ERROR\]|\[\!\]\s*(Failed|Error|Missing|Unknown|No active|Access denied|Partial)|\[\!\].*\b(failed|access denied|not synced)\b|^\s*\[-\]\s') {
-$sync.TrackedFailures++
+$SyncCtx.TrackedFailures++
 }
 Write-GUI -Message $logLine -DeferUpdate
 $dequeuedAny = $true
@@ -3420,9 +4117,11 @@ $global:infoBox.ScrollToCaret()
 $global:infoBox.Update()
 }
 $rbReason = $null
-while ($sync.RebootReasons.TryDequeue([ref]$rbReason)) {
+while ($SyncCtx.RebootReasons.TryDequeue([ref]$rbReason)) {
 Set-UltixRebootRequired -Reason $rbReason
 }
+}
+& $drainSyncQueues $sync
 if (-not $sync.LockProgress -and $sync.Progress -ge 0 -and $sync.Progress -ne $state.LastProgress) {
 $state.LastProgress = $sync.Progress
 Update-Progress $sync.Progress
@@ -3437,7 +4136,7 @@ $taskOutput = $state.PS.EndInvoke($state.AsyncResult)
 } catch {
 $taskError = $_
 } finally {
-if ($state.PS.HadErrors -and $state.PS.Streams.Error.Count -gt 0) {
+if ($null -ne $state.PS -and $state.PS.HadErrors -and $state.PS.Streams.Error.Count -gt 0) {
 foreach ($errRec in $state.PS.Streams.Error) {
 $errMsg = if ($null -ne $errRec.Exception -and -not [string]::IsNullOrWhiteSpace($errRec.Exception.Message)) {
 $errRec.Exception.Message
@@ -3449,35 +4148,19 @@ $nonTermErrors.Add($errMsg)
 }
 }
 }
-$dequeuedFinal = $false
-while ($sync.Logs.TryDequeue([ref]$logLine)) {
-if ($sync.TrackFailureLogs -and
-$logLine -notmatch '^\s*\[ERROR\]\s*(Nested task failed|Category '')' -and
-$logLine -match '(?i)\[ERROR\]|\[\!\]\s*(Failed|Error|Missing|Unknown|No active|Access denied|Partial)|\[\!\].*\b(failed|access denied|not synced)\b|^\s*\[-\]\s') {
-$sync.TrackedFailures++
-}
-Write-GUI -Message $logLine -DeferUpdate
-$dequeuedFinal = $true
-}
-$rbReasonFinal = $null
-while ($sync.RebootReasons.TryDequeue([ref]$rbReasonFinal)) {
-Set-UltixRebootRequired -Reason $rbReasonFinal
-}
-if ($dequeuedFinal -and $null -ne $global:infoBox -and -not $global:infoBox.IsDisposed) {
-$global:infoBox.ScrollToCaret()
-$global:infoBox.Update()
-}
+& $drainSyncQueues $sync
 if ($null -ne $global:UltixActiveTasks) {
 [void]$global:UltixActiveTasks.Remove($state)
 }
-$state.PS.Dispose()
-$state.Runspace.Close()
-$state.Runspace.Dispose()
-$this.Dispose()
+try { if ($null -ne $state.PS) { $state.PS.Dispose() } } catch { }
+try { if ($null -ne $state.Runspace) { $state.Runspace.Close() } } catch { }
+try { if ($null -ne $state.Runspace) { $state.Runspace.Dispose() } } catch { }
+try { $this.Dispose() } catch { }
 foreach ($ctrl in $state.Controls) {
 if ($null -ne $ctrl -and -not $ctrl.IsDisposed) { $ctrl.Enabled = $true }
 }
 }
+try {
 if ($nonTermErrors.Count -gt 0) {
 if ($sync.TrackFailureLogs) {
 $sync.TrackedFailures += $nonTermErrors.Count
@@ -3510,84 +4193,419 @@ return
 if ($null -ne $state.OnComplete) {
 & $state.OnComplete $taskOutput
 }
+} finally {
+if ($null -ne $taskOutput -and $taskOutput -is [System.IDisposable]) {
+try { $taskOutput.Dispose() } catch { }
+}
+}
 })
 $timer.Start()
 }
-function Invoke-UltixAuditFlow {
+function Get-UltixTaskResult {
 param(
-[Parameter(Mandatory=$true)][string]$ScannerFunction,
-[array]$ScannerArguments = @(),
-[Parameter(Mandatory=$true)][string]$AuditLabel,
-[string]$ModalTitle = "",
-[string]$ModalDescription = "",
-[string]$ExecutorFunction = "",
-[hashtable]$ExecutorExtraParams = @{},
-[scriptblock]$PostExecuteScript = $null,
+[AllowNull()]$Output,
+[Parameter(Mandatory=$true)][string]$MarkerProperty
+)
+if ($null -eq $Output -or [string]::IsNullOrWhiteSpace($MarkerProperty)) { return $null }
+$items = @($Output)
+for ($i = $items.Count - 1; $i -ge 0; $i--) {
+$item = $items[$i]
+if ($null -eq $item) { continue }
+$isCustom = ($item -is [PSCustomObject]) -or ($null -ne $item.PSObject -and $item.PSObject.BaseObject -is [PSCustomObject])
+if ($isCustom -and $null -ne $item.PSObject -and $null -ne $item.PSObject.Properties[$MarkerProperty]) {
+return $item
+}
+}
+return $null
+}
+function Invoke-RegistryAudit {
+param([array]$Rules)
+$results  = [System.Collections.Generic.List[PSCustomObject]]::new()
+$keyCache = @{}
+$testRegEntry = {
+param(
+[hashtable]$Entry,
+[hashtable]$Cache
+)
+$readRegValue = {
+param([string]$TargetPath, [string]$ValName, [string]$ValType, [hashtable]$KeyMap)
+if (-not $KeyMap.ContainsKey($TargetPath)) {
+$KeyMap[$TargetPath] = if (Test-Path -LiteralPath $TargetPath) {
+Get-Item -LiteralPath $TargetPath -ErrorAction SilentlyContinue
+} else {
+$null
+}
+}
+$rk = $KeyMap[$TargetPath]
+if ($null -eq $rk) {
+return @{ Key = $null; Exists = $false; Value = $null }
+}
+$lookup = if ($ValName -eq "" -or $ValName -eq "(Default)") { "" } else { $ValName }
+$raw    = $rk.GetValue($lookup, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+if ($null -eq $raw) {
+return @{ Key = $rk; Exists = $false; Value = $null }
+}
+$norm = if ($ValType -eq "DWord" -and $raw -is [int] -and $raw -lt 0) {
+[BitConverter]::ToUInt32([BitConverter]::GetBytes($raw), 0)
+} else {
+$raw
+}
+return @{ Key = $rk; Exists = $true; Value = $norm }
+}
+$entryDetected = $true
+$readRes       = & $readRegValue $Entry.Path $Entry.Name $Entry.Type $Cache
+$regKey        = $readRes.Key
+$valueExists   = $readRes.Exists
+$currentValue  = $readRes.Value
+if (-not $valueExists -and $Entry.ContainsKey("FallbackReadPath") -and -not [string]::IsNullOrWhiteSpace($Entry.FallbackReadPath)) {
+$fbRes = & $readRegValue $Entry.FallbackReadPath $Entry.Name $Entry.Type $Cache
+if ($fbRes.Exists) {
+$valueExists  = $true
+$currentValue = $fbRes.Value
+}
+}
+if ($Entry.Expected -eq "DELETE_KEY") {
+if ($null -eq $regKey) { $entryDetected = $false }
+} elseif ($Entry.Expected -eq "DELETE_VALUE") {
+if (-not $valueExists) { $entryDetected = $false }
+} elseif ($Entry.ContainsKey("IgnoreIfAbsent") -and $Entry.IgnoreIfAbsent -eq $true -and -not $valueExists) {
+$entryDetected = $false
+} elseif ($Entry.ContainsKey("ValidValues")) {
+if ($valueExists -and ($Entry.ValidValues -contains $currentValue)) {
+$entryDetected = $false
+}
+} elseif ($Entry.ContainsKey("MatchRegex")) {
+if ($valueExists -and ([string]$currentValue -match $Entry.MatchRegex)) {
+$entryDetected = $false
+}
+} else {
+if ($valueExists -and ([string]$currentValue -eq [string]$Entry.Expected)) {
+$entryDetected = $false
+}
+}
+if ($entryDetected -and $Entry.ContainsKey("AltName") -and $null -ne $regKey) {
+$altRaw = $regKey.GetValue($Entry.AltName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+if ($null -ne $altRaw -and ([string]$altRaw -eq [string]$Entry.AltExpected)) {
+$entryDetected = $false
+}
+}
+return $entryDetected
+}
+try {
+foreach ($rule in $Rules) {
+$isDetected = (& $testRegEntry $rule $keyCache)
+if (-not $isDetected -and $rule.ContainsKey("CompanionRules") -and $null -ne $rule.CompanionRules) {
+foreach ($comp in @($rule.CompanionRules)) {
+if (& $testRegEntry $comp $keyCache) {
+$isDetected = $true
+break
+}
+}
+}
+$results.Add([PSCustomObject]@{
+UIDisplayName = $rule.UIDisplayName
+IsDetected    = $isDetected
+OptIn         = [bool]$rule.OptIn
+ActionData    = $rule
+})
+}
+} finally {
+foreach ($k in $keyCache.Values) {
+if ($null -ne $k -and $k -is [System.IDisposable]) { $k.Dispose() }
+}
+}
+return @($results)
+}
+function Invoke-ApplyRegistry {
+param(
+[Parameter(Mandatory=$true)][array]$SelectedItems,
+[Parameter(Mandatory=$true)][string]$CategoryName,
+[ValidateSet('Apply', 'Revert')][string]$Operation = 'Apply',
 [System.Windows.Forms.Control[]]$ControlsToDisable = @(),
-[switch]$AuditOnly,
-[switch]$EnableRevert,
-[switch]$SkipModalIfClean,
-[string]$AuditPrefix = "Detected"
+[switch]$RefreshShell,
+[string]$Module = "Z3_Registry"
 )
-if ($AuditOnly) {
-Write-GUI "--- AUDIT: $AuditLabel (Background Thread) ---"
-} else {
-Write-GUI " -> Scanning $AuditLabel (Background Thread)..."
+if ($SelectedItems.Count -eq 0) {
+Write-GUI " -> No tweaks selected."
+return
 }
-Update-Progress 5
-$sb          = (Get-Command -Name $ScannerFunction).ScriptBlock
-$isAuditOnly = $AuditOnly.IsPresent
-$skipClean   = $SkipModalIfClean.IsPresent
-$useRevert   = $EnableRevert.IsPresent
-Invoke-AsyncTask -ScriptBlock $sb -Arguments $ScannerArguments -ControlsToDisable $ControlsToDisable -OnComplete ({
-param($output)
+$doShellRefresh = $RefreshShell.IsPresent
+Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $CategoryName, $Operation, $Module) -ScriptBlock {
+param([array]$Items, [string]$CatName, [string]$Op, [string]$ModName)
+$total        = $Items.Count
+$current      = 0
+$errorCount   = 0
+$warningCount = 0
+$touchedMouse = $false
+$actionVerb   = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
+$invokeWithAclEscalation = {
+param([string]$RegPath, [scriptblock]$OpBlock)
+try {
+& $OpBlock
+} catch {
+$aclTarget = $RegPath -replace '^Registry::HKEY_CLASSES_ROOT\\', 'HKLM:\SOFTWARE\Classes\'
+if ($aclTarget -match '^HKLM:\\' -and (Get-Command -Name Grant-UltixRegistryKeyAccess -ErrorAction SilentlyContinue)) {
+Grant-UltixRegistryKeyAccess -RegistryPath $aclTarget
+& $OpBlock
+} else {
+throw
+}
+}
+}
+$markRebootIfNeeded = {
+param($RuleObj)
+if ($RuleObj.Name -in @("PlatformAoAcOverride", "DisableWpbtExecution", "SvcHostSplitThresholdInKB", "HwSchMode", "OverlayTestMode", "OverlayMinFPS", "DisablePagingExecutive", "EnableVirtualizationBasedSecurity") -or
+$RuleObj.Path -match 'HypervisorEnforcedCodeIntegrity') {
+Set-UltixRebootRequired -Reason "Kernel/Boot Reg"
+}
+}
+$disarmUcpdDriver = {
+$ucpdRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\UCPD"
+if (Test-Path -LiteralPath $ucpdRegPath) {
+$ucpdStart = (Get-ItemProperty -LiteralPath $ucpdRegPath -Name "Start" -ErrorAction SilentlyContinue).Start
+if ($null -ne $ucpdStart -and [int]$ucpdStart -ne 4) {
+Set-ProtectedServiceStart -ServiceName "UCPD" -StartValue 4 -Module $ModName
+[void](Invoke-UltixStep -Command "Disable-ScheduledTask -TaskPath '\Microsoft\Windows\AppxDeploymentClient\' -TaskName 'UCPD velocity'" -Action {
+$ucpdTask = Get-ScheduledTask -TaskPath "\Microsoft\Windows\AppxDeploymentClient\" -TaskName "UCPD velocity" -ErrorAction SilentlyContinue
+if ($null -eq $ucpdTask) {
+"Task not present (No-op)"
+} else {
+Disable-ScheduledTask -InputObject $ucpdTask -ErrorAction Stop | Out-Null
+"Disarmed UCPD velocity task"
+}
+} -Module $ModName)
+Set-UltixRebootRequired -Reason "UCPD Filter"
+return $true
+}
+}
+return $false
+}
+$testUcpdKernelActive = {
+$sc = $null
+try {
+$sc = New-Object System.ServiceProcess.ServiceController("UCPD")
+return ($sc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
+} catch {
+return $false
+} finally {
+if ($null -ne $sc) { $sc.Dispose() }
+}
+}
+foreach ($item in $Items) {
+$current++
+if ($null -ne $UltixSync) {
+$UltixSync.Progress = [int](($current / $total) * 100)
+$UltixSync.Logs.Enqueue(" -> $($actionVerb): $($item.UIDisplayName)")
+} else {
+Update-Progress ([int](($current / $total) * 100))
+Write-GUI " -> $($actionVerb): $($item.UIDisplayName)"
+}
+$reg = $item.ActionData
+$entriesToProcess = [System.Collections.Generic.List[hashtable]]::new()
+$entriesToProcess.Add($reg)
+if ($reg.ContainsKey("CompanionRules") -and $null -ne $reg.CompanionRules) {
+foreach ($comp in @($reg.CompanionRules)) {
+$entriesToProcess.Add($comp)
+}
+}
+foreach ($entry in $entriesToProcess) {
+if ($entry.Path -eq "HKCU:\Control Panel\Mouse") {
+$touchedMouse = $true
+}
+$entryLabel  = if ([string]::IsNullOrEmpty($entry.Name)) { $entry.Path } else { $entry.Name }
+$targetValue = if ($Op -eq 'Apply') { $entry.Expected } else { $entry.Default }
+if ($null -eq $targetValue -and $Op -eq 'Revert') {
+$errorCount++
+Write-GUI "    [ERROR] Missing 'Default' property in array definition ($entryLabel). Skipping."
+continue
+}
+$altSynced          = $false
+$ucpdActiveInKernel = $false
+try {
+if ($targetValue -eq 'DELETE_KEY') {
+if (Test-Path -LiteralPath $entry.Path) {
+& $invokeWithAclEscalation $entry.Path {
+Remove-UltixRegItem -Path $entry.Path -Module $ModName
+}
+}
+if ($entry.DeleteParentOnRevert -eq $true) {
+$parentKey = Split-Path -Path $entry.Path -Parent
+if ($parentKey -match '\\CLSID\\\{[0-9A-Fa-f-]{36}\}$' -and (Test-Path -LiteralPath $parentKey)) {
+Remove-UltixRegItem -Path $parentKey -IgnoreMissing -Module $ModName
+}
+}
+continue
+}
+if ($targetValue -eq 'DELETE_VALUE') {
+if (Test-Path -LiteralPath $entry.Path) {
+if ($entry.Name -eq "DirectXUserGlobalSettings") {
+$existingDx = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
+$cleanedDx  = ($existingDx -replace "SwapEffectUpgradeEnable=\d+;?", "").Trim()
+if ([string]::IsNullOrWhiteSpace($cleanedDx)) {
+Remove-UltixRegItem -Path $entry.Path -Name $entry.Name -IgnoreMissing -Module $ModName
+} else {
+Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $cleanedDx -Type String -Module $ModName
+}
+} else {
+& $invokeWithAclEscalation $entry.Path {
+Remove-UltixRegItem -Path $entry.Path -Name $entry.Name -IgnoreMissing -Module $ModName
+}
+& $markRebootIfNeeded $entry
+}
+}
+continue
+}
+if ($Op -eq 'Apply' -and $entry.ContainsKey("ValidValues") -and (Test-Path -LiteralPath $entry.Path)) {
+$curRaw = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
+if ($null -ne $curRaw) {
+$curNorm = if ($entry.Type -eq "DWord" -and $curRaw -is [int] -and $curRaw -lt 0) {
+[BitConverter]::ToUInt32([BitConverter]::GetBytes($curRaw), 0)
+} else {
+$curRaw
+}
+if ($entry.ValidValues -contains $curNorm -or $entry.ValidValues -contains $curRaw) {
+if ($entry.Name -eq "Win32PrioritySeparation" -and $curNorm -ne $entry.Expected) {
+Write-GUI ("    [OK] Preserved active Quantum Scheduler preset (0x{0:X2} / {0} dec)." -f [int]$curNorm)
+}
+continue
+}
+}
+}
+if ($entry.ContainsKey("AltName")) {
+try {
+[void](& $disarmUcpdDriver)
+} catch {
+$errorCount++
+Write-GUI "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
+}
+$ucpdActiveInKernel = (& $testUcpdKernelActive)
+if ($Op -eq 'Apply') {
+try {
+Set-UltixRegValue -Path $entry.Path -Name $entry.AltName -Value $entry.AltExpected -Type DWord -Module $ModName
+Set-UltixRegValue -Path $entry.Path -Name "DisableWidgetsOnLockScreen" -Value 1 -Type DWord -Module $ModName
+$altSynced = $true
+} catch {
+$errorCount++
+Write-GUI "    [ERROR] Failed to enforce $($entry.AltName) policy: $($_.Exception.Message)"
+}
+} else {
+try {
+Remove-UltixRegItem -Path $entry.Path -Name $entry.AltName -IgnoreMissing -Module $ModName
+Remove-UltixRegItem -Path $entry.Path -Name "DisableWidgetsOnLockScreen" -IgnoreMissing -Module $ModName
+$altSynced = $true
+} catch {
+$errorCount++
+Write-GUI "    [ERROR] Failed to revert $($entry.AltName) policy: $($_.Exception.Message)"
+}
+}
+}
+if ($entry.Name -eq "DirectXUserGlobalSettings" -and $Op -eq 'Apply') {
+$existingDx = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
+if ([string]::IsNullOrWhiteSpace($existingDx)) {
+$newDx = "SwapEffectUpgradeEnable=1;"
+} elseif ($existingDx -match "SwapEffectUpgradeEnable=\d+") {
+$newDx = $existingDx -replace "SwapEffectUpgradeEnable=\d+", "SwapEffectUpgradeEnable=1"
+} else {
+$sep   = if ($existingDx.EndsWith(";")) { "" } else { ";" }
+$newDx = "$existingDx${sep}SwapEffectUpgradeEnable=1;"
+}
+Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $newDx -Type String -Module $ModName
+} elseif ($entry.ContainsKey("AltName") -and $ucpdActiveInKernel) {
+$ucpdState = @{ Intercepted = $false }
+[void](Invoke-UltixStep -Command "Set-ItemProperty -LiteralPath '$($entry.Path)' -Name '$($entry.Name)' -Value $targetValue -Type $($entry.Type) -Force" -Action {
+try {
+if (-not (Test-Path -LiteralPath $entry.Path)) {
+New-Item -Path $entry.Path -Force -ErrorAction Stop | Out-Null
+}
+Set-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type -Force -ErrorAction Stop | Out-Null
+"$($entry.Name) = $targetValue ($($entry.Type))"
+} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+if (-not $altSynced) { throw }
+$ucpdState.Intercepted = $true
+"Intercepted by active UCPD.sys filter (bypassed via $($entry.AltName); reboot required)"
+}
+} -Module $ModName)
+if ($ucpdState.Intercepted) {
+Set-UltixRebootRequired -Reason "UCPD Filter"
+if ($Op -eq 'Apply') {
+Write-GUI "    [+] Bypassed active UCPD.sys filter via $($entry.AltName)=$($entry.AltExpected) (Reboot required to unload UCPD.sys)."
+} else {
+Write-GUI "    [+] Reverted $($entry.AltName) policy; reboot required to unload active UCPD.sys filter and restore $($entry.Name)."
+}
+} else {
+& $markRebootIfNeeded $entry
+}
+} else {
+& $invokeWithAclEscalation $entry.Path {
+Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type -Module $ModName
+}
+& $markRebootIfNeeded $entry
+}
+} catch {
+if ($entry.ContainsKey("AltName") -and $altSynced) {
+try {
+[void](& $disarmUcpdDriver)
+} catch {
+$errorCount++
+Write-GUI "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
+}
+Set-UltixRebootRequired -Reason "UCPD Filter"
+if ($Op -eq 'Apply') {
+Write-GUI "    [+] Bypassed UCPD.sys filter via $($entry.AltName)=$($entry.AltExpected) & disarmed UCPD driver (Reboot required)."
+} else {
+Write-GUI "    [+] Reverted $($entry.AltName) policy & disarmed UCPD filter (Reboot unlocks $($entry.Name))."
+}
+} else {
+$errorCount++
+Write-GUI "    [ERROR] Failed to modify key ($entryLabel): $($_.Exception.Message)"
+}
+}
+}
+}
+if ($touchedMouse) {
+try {
+$mProps = Get-ItemProperty -LiteralPath "HKCU:\Control Panel\Mouse" -Name "MouseThreshold1", "MouseThreshold2", "MouseSpeed" -ErrorAction SilentlyContinue
+$t1 = if ($null -ne $mProps -and $mProps.MouseThreshold1 -match '^\d+$') { [int]$mProps.MouseThreshold1 } else { 0 }
+$t2 = if ($null -ne $mProps -and $mProps.MouseThreshold2 -match '^\d+$') { [int]$mProps.MouseThreshold2 } else { 0 }
+$sp = if ($null -ne $mProps -and $mProps.MouseSpeed -match '^\d+$')      { [int]$mProps.MouseSpeed }      else { 0 }
+[void](Invoke-UltixStep -Command "[WinUltix.NativeMethods]::ApplyLiveMouseParams($t1, $t2, $sp)" -Action {
+if (-not [WinUltix.NativeMethods]::ApplyLiveMouseParams($t1, $t2, $sp)) {
+throw "user32!SystemParametersInfoW(SPI_SETMOUSE) returned false"
+}
+"Live-reloaded win32kfull.sys pointer curve ($t1/$t2/$sp)"
+} -Module $ModName)
+Write-GUI "    [OK] Live-reloaded win32kfull.sys pointer acceleration table (SPI_SETMOUSE: $t1/$t2/$sp)."
+} catch {
+$warningCount++
+Write-GUI "    [!] Live SPI_SETMOUSE reload failed (registry updated; changes will apply on next logon): $($_.Exception.Message)"
+}
+}
+return [PSCustomObject]@{
+UltixRegResult = $true
+ErrorCount     = $errorCount
+WarningCount   = $warningCount
+ProcessedCount = $current
+Operation      = $Op
+}
+} -OnComplete ({
+param($taskOut)
 Update-Progress 0
-[array]$auditData = @($output | Where-Object { $null -ne $_ })
-$detected = @($auditData | Where-Object { $_.IsDetected })
-if ($isAuditOnly) {
-if ($detected.Count -gt 0) {
-foreach ($d in $detected) {
-$isOpt = (
-($d.PSObject.Properties.Match("OptIn").Count -gt 0 -and [bool]$d.OptIn) -or
-($null -ne $d.ActionData -and $d.ActionData -is [hashtable] -and $d.ActionData.OptIn -eq $true)
-)
-if ($isOpt) {
-Write-GUI "  [*] Optional (${AuditPrefix}): $($d.UIDisplayName)"
+$resObj    = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixRegResult"
+$errCount  = if ($null -ne $resObj) { [int]$resObj.ErrorCount } else { 0 }
+$warnCount = if ($null -ne $resObj -and $resObj.PSObject.Properties.Match("WarningCount").Count -gt 0) { [int]$resObj.WarningCount } else { 0 }
+if ($errCount -gt 0) {
+$warnSuffix = if ($warnCount -gt 0) { ", $warnCount warning(s)" } else { "" }
+Write-GUI " -> [!] $CategoryName registry modifications finished with $errCount error(s)$warnSuffix ($Operation)."
+} elseif ($warnCount -gt 0) {
+Write-GUI " -> [!] $CategoryName registry modifications completed with $warnCount warning(s) ($Operation)."
 } else {
-Write-GUI "  [!] ${AuditPrefix}: $($d.UIDisplayName)"
+Write-GUI " -> $CategoryName registry modifications completed ($Operation)."
 }
+if ($doShellRefresh) {
+Update-ShellEnvironment -ModifiedItems $SelectedItems -Module $Module
 }
-Write-GUI "-> STATUS: $($detected.Count) item(s) flagged.`n"
-} else {
-Write-GUI "  [OK] Optimized / Clean.`n"
-}
-return
-}
-if ($skipClean -and $detected.Count -eq 0) {
-Write-GUI "  [OK] System is completely clean. Nothing to process.`n"
-return
-}
-$modalRes = Show-ActionModal -Title $ModalTitle -Description $ModalDescription -AuditResults $auditData -EnableRevert:$useRevert
-if ($null -ne $modalRes -and $null -ne $modalRes.Items -and $modalRes.Items.Count -gt 0) {
-$execCmd = Get-Command -Name $ExecutorFunction -ErrorAction SilentlyContinue
-if ($null -ne $execCmd) {
-$invokeParams = @{ SelectedItems = $modalRes.Items }
-if ($execCmd.Parameters.ContainsKey("Operation")) {
-$invokeParams["Operation"] = $modalRes.Action
-}
-if ($execCmd.Parameters.ContainsKey("ControlsToDisable")) {
-$invokeParams["ControlsToDisable"] = $ControlsToDisable
-}
-foreach ($kvp in $ExecutorExtraParams.GetEnumerator()) {
-$invokeParams[$kvp.Key] = $kvp.Value
-}
-& $ExecutorFunction @invokeParams
-}
-if ($null -ne $PostExecuteScript) {
-& $PostExecuteScript $modalRes.Items $modalRes.Action
-}
-} else {
-Write-GUI " -> Operation cancelled.`n"
+if ($null -eq $UltixSync) {
+Write-GUI ""
 }
 }.GetNewClosure())
 }
@@ -3609,10 +4627,12 @@ return
 $msgColor = [System.Drawing.Color]::LightGray
 if ($Message -match '^\s*(===|---)') {
 $msgColor = [System.Drawing.Color]::Cyan
-} elseif ($Message -match '\[ERROR\]|\[\-\]|(?i)\bfailed\b|(?i)(?<!Windows\s|Hardware\s)\berror\b(?!\s+Reporting)') {
+} elseif ($Message -match '\[ERROR\]|\[\-\]|(?i)(?<!\b(?:0|no|zero)\s+)\bfailed\b|(?i)(?<!\b(?:Windows|Hardware|0|no|zero)\s+)\berror\b(?!\s+Reporting)') {
 $msgColor = [System.Drawing.Color]::IndianRed
-} elseif ($Message -match '\[!\]|(?i)\bWARNING\b|-> STATUS:') {
+} elseif ($Message -match '\[!\]|(?i)(?<!\b(?:0|no|zero)\s+)\bwarnings?\b|-> STATUS:') {
 $msgColor = [System.Drawing.Color]::Orange
+} elseif ($Message -match '\[SKIP(?:PED)?\]') {
+$msgColor = [System.Drawing.Color]::Khaki
 } elseif ($Message -match '\[OK\]|\[\+\]|\[ENABLED\]|(?i)\b(completed|online|restored|clean)\b') {
 $msgColor = [System.Drawing.Color]::LightGreen
 } elseif ($Message -match '\[\*\]|\[DISABLED\]|^\s*->') {
@@ -3660,9 +4680,11 @@ $biosProps = Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\BI
 $boardStr  = if ($null -ne $biosProps -and -not [string]::IsNullOrWhiteSpace($biosProps.BaseBoardProduct)) { " | Board: $($biosProps.BaseBoardProduct.Trim())" } else { "" }
 $cpuName = (Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\CentralProcessor\0" -Name "ProcessorNameString" -ErrorAction SilentlyContinue).ProcessorNameString
 if ([string]::IsNullOrWhiteSpace($cpuName)) { $cpuName = "Unknown CPU" } else { $cpuName = $cpuName.Trim() }
-$physCores = if (Get-Command Get-UltixPhysicalCoreMasks -ErrorAction SilentlyContinue) { (Get-UltixPhysicalCoreMasks).Count } else { [Environment]::ProcessorCount }
+$coreMasks = @(Get-UltixPhysicalCoreMasks)
+$physCores = if ($coreMasks.Count -gt 0) { $coreMasks.Count } else { [Environment]::ProcessorCount }
 $logCores  = [Environment]::ProcessorCount
-$topoLabel = if (Get-Command Get-CPUTopologyProfile -ErrorAction SilentlyContinue) { (Get-CPUTopologyProfile).Label } else { "Standard" }
+$topoProf  = Get-CPUTopologyProfile
+$topoLabel = if ($null -ne $topoProf -and -not [string]::IsNullOrWhiteSpace($topoProf.Label)) { $topoProf.Label } else { "Standard" }
 $l3Str  = ""
 $l3List = @([WinUltix.CpuTopology]::GetL3Caches())
 if ($l3List.Count -gt 0) {
@@ -3703,10 +4725,12 @@ $ramStr = $ramStr -replace ' MT/s ', " MT/s [XMP/EXPO Off - Spec: $specMt CL$spe
 $ramStr = $ramStr -replace ' MT/s ', " MT/s CL$specCl "
 }
 $gpuEntries = [System.Collections.Generic.List[PSCustomObject]]::new()
-$pciRoot    = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
-$classRoot  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
-if ($null -ne $pciRoot -and $null -ne $classRoot) {
+$pciRoot    = $null
+$classRoot  = $null
 try {
+$pciRoot   = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
+$classRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
+if ($null -ne $pciRoot -and $null -ne $classRoot) {
 foreach ($venName in $pciRoot.GetSubKeyNames()) {
 $venKey = $pciRoot.OpenSubKey($venName, $false)
 if ($null -eq $venKey) { continue }
@@ -3793,10 +4817,10 @@ $instKey.Dispose()
 $venKey.Dispose()
 }
 }
-} finally {
-$pciRoot.Dispose()
-$classRoot.Dispose()
 }
+} finally {
+if ($null -ne $pciRoot)   { $pciRoot.Dispose() }
+if ($null -ne $classRoot) { $classRoot.Dispose() }
 }
 $gpuStr = if ($gpuEntries.Count -gt 0) {
 @($gpuEntries | Sort-Object VramBytes -Descending | Select-Object -ExpandProperty Text) -join " + "
@@ -3834,7 +4858,7 @@ $global:infoBox.AppendText($Text)
 & $appendSeg "Cleanup, Debloat, Tweaks, Services & Security ask before changing.`r`n" $cText
 & $appendSeg "  * [ ? ] Buttons  : " $cKey
 & $appendSeg "Read-only audit printed directly into this log (zero OS changes).`r`n" $cText
-& $appendSeg "  * [ OPTIONAL ]   : " ([System.Drawing.Color]::Gold)
+& $appendSeg "  * [ ... | OPT ]  : " ([System.Drawing.Color]::Gold)
 & $appendSeg "Opt-In items stay unchecked (Camera, Mic, Printer, Xbox, VBS, USB).`r`n" $cText
 & $appendSeg "  * 1-Click Revert : " ([System.Drawing.Color]::LightGreen)
 & $appendSeg "Tweaks, Services, Security & Hardware support symmetric rollback.`r`n" $cText
@@ -3910,33 +4934,62 @@ $tag = if ($global:UltixRebootReasons.Count -le 3) {
 $global:form.Text = "$baseTitle$tag"
 }
 }
+$global:UltixDnsLabel = $null
+function Register-UltixDnsLabel {
+param([Parameter(Mandatory=$true)][System.Windows.Forms.Label]$Label)
+$global:UltixDnsLabel = $Label
+}
 function Update-DNSLabel {
-if ($null -eq $global:lblCurrentDNS -or $global:lblCurrentDNS.IsDisposed) { return }
+param([System.Windows.Forms.Label]$TargetLabel = $null)
+$lbl = if ($null -ne $TargetLabel) {
+$TargetLabel
+} elseif ($null -ne $global:UltixDnsLabel) {
+$global:UltixDnsLabel
+} elseif (Test-Path -LiteralPath "Variable:\global:lblCurrentDNS") {
+$global:lblCurrentDNS
+} else {
+$null
+}
+if ($null -eq $lbl -or $lbl.IsDisposed) { return }
 try {
 $activeNic = @(Get-UltixActiveNetworkAdapters) | Select-Object -First 1
 if ($null -eq $activeNic) {
-$global:lblCurrentDNS.Text = "Current DNS: No active internet route"
-$global:lblCurrentDNS.AccessibleDescription = "No active network adapter with a default gateway was detected."
-$global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::DarkGray
+$lbl.Text = "Current DNS: No active internet route"
+$lbl.AccessibleDescription = "No active network adapter with a default gateway was detected."
+$lbl.ForeColor = [System.Drawing.Color]::DarkGray
 return
 }
 if ([string]::IsNullOrWhiteSpace($activeNic.StaticNameServer)) {
 $dhcpIp = if (-not [string]::IsNullOrWhiteSpace($activeNic.PrimaryV4)) { $activeNic.PrimaryV4 } else { "Auto" }
-$global:lblCurrentDNS.Text = "Current DNS: Default (DHCP)`r`nActive IP  : $dhcpIp [$($activeNic.InterfaceAlias)]"
-$global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] Adapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nMode: Automatic DHCP | IPv4: $(($activeNic.DnsV4 -join ', '))`r`nIPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
-$global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
+$lbl.Text = "Current DNS: Default (DHCP)`r`nActive IP  : $dhcpIp [$($activeNic.InterfaceAlias)]"
+$lbl.AccessibleDescription = "[ACTIVE DNS] Adapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nMode: Automatic DHCP | IPv4: $(($activeNic.DnsV4 -join ', '))`r`nIPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
+$lbl.ForeColor = [System.Drawing.Color]::LightSkyBlue
 return
 }
 $shortProv  = ($activeNic.ProviderName -replace '\s*\([^)]*\)$', '')
 $stackBadge = if (-not [string]::IsNullOrWhiteSpace($activeNic.StaticNameServerV6)) { "IPv4+v6" } else { "IPv4" }
 $dohShort   = if ($activeNic.IsDohActive) { "[DoH]" } else { "[Plain]" }
 $dohFull    = if ($activeNic.IsDohActive) { "Native DoH Encrypted" } else { "Plaintext UDP/53" }
-$global:lblCurrentDNS.Text = "Current DNS: $shortProv $dohShort`r`nActive IP  : $($activeNic.PrimaryV4) ($stackBadge)"
-$global:lblCurrentDNS.AccessibleDescription = "[ACTIVE DNS] $($activeNic.ProviderName) | $dohFull`r`nAdapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nIPv4: $(($activeNic.DnsV4 -join ', ')) | IPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
-$global:lblCurrentDNS.ForeColor = if ($activeNic.IsDohActive) { [System.Drawing.Color]::LightGreen } else { [System.Drawing.Color]::LightSkyBlue }
+$lbl.Text = "Current DNS: $shortProv $dohShort`r`nActive IP  : $($activeNic.PrimaryV4) ($stackBadge)"
+$lbl.AccessibleDescription = "[ACTIVE DNS] $($activeNic.ProviderName) | $dohFull`r`nAdapter: $($activeNic.InterfaceName) ($($activeNic.InterfaceAlias))`r`nIPv4: $(($activeNic.DnsV4 -join ', ')) | IPv6: $(if($activeNic.DnsV6.Count -gt 0){ $activeNic.DnsV6 -join ', ' }else{ 'None' })"
+$lbl.ForeColor = if ($activeNic.IsDohActive) { [System.Drawing.Color]::LightGreen } else { [System.Drawing.Color]::LightSkyBlue }
 } catch {
-$global:lblCurrentDNS.Text = "Current DNS: Unknown"
+$lbl.Text = "Current DNS: Unknown"
 }
+}
+function Format-UltixDnsDescription {
+param([AllowEmptyString()][string]$Provider)
+$catalog = Get-UltixDnsCatalog
+if ([string]::IsNullOrWhiteSpace($Provider) -or -not $catalog.Contains($Provider)) {
+return "Select a hardened or parental-control DNS profile, then click Apply DNS."
+}
+$cfg = $catalog[$Provider]
+if ($cfg.Category -eq "Dhcp") {
+return "[DNS] $Provider $($cfg.Badge)`r`n$($cfg.Summary)`r`nClears static IPv4/IPv6 NameServer entries & Dnscache DoH policies on all active NICs."
+}
+$v4Text = ($cfg.IPv4 -join ", ")
+$v6Text = if (@($cfg.IPv6).Count -gt 0) { ($cfg.IPv6 -join ", ") } else { "Not offered (IPv4-only; disable DHCPv6 if needed)" }
+return "[DNS] $Provider $($cfg.Badge) - $($cfg.Summary)`r`nIPv4: $v4Text | IPv6: $v6Text`r`nDoH : $($cfg.Template)"
 }
 $global:UltixColors = @{
 Standard  = @(55, 58, 64)
@@ -3971,7 +5024,7 @@ $global:UltixTypography.ScaleOffset = [math]::Max(-1.0, [math]::Min(1.5, [math]:
 } catch { }
 function Get-UltixFont {
 param(
-[ValidateSet("TabHeader", "MainButton", "CompactButton", "IconButton", "FooterButton", "ToolbarButton", "ModalAction", "SectionHeader", "ModalDesc", "GridText", "GridMono")]
+[ValidateSet("TabHeader", "MainButton", "CompactButton", "IconButton", "FooterButton", "ToolbarButton", "ModalAction", "SectionHeader", "ModalDesc", "ModalLabel", "ModalInput", "ModalNote", "ModalMono", "ModalMonoBold", "GridText", "GridMono")]
 [string]$Role = "MainButton",
 [double]$CustomSize = 0.0
 )
@@ -3991,6 +5044,11 @@ switch ($Role) {
 "ModalAction"   { $family = $t.TextFamily; $size = [math]::Min(10.25, $t.ModalActionSize + $halfOffset); $style = [System.Drawing.FontStyle]::Bold    }
 "SectionHeader" { $family = $t.TextFamily; $size = [math]::Min(10.0, $t.SectionHdrSize + $halfOffset);   $style = [System.Drawing.FontStyle]::Bold    }
 "ModalDesc"     { $family = $t.TextFamily; $size = [math]::Min(11.0, $t.ModalDescSize + $halfOffset);    $style = [System.Drawing.FontStyle]::Regular }
+"ModalLabel"    { $family = $t.TextFamily; $size = [math]::Min(10.25, 9.5 + $halfOffset);                $style = [System.Drawing.FontStyle]::Bold    }
+"ModalInput"    { $family = $t.TextFamily; $size = [math]::Min(10.75, 10.0 + $halfOffset);               $style = [System.Drawing.FontStyle]::Regular }
+"ModalNote"     { $family = $t.TextFamily; $size = [math]::Min(9.5, 8.75 + $halfOffset);                 $style = [System.Drawing.FontStyle]::Regular }
+"ModalMono"     { $family = $t.MonoFamily; $size = [math]::Min(9.75, 9.0 + $halfOffset);                 $style = [System.Drawing.FontStyle]::Regular }
+"ModalMonoBold" { $family = $t.MonoFamily; $size = [math]::Min(10.25, 9.5 + $halfOffset);                $style = [System.Drawing.FontStyle]::Bold    }
 "GridText"      { $family = $t.TextFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
 "GridMono"      { $family = $t.MonoFamily; $size = $t.GridTextSize + $offset;                            $style = [System.Drawing.FontStyle]::Regular }
 }
@@ -4079,9 +5137,13 @@ $cur = [double]$global:UltixTypography.ScaleOffset
 $newOffset = [math]::Max(-1.0, [math]::Min(1.5, [math]::Round(($cur + $Delta) * 2.0) / 2.0))
 $global:UltixTypography.ScaleOffset = $newOffset
 try {
-if (-not (Test-Path -LiteralPath "HKCU:\Software\WinUltix")) { New-Item -Path "HKCU:\Software\WinUltix" -Force | Out-Null }
-Set-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -Value ($newOffset.ToString([System.Globalization.CultureInfo]::InvariantCulture)) -Type String -Force -ErrorAction SilentlyContinue
-} catch { }
+if (-not (Test-Path -LiteralPath "HKCU:\Software\WinUltix")) {
+New-Item -Path "HKCU:\Software\WinUltix" -Force -ErrorAction Stop | Out-Null
+}
+Set-ItemProperty -LiteralPath "HKCU:\Software\WinUltix" -Name "FontScaleOffset" -Value ($newOffset.ToString([System.Globalization.CultureInfo]::InvariantCulture)) -Type String -Force -ErrorAction Stop
+} catch {
+Write-GUI "  [!] Failed to persist UI font scale (HKCU:\Software\WinUltix\FontScaleOffset): $($_.Exception.Message)"
+}
 if ($null -ne $global:form -and -not $global:form.IsDisposed) {
 $global:form.SuspendLayout()
 try {
@@ -4117,6 +5179,8 @@ param(
 [int[]]$RGB = @(55, 58, 64),
 [System.Drawing.Color]$ForeColor = [System.Drawing.Color]::White,
 [System.Drawing.Font]$Font = $null,
+[string]$Role = "",
+[System.Windows.Forms.AnchorStyles]$Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left),
 [string]$Description = "",
 [scriptblock]$OnClick = $null,
 [System.Windows.Forms.Control]$Parent = $null
@@ -4129,10 +5193,18 @@ $btn.BackColor = [System.Drawing.Color]::FromArgb(255, $RGB[0], $RGB[1], $RGB[2]
 $btn.ForeColor = $ForeColor
 $btn.FlatStyle = "Flat"
 $btn.UseMnemonic = $false
+if ($PSBoundParameters.ContainsKey("Anchor")) {
+$btn.Anchor = $Anchor
+}
 if ($null -ne $Font) {
+if (-not [string]::IsNullOrWhiteSpace($Role)) {
+$btn.AccessibleName = $Role
+}
 $btn.Font = $Font
 } else {
-if ($Parent -is [System.Windows.Forms.Form]) {
+if (-not [string]::IsNullOrWhiteSpace($Role)) {
+$btn.AccessibleName = $Role
+} elseif ($Parent -is [System.Windows.Forms.Form]) {
 if ($Height -le 30) {
 $btn.AccessibleName = "ToolbarButton"
 } else {
@@ -4146,11 +5218,13 @@ $btn.AccessibleName = "CompactButton"
 $btn.AccessibleName = "MainButton"
 }
 $btn.Font = Get-UltixFittedFont -Control $btn -Role $btn.AccessibleName
+if ($btn.AccessibleName -ne "FooterButton") {
 $btn.Add_TextChanged({
 if (-not [string]::IsNullOrWhiteSpace($this.AccessibleName)) {
 $this.Font = Get-UltixFittedFont -Control $this -Role $this.AccessibleName
 }
 })
+}
 }
 if (-not [string]::IsNullOrWhiteSpace($Description)) {
 $btn.AccessibleDescription = $Description
@@ -4185,6 +5259,165 @@ AuditButton = $btnAudit
 Controls    = [System.Windows.Forms.Control[]]@($btnMain, $btnAudit)
 }
 }
+function Test-UltixItemOptIn {
+param([AllowNull()][object]$Item)
+if ($null -eq $Item) { return $false }
+if ($Item.PSObject.Properties.Match("OptIn").Count -gt 0 -and [bool]$Item.OptIn) {
+return $true
+}
+if ($Item.PSObject.Properties.Match("ActionData").Count -gt 0 -and $null -ne $Item.ActionData) {
+if ($Item.ActionData -is [hashtable] -and $Item.ActionData.ContainsKey("OptIn") -and [bool]$Item.ActionData["OptIn"]) {
+return $true
+}
+if ($Item.ActionData.PSObject.Properties.Match("OptIn").Count -gt 0 -and [bool]$Item.ActionData.OptIn) {
+return $true
+}
+}
+return $false
+}
+function Register-UltixListViewSorter {
+param(
+[Parameter(Mandatory=$true)][System.Windows.Forms.ListView]$ListView,
+[scriptblock]$AfterSort = $null
+)
+$sorter = New-Object WinUltix.ListViewColumnSorter
+$ListView.ListViewItemSorter = $sorter
+$lvRef    = $ListView
+$postSort = $AfterSort
+$lvRef.Add_ColumnClick({
+param($src, $e)
+$lvRef.BeginUpdate()
+try {
+if ($e.Column -eq $sorter.ColumnToSort) {
+$sorter.OrderOfSort = if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Ascending) {
+[System.Windows.Forms.SortOrder]::Descending
+} else {
+[System.Windows.Forms.SortOrder]::Ascending
+}
+} else {
+$sorter.ColumnToSort = $e.Column
+$sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
+}
+$lvRef.Sort()
+if ($null -ne $postSort) {
+& $postSort
+}
+} finally {
+$lvRef.EndUpdate()
+}
+}.GetNewClosure())
+return $sorter
+}
+function Show-UltixModalDialog {
+param(
+[Parameter(Mandatory=$true)][System.Windows.Forms.Form]$Form,
+[System.Windows.Forms.IWin32Window]$Owner = $null
+)
+$targetOwner = if ($null -ne $Owner) { $Owner } else { $global:form }
+$useOwner = (
+$null -ne $targetOwner -and
+(($targetOwner -isnot [System.Windows.Forms.Control]) -or (-not $targetOwner.IsDisposed -and -not $targetOwner.InvokeRequired))
+)
+if ($useOwner) {
+return $Form.ShowDialog($targetOwner)
+}
+return $Form.ShowDialog()
+}
+function New-UltixModalDialog {
+param(
+[Parameter(Mandatory=$true)][string]$Title,
+[int]$Width = 840,
+[int]$Height = 695,
+[int]$MinWidth = 0,
+[int]$MinHeight = 0,
+[ValidateSet("Sizable", "FixedDialog")][string]$BorderStyle = "Sizable",
+[bool]$CloseOnEscape = $true,
+[string]$EngineeringNote = "",
+[string]$EngineeringNoteTitle = "ENGINEERING NOTE",
+[ValidateSet("Top", "Bottom")][string]$EngineeringNotePosition = "Bottom",
+[int]$EngineeringNoteHeight = 62,
+[int]$EngineeringNoteY = -1
+)
+$modal = New-Object System.Windows.Forms.Form
+$modal.Text = $Title
+$modal.Size = New-Object System.Drawing.Size($Width, $Height)
+if ($MinWidth -gt 0 -or $MinHeight -gt 0) {
+$mw = if ($MinWidth -gt 0) { $MinWidth } else { $Width }
+$mh = if ($MinHeight -gt 0) { $MinHeight } else { $Height }
+$modal.MinimumSize = New-Object System.Drawing.Size($mw, $mh)
+}
+$modal.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+$modal.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::$BorderStyle
+if ($BorderStyle -eq "FixedDialog") {
+$modal.MaximizeBox = $false
+$modal.MinimizeBox = $false
+}
+$modal.KeyPreview = $true
+$modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
+$modal.ForeColor = [System.Drawing.Color]::White
+$modal.Font = Get-UltixFont -Role "ModalDesc"
+$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+Enable-UltixDoubleBuffer -Control $modal
+if ($CloseOnEscape) {
+$modal.Add_KeyDown({
+param($src, $e)
+if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and -not $e.Handled -and -not $e.SuppressKeyPress) {
+if ($null -eq $src.CancelButton) {
+$e.SuppressKeyPress = $true
+$src.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+$src.Close()
+}
+}
+})
+}
+$notePanel = $null
+if (-not [string]::IsNullOrWhiteSpace($EngineeringNote)) {
+$noteW = [math]::Max(200, $modal.ClientSize.Width - 30)
+$noteH = [math]::Max(40, $EngineeringNoteHeight)
+$noteY = if ($EngineeringNoteY -ge 0) {
+$EngineeringNoteY
+} elseif ($EngineeringNotePosition -eq "Top") {
+10
+} else {
+[math]::Max(10, $modal.ClientSize.Height - $noteH - 12)
+}
+$notePanel = New-Object System.Windows.Forms.Panel
+$notePanel.Location = New-Object System.Drawing.Point(15, $noteY)
+$notePanel.Size = New-Object System.Drawing.Size($noteW, $noteH)
+$notePanel.BackColor = [System.Drawing.Color]::FromArgb(255, 22, 24, 28)
+$notePanel.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$notePanel.Anchor = if ($EngineeringNotePosition -eq "Top") { 'Top, Left, Right' } else { 'Bottom, Left, Right' }
+$bodyTop = 6
+if (-not [string]::IsNullOrWhiteSpace($EngineeringNoteTitle)) {
+$lblNoteTitle = New-Object System.Windows.Forms.Label
+$lblNoteTitle.Text = $EngineeringNoteTitle
+$lblNoteTitle.UseMnemonic = $false
+$lblNoteTitle.Location = New-Object System.Drawing.Point(8, 4)
+$lblNoteTitle.Size = New-Object System.Drawing.Size(($noteW - 18), 20)
+$lblNoteTitle.ForeColor = [System.Drawing.Color]::Gold
+$lblNoteTitle.Font = Get-UltixFont -Role "ModalLabel"
+$lblNoteTitle.Anchor = 'Top, Left, Right'
+$notePanel.Controls.Add($lblNoteTitle)
+$bodyTop = 24
+}
+$lblNoteBody = New-Object System.Windows.Forms.Label
+$lblNoteBody.Text = $EngineeringNote
+$lblNoteBody.UseMnemonic = $false
+$lblNoteBody.Location = New-Object System.Drawing.Point(8, $bodyTop)
+$lblNoteBody.Size = New-Object System.Drawing.Size(($noteW - 18), [math]::Max(16, $noteH - $bodyTop - 4))
+$lblNoteBody.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 202, 212)
+$lblNoteBody.Font = Get-UltixFont -Role "ModalNote"
+$lblNoteBody.Anchor = 'Top, Bottom, Left, Right'
+$notePanel.Controls.Add($lblNoteBody)
+$modal.Controls.Add($notePanel)
+}
+Add-Member -InputObject $modal -MemberType NoteProperty -Name "UltixNotePanel" -Value $notePanel -Force
+Add-Member -InputObject $modal -MemberType ScriptMethod -Name "ShowOwnedDialog" -Value {
+param([System.Windows.Forms.IWin32Window]$Owner = $null)
+return (Show-UltixModalDialog -Form $this -Owner $Owner)
+} -Force
+return $modal
+}
 function Show-ActionModal {
 param (
 [Parameter(Mandatory=$true)][string]$Title,
@@ -4192,16 +5425,7 @@ param (
 [Parameter(Mandatory=$true)][AllowEmptyCollection()][array]$AuditResults,
 [switch]$EnableRevert
 )
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title
-$modal.Size = New-Object System.Drawing.Size(840, 695)
-$modal.MinimumSize = New-Object System.Drawing.Size(840, 540)
-$modal.StartPosition = "CenterParent"
-$modal.FormBorderStyle = "Sizable"
-$modal.KeyPreview = $true
-$modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-$modal.ForeColor = [System.Drawing.Color]::White
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+$modal = New-UltixModalDialog -Title $Title -Width 840 -Height 695 -MinWidth 840 -MinHeight 540
 $lblDesc = New-Object System.Windows.Forms.Label
 $lblDesc.Text = $Description
 $lblDesc.UseMnemonic = $false
@@ -4211,18 +5435,12 @@ $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
 $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
 $lblDesc.Anchor = 'Top, Left, Right'
 $hasValidItems = ($null -ne $AuditResults -and $AuditResults.Count -gt 0)
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fntSearchLbl = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-$fntSearchTxt = New-Object System.Drawing.Font("Segoe UI", 10.0)
-$fntCountLbl  = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
-$fntDetailTxt = New-Object System.Drawing.Font("Consolas", 9.0)
-$localFonts.AddRange([System.Drawing.Font[]]@($fntSearchLbl, $fntSearchTxt, $fntCountLbl, $fntDetailTxt))
 $lblSearch = New-Object System.Windows.Forms.Label
 $lblSearch.Text = "Filter:"
 $lblSearch.UseMnemonic = $false
 $lblSearch.Location = New-Object System.Drawing.Point(15, 54)
 $lblSearch.Size = New-Object System.Drawing.Size(48, 22)
-$lblSearch.Font = $fntSearchLbl
+$lblSearch.Font = Get-UltixFont -Role "ModalLabel"
 $lblSearch.ForeColor = [System.Drawing.Color]::LightSkyBlue
 $txtSearch = New-Object System.Windows.Forms.TextBox
 $txtSearch.Location = New-Object System.Drawing.Point(65, 51)
@@ -4230,7 +5448,7 @@ $txtSearch.Size = New-Object System.Drawing.Size(270, 26)
 $txtSearch.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
 $txtSearch.ForeColor = [System.Drawing.Color]::White
 $txtSearch.BorderStyle = "FixedSingle"
-$txtSearch.Font = $fntSearchTxt
+$txtSearch.Font = Get-UltixFont -Role "ModalInput"
 $txtSearch.Enabled = $hasValidItems
 $btnClearFilter = New-Object System.Windows.Forms.Button
 $btnClearFilter.Text = "X"
@@ -4245,7 +5463,7 @@ $btnClearFilter.Enabled = $hasValidItems
 $lblCount = New-Object System.Windows.Forms.Label
 $lblCount.Location = New-Object System.Drawing.Point(380, 54)
 $lblCount.Size = New-Object System.Drawing.Size(430, 22)
-$lblCount.Font = $fntCountLbl
+$lblCount.Font = Get-UltixFont -Role "ModalMonoBold"
 $lblCount.ForeColor = [System.Drawing.Color]::LightGray
 $lblCount.TextAlign = "MiddleRight"
 $lblCount.Anchor = 'Top, Right'
@@ -4309,10 +5527,26 @@ $listView.GridLines = $false
 $listView.ShowItemToolTips = $true
 $listView.Anchor = 'Top, Bottom, Left, Right'
 Enable-UltixDoubleBuffer -Control $listView
-$sorter = New-Object WinUltix.ListViewColumnSorter
-$listView.ListViewItemSorter = $sorter
-[void]$listView.Columns.Add("Status", 136)
-[void]$listView.Columns.Add("Setting / Target", 632)
+$hasAnyOptIn = $false
+if ($hasValidItems) {
+foreach ($probeItem in $AuditResults) {
+if (Test-UltixItemOptIn -Item $probeItem) {
+$hasAnyOptIn = $true
+break
+}
+}
+}
+$sampleStatusBadge = if ($hasAnyOptIn) { "[ OPTIMIZED | OPT ]" } else { "[ OPTIMIZED ]" }
+$measuredStatusW   = [System.Windows.Forms.TextRenderer]::MeasureText(
+$sampleStatusBadge,
+$listView.Font,
+[System.Drawing.Size]::new(1000, 100),
+[System.Windows.Forms.TextFormatFlags]::SingleLine
+).Width + 34
+$statusColW = [math]::Max(136, $measuredStatusW)
+$targetColW = [math]::Max(260, 768 - $statusColW)
+[void]$listView.Columns.Add("Status", $statusColW)
+[void]$listView.Columns.Add("Setting / Target", $targetColW)
 $listView.Add_Resize({
 if ($listView.Columns.Count -ge 2) {
 $listView.Columns[1].Width = [math]::Max(260, $listView.ClientSize.Width - $listView.Columns[0].Width - 4)
@@ -4325,7 +5559,7 @@ $txtDetail.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
 $txtDetail.ForeColor = [System.Drawing.Color]::FromArgb(255, 185, 205, 225)
 $txtDetail.BorderStyle = "FixedSingle"
 $txtDetail.ReadOnly = $true
-$txtDetail.Font = $fntDetailTxt
+$txtDetail.Font = Get-UltixFont -Role "ModalMono"
 $txtDetail.Text = "Tip: Ctrl+F to filter, click column headers to sort, Ctrl+C to copy selected item."
 $txtDetail.Anchor = 'Bottom, Left, Right'
 $bgEven = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
@@ -4343,19 +5577,17 @@ $syncGuard   = @{ SuppressEvents = $false }
 if ($hasValidItems) {
 for ($i = 0; $i -lt $AuditResults.Count; $i++) {
 $item = $AuditResults[$i]
-$isOptIn = (
-($item.PSObject.Properties.Match("OptIn").Count -gt 0 -and [bool]$item.OptIn) -or
-($null -ne $item.ActionData -and $item.ActionData -is [hashtable] -and $item.ActionData.OptIn -eq $true)
-)
+$isOptIn = Test-UltixItemOptIn -Item $item
 $statusKind = if ($item.IsDetected) {
-if ($isOptIn) { "Optional" } else { "Detected" }
+if ($isOptIn) { "DetectedOptIn" } else { "Detected" }
 } else {
-"Optimized"
+if ($isOptIn) { "OptimizedOptIn" } else { "Optimized" }
 }
 $statusText = switch ($statusKind) {
-"Detected"  { "[ DETECTED ]" }
-"Optional"  { "[ OPTIONAL ]" }
-default     { "[ OPTIMIZED ]" }
+"Detected"       { "[ DETECTED ]" }
+"DetectedOptIn"  { "[ DETECTED | OPT ]" }
+"OptimizedOptIn" { "[ OPTIMIZED | OPT ]" }
+default          { "[ OPTIMIZED ]" }
 }
 $indexedData.Add([PSCustomObject]@{
 RowId      = $i
@@ -4377,7 +5609,7 @@ for ($r = 0; $r -lt $listView.Items.Count; $r++) {
 $it = $listView.Items[$r]
 if ($null -eq $it.Tag) { continue }
 $entry = $indexedData[[int]$it.Tag]
-$rowBg = if ($entry.StatusKind -eq "Optional") {
+$rowBg = if ($entry.StatusKind -eq "DetectedOptIn") {
 $bgOpt
 } elseif (($r % 2) -eq 0) {
 $bgEven
@@ -4388,6 +5620,7 @@ $it.BackColor = $rowBg
 foreach ($sub in $it.SubItems) { $sub.BackColor = $rowBg }
 }
 }.GetNewClosure())
+$sorter = Register-UltixListViewSorter -ListView $listView -AfterSort $applyRowShading
 $populateList = ({
 param([string]$FilterText = "")
 $syncGuard.SuppressEvents = $true
@@ -4420,7 +5653,7 @@ $subLabel = $lvItem.SubItems.Add($entry.Label)
 $lvItem.Tag = $entry.RowId
 $lvItem.ToolTipText = "$($entry.StatusText) $($entry.Label)"
 $lvItem.Checked = $checkedIds.Contains($entry.RowId)
-$rowBg = if ($entry.StatusKind -eq "Optional") {
+$rowBg = if ($entry.StatusKind -eq "DetectedOptIn") {
 $bgOpt
 } elseif (($visIdx % 2) -eq 0) {
 $bgEven
@@ -4430,9 +5663,9 @@ $bgOdd
 $lvItem.BackColor   = $rowBg
 $subLabel.BackColor = $rowBg
 switch ($entry.StatusKind) {
-"Detected"  { $lvItem.ForeColor = $fgBadgeDet; $subLabel.ForeColor = $fgTextDet }
-"Optional"  { $lvItem.ForeColor = $fgBadgeOpt; $subLabel.ForeColor = $fgTextOpt }
-default     { $lvItem.ForeColor = $fgBadgeOk;  $subLabel.ForeColor = $fgTextOk  }
+"Detected"       { $lvItem.ForeColor = $fgBadgeDet; $subLabel.ForeColor = $fgTextDet }
+"DetectedOptIn"  { $lvItem.ForeColor = $fgBadgeOpt; $subLabel.ForeColor = $fgTextOpt }
+default          { $lvItem.ForeColor = $fgBadgeOk;  $subLabel.ForeColor = $fgTextOk  }
 }
 [void]$listView.Items.Add($lvItem)
 $visIdx++
@@ -4461,23 +5694,6 @@ if ($listView.SelectedItems.Count -gt 0 -and $null -ne $listView.SelectedItems[0
 $entry = $indexedData[[int]$listView.SelectedItems[0].Tag]
 $txtDetail.Text = "$($entry.StatusText) $($entry.Label)"
 }
-}.GetNewClosure())
-$listView.Add_ColumnClick({
-param($src, $e)
-$listView.BeginUpdate()
-if ($e.Column -eq $sorter.ColumnToSort) {
-$sorter.OrderOfSort = if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Ascending) {
-[System.Windows.Forms.SortOrder]::Descending
-} else {
-[System.Windows.Forms.SortOrder]::Ascending
-}
-} else {
-$sorter.ColumnToSort = $e.Column
-$sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
-}
-$listView.Sort()
-& $applyRowShading
-$listView.EndUpdate()
 }.GetNewClosure())
 $txtSearch.Add_TextChanged({ & $populateList $txtSearch.Text }.GetNewClosure())
 $txtSearch.Add_KeyDown({
@@ -4535,7 +5751,8 @@ $listView.BeginUpdate()
 foreach ($lvItem in $listView.Items) {
 if ($null -eq $lvItem.Tag) { continue }
 $rowId = [int]$lvItem.Tag
-$isOpt = ($indexedData[$rowId].StatusKind -eq "Optimized")
+$sk    = $indexedData[$rowId].StatusKind
+$isOpt = ($sk -eq "Optimized" -or $sk -eq "OptimizedOptIn")
 $lvItem.Checked = $isOpt
 if ($isOpt) { [void]$checkedIds.Add($rowId) }
 }
@@ -4626,8 +5843,7 @@ $baseControls.Add($btnCancel)
 $modal.Controls.AddRange($baseControls.ToArray())
 $modal.CancelButton = $btnCancel
 try {
-$useOwner = ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired)
-$result   = if ($useOwner) { $modal.ShowDialog($global:form) } else { $modal.ShowDialog() }
+$result = Show-UltixModalDialog -Form $modal
 if ($hasValidItems -and ($result -eq "OK" -or $result -eq "Yes")) {
 $selectedItems = [System.Collections.Generic.List[object]]::new()
 foreach ($entry in $indexedData) {
@@ -4644,9 +5860,6 @@ return [PSCustomObject]@{ Action = $actionData; Items = @($selectedItems) }
 return $null
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) {
-if ($null -ne $f) { $f.Dispose() }
-}
 }
 }
 function Show-UltixGridModal {
@@ -4659,16 +5872,7 @@ param(
 [string]$SecondaryButtonText = "",
 [switch]$SecondaryAlwaysEnabled
 )
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title
-$modal.Size = New-Object System.Drawing.Size(980, 715)
-$modal.MinimumSize = New-Object System.Drawing.Size(980, 590)
-$modal.StartPosition = "CenterParent"
-$modal.FormBorderStyle = "Sizable"
-$modal.KeyPreview = $true
-$modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-$modal.ForeColor = [System.Drawing.Color]::White
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+$modal = New-UltixModalDialog -Title $Title -Width 980 -Height 715 -MinWidth 980 -MinHeight 590
 $lblDesc = New-Object System.Windows.Forms.Label
 $lblDesc.Text = $Description
 $lblDesc.UseMnemonic = $false
@@ -4677,17 +5881,12 @@ $lblDesc.Size = New-Object System.Drawing.Size(935, 38)
 $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
 $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
 $lblDesc.Anchor = 'Top, Left, Right'
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fntSearchLbl = New-Object System.Drawing.Font("Segoe UI", 10.0, [System.Drawing.FontStyle]::Bold)
-$fntSearchTxt = New-Object System.Drawing.Font("Segoe UI", 10.5)
-$fntCountLbl  = New-Object System.Drawing.Font("Consolas", 10.0, [System.Drawing.FontStyle]::Bold)
-$fntDetailTxt = New-Object System.Drawing.Font("Consolas", 8.75)
-$localFonts.AddRange([System.Drawing.Font[]]@($fntSearchLbl, $fntSearchTxt, $fntCountLbl, $fntDetailTxt))
 $lblSearch = New-Object System.Windows.Forms.Label
 $lblSearch.Text = "Filter:"
+$lblSearch.UseMnemonic = $false
 $lblSearch.Location = New-Object System.Drawing.Point(15, 55)
 $lblSearch.Size = New-Object System.Drawing.Size(52, 22)
-$lblSearch.Font = $fntSearchLbl
+$lblSearch.Font = Get-UltixFont -Role "ModalLabel"
 $lblSearch.ForeColor = [System.Drawing.Color]::LightSkyBlue
 $txtSearch = New-Object System.Windows.Forms.TextBox
 $txtSearch.Location = New-Object System.Drawing.Point(68, 52)
@@ -4695,7 +5894,7 @@ $txtSearch.Size = New-Object System.Drawing.Size(265, 26)
 $txtSearch.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
 $txtSearch.ForeColor = [System.Drawing.Color]::White
 $txtSearch.BorderStyle = "FixedSingle"
-$txtSearch.Font = $fntSearchTxt
+$txtSearch.Font = Get-UltixFont -Role "ModalInput"
 $btnSelVis = New-Object System.Windows.Forms.Button
 $btnSelVis.Text = "Select Visible"
 $btnSelVis.UseMnemonic = $false
@@ -4717,7 +5916,7 @@ $btnSelNone.Font = Get-UltixFittedFont -Control $btnSelNone -Role "ToolbarButton
 $lblCount = New-Object System.Windows.Forms.Label
 $lblCount.Location = New-Object System.Drawing.Point(605, 55)
 $lblCount.Size = New-Object System.Drawing.Size(340, 22)
-$lblCount.Font = $fntCountLbl
+$lblCount.Font = Get-UltixFont -Role "ModalMonoBold"
 $lblCount.ForeColor = [System.Drawing.Color]::LightGray
 $lblCount.TextAlign = "MiddleRight"
 $lblCount.Anchor = 'Top, Right'
@@ -4734,8 +5933,6 @@ $listView.FullRowSelect = $true
 $listView.GridLines = $false
 $listView.Anchor = 'Top, Bottom, Left, Right'
 Enable-UltixDoubleBuffer -Control $listView
-$sorter = New-Object WinUltix.ListViewColumnSorter
-$listView.ListViewItemSorter = $sorter
 $totalColWidth = 0
 for ($cIdx = 0; $cIdx -lt $Columns.Count; $cIdx++) {
 $colW = [int]$Columns[$cIdx].Width
@@ -4781,6 +5978,7 @@ $it.BackColor = if (($r % 2) -eq 0) { $bgEven } else { $bgOdd }
 }
 }
 }.GetNewClosure())
+$sorter = Register-UltixListViewSorter -ListView $listView -AfterSort $applyRowShading
 $populateList = ({
 param([string]$FilterText = "")
 $syncGuard.SuppressEvents = $true
@@ -4871,23 +6069,6 @@ if ($e.Item.Checked) {
 }
 & $updateCounter
 }.GetNewClosure())
-$listView.Add_ColumnClick({
-param($src, $e)
-$listView.BeginUpdate()
-if ($e.Column -eq $sorter.ColumnToSort) {
-if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Ascending) {
-$sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Descending
-} else {
-$sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
-}
-} else {
-$sorter.ColumnToSort = $e.Column
-$sorter.OrderOfSort = [System.Windows.Forms.SortOrder]::Ascending
-}
-$listView.Sort()
-& $applyRowShading
-$listView.EndUpdate()
-}.GetNewClosure())
 $txtSearch.Add_TextChanged({
 & $populateList $txtSearch.Text
 }.GetNewClosure())
@@ -4930,7 +6111,7 @@ $txtRowDetail.Multiline = $true
 $txtRowDetail.ReadOnly = $true
 $txtRowDetail.WordWrap = $true
 $txtRowDetail.ScrollBars = "Vertical"
-$txtRowDetail.Font = $fntDetailTxt
+$txtRowDetail.Font = Get-UltixFont -Role "ModalMono"
 $txtRowDetail.Text = "Click any row to inspect full untruncated values. Use Ctrl+C (or Right-Click) to copy, Ctrl+F to filter."
 $txtRowDetail.Anchor = 'Bottom, Left, Right'
 $formatRowSummary = ({
@@ -5086,8 +6267,7 @@ $btnCancel.Font = Get-UltixFittedFont -Control $btnCancel -Role "ModalAction"
 $modal.Controls.AddRange($controlsToAdd)
 $modal.CancelButton = $btnCancel
 try {
-$useOwner = ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired)
-$dlgRes   = if ($useOwner) { $modal.ShowDialog($global:form) } else { $modal.ShowDialog() }
+$dlgRes = Show-UltixModalDialog -Form $modal
 if ($dlgRes -eq [System.Windows.Forms.DialogResult]::Yes -and $SecondaryAlwaysEnabled.IsPresent) {
 $selectedList = [System.Collections.Generic.List[object]]::new()
 foreach ($entry in $indexedData) {
@@ -5117,695 +6297,92 @@ return $null
 } finally {
 $ctxMenu.Dispose()
 $modal.Dispose()
-foreach ($f in $localFonts) {
-if ($null -ne $f) { $f.Dispose() }
 }
 }
-}
-function Export-WinUltixProfile {
-param([System.Windows.Forms.Control[]]$ControlsToDisable = @())
-$sfd = New-Object System.Windows.Forms.SaveFileDialog
-$sfd.Filter = "WinUltix Profile (*.json)|*.json"
-$sfd.Title = "Export WinUltix Configuration Snapshot"
-$sfd.FileName = "WinUltix_Profile_$($env:COMPUTERNAME)_$(Get-Date -Format 'yyyyMMdd').json"
-$sfd.InitialDirectory = [Environment]::GetFolderPath("Desktop")
-try {
-if ($sfd.ShowDialog($global:form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
-$targetFile = $sfd.FileName
-} finally {
-$sfd.Dispose()
-}
-Write-GUI " -> Auditing live system state for JSON profile export (Background Thread)..."
-Update-Progress 10
-Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($targetFile) -ScriptBlock {
-param([string]$OutFile)
-$UltixSync.Progress = 15
-$regCategories = @(
-"Get-RegState_Taskbar", "Get-RegState_Explorer", "Get-RegState_Annoyances",
-"Get-RegState_Privacy", "Get-RegState_SystemBoot", "Get-RegState_Mouse", "Get-RegState_Gaming"
+function Invoke-UltixAuditFlow {
+param(
+[Parameter(Mandatory=$true)][string]$ScannerFunction,
+[array]$ScannerArguments = @(),
+[Parameter(Mandatory=$true)][string]$AuditLabel,
+[string]$ModalTitle = "",
+[string]$ModalDescription = "",
+[string]$ExecutorFunction = "",
+[hashtable]$ExecutorExtraParams = @{},
+[scriptblock]$PostExecuteScript = $null,
+[System.Windows.Forms.Control[]]$ControlsToDisable = @(),
+[switch]$AuditOnly,
+[switch]$EnableRevert,
+[switch]$SkipModalIfClean,
+[string]$AuditPrefix = "Detected"
 )
-$activeRegTweaks = [System.Collections.Generic.List[string]]::new()
-foreach ($fn in $regCategories) {
-if (Get-Command $fn -ErrorAction SilentlyContinue) {
-foreach ($item in (& $fn)) {
-if (-not $item.IsDetected) {
-$activeRegTweaks.Add($item.UIDisplayName)
-}
-}
-}
-}
-$prioPath = "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl"
-$rawQuantum = (Get-ItemProperty -LiteralPath $prioPath -Name "Win32PrioritySeparation" -ErrorAction SilentlyContinue).Win32PrioritySeparation
-$exactQuantum = if ($null -ne $rawQuantum) { [int]$rawQuantum } else { 2 }
-$UltixSync.Progress = 40
-$customSrpMap = @{}
-$customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
-if (Test-Path -LiteralPath $customSrpKey) {
-$regObj = Get-Item -LiteralPath $customSrpKey -ErrorAction SilentlyContinue
-if ($null -ne $regObj) {
-try {
-foreach ($p in $regObj.Property) {
-$customSrpMap[$p] = $regObj.GetValue($p)
-}
-} finally {
-$regObj.Dispose()
-}
-}
-}
-$activeSrpLocks = @()
-if (Get-Command Get-RegState_SRP -ErrorAction SilentlyContinue) {
-$activeSrpLocks = @(Get-RegState_SRP | Where-Object { -not $_.IsDetected } | Select-Object -ExpandProperty UIDisplayName)
-}
-$UltixSync.Progress = 60
-$svcSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($svcFn in @("Get-ServicesState_Light", "Get-ServicesState_Heavy")) {
-if (Get-Command $svcFn -ErrorAction SilentlyContinue) {
-foreach ($s in (& $svcFn)) {
-if (-not $s.IsDetected -and $null -ne $s.ActionData.Name) {
-[void]$svcSet.Add([string]$s.ActionData.Name)
-}
-}
-}
-}
-$activeServices = @($svcSet)
-$activeTasks = @()
-if (Get-Command Get-TelemetryTasksState -ErrorAction SilentlyContinue) {
-$activeTasks = @(Get-TelemetryTasksState | Where-Object { -not $_.IsDetected } | Select-Object -ExpandProperty UIDisplayName)
-}
-$UltixSync.Progress = 75
-$activePowerDisplay = [System.Collections.Generic.List[string]]::new()
-if (Get-Command Get-PowerDisplayState -ErrorAction SilentlyContinue) {
-foreach ($pItem in (Get-PowerDisplayState)) {
-if (-not $pItem.IsDetected) {
-$cleanKey = ($pItem.UIDisplayName -replace '\s*\(Current[^)]*\)\s*$', '').Trim()
-$activePowerDisplay.Add($cleanKey)
-}
-}
-}
-$activeUsbLayers = [System.Collections.Generic.List[string]]::new()
-if (Get-Command Get-UsbSecurityState -ErrorAction SilentlyContinue) {
-foreach ($uItem in (Get-UsbSecurityState)) {
-if (-not $uItem.IsDetected -and $null -ne $uItem.ActionData.Layer) {
-$activeUsbLayers.Add([string]$uItem.ActionData.Layer)
-}
-}
-}
-$UltixSync.Progress = 90
-$hwSnapshot = if (Get-Command Export-UltixHardwareSnapshot -ErrorAction SilentlyContinue) {
-Export-UltixHardwareSnapshot
+if ($AuditOnly) {
+Write-GUI "--- AUDIT: $AuditLabel (Background Thread) ---"
 } else {
-@{ AffinityLasso = @(); CPPCUnhidden = @(); TimerTweaks = @(); NVMeTweaks = @(); GlobalNetwork = @() }
+Write-GUI " -> Scanning $AuditLabel (Background Thread)..."
 }
-$isStartMenuClean = $false
-if (Get-Command Get-StartMenuState -ErrorAction SilentlyContinue) {
-$smState = @(Get-StartMenuState) | Select-Object -First 1
-if ($null -ne $smState -and -not $smState.IsDetected) { $isStartMenuClean = $true }
-}
-$dnsProfile = $null
-$primaryNic = @(Get-UltixActiveNetworkAdapters) | Select-Object -First 1
-if ($null -ne $primaryNic -and $primaryNic.ProviderName -notin @("Default (DHCP)", "Custom")) {
-$dnsProfile = [ordered]@{
-Provider   = $primaryNic.ProviderName
-EnableDoH  = [bool]$primaryNic.IsDohActive
-EnableIPv6 = (-not [string]::IsNullOrWhiteSpace($primaryNic.StaticNameServerV6))
-}
-}
-$snapshot = [ordered]@{
-SchemaVersion           = "WinUltix_Snapshot_v1"
-AppVersion              = $AppVersion
-ExportTimestamp         = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-SourceMachine           = $env:COMPUTERNAME
-Win32PrioritySeparation = $exactQuantum
-StartMenuClean          = $isStartMenuClean
-DnsProfile              = $dnsProfile
-RegistryTweaks          = @($activeRegTweaks)
-PowerDisplayTweaks      = @($activePowerDisplay)
-UsbSecurityLocks        = @($activeUsbLayers)
-CustomSrpRoster         = $customSrpMap
-ActiveSrpLocks          = @($activeSrpLocks)
-DisabledServices        = @($activeServices)
-DisabledTasks           = @($activeTasks)
-AffinityLasso           = @($hwSnapshot.AffinityLasso)
-HardwareLocks           = [ordered]@{
-CPPCUnhidden  = @($hwSnapshot.CPPCUnhidden)
-TimerTweaks   = @($hwSnapshot.TimerTweaks)
-NVMeTweaks    = @($hwSnapshot.NVMeTweaks)
-GlobalNetwork = @($hwSnapshot.GlobalNetwork)
-}
-}
-Invoke-UltixStep -Command "Export-WinUltixProfile -Path '$OutFile'" -Action {
-$snapshot | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $OutFile -Encoding UTF8 -Force -ErrorAction Stop
-} -SuccessOutput "Snapshot written ($($activeRegTweaks.Count) Reg, $($activePowerDisplay.Count) Pwr, $($activeUsbLayers.Count) USB, $($activeServices.Count) Svc)" -Module "PROFILE"
-$UltixSync.Progress = 100
-$hwCount = @($hwSnapshot.TimerTweaks).Count + @($hwSnapshot.NVMeTweaks).Count + @($hwSnapshot.CPPCUnhidden).Count + @($hwSnapshot.GlobalNetwork).Count
-return [PSCustomObject]@{
-FilePath  = $OutFile
-RegCount  = $activeRegTweaks.Count
-PwrCount  = $activePowerDisplay.Count
-UsbCount  = $activeUsbLayers.Count
-SvcCount  = $activeServices.Count
-AffCount  = @($hwSnapshot.AffinityLasso).Count
-HwCount   = $hwCount
-}
-} -OnComplete ({
-param($res)
-Update-Progress 0
-if ($null -ne $res) {
-Write-GUI " -> [OK] Profile exported ($($res.RegCount) Reg, $($res.PwrCount) Power, $($res.UsbCount) USB, $($res.SvcCount) Svc, $($res.AffCount) Affinity, $($res.HwCount) HW Locks): $($res.FilePath)`n"
-}
-}.GetNewClosure())
-}
-function Show-WinUltixProfileImportModal {
-param([Parameter(Mandatory=$true)]$ProfileData)
-$categories = [System.Collections.Generic.List[PSCustomObject]]::new()
-$regList = @($ProfileData.RegistryTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-if ($regList.Count -gt 0) {
-$categories.Add([PSCustomObject]@{
-Key     = "RegistryTweaks"
-Title   = "Registry Tweaks (Shell, Privacy, Gaming)"
-Count   = "$($regList.Count) rules"
-Details = ($regList | ForEach-Object { " - $_" }) -join "`r`n"
-})
-}
-if ($ProfileData.PSObject.Properties.Match("Win32PrioritySeparation").Count -gt 0 -and $null -ne $ProfileData.Win32PrioritySeparation) {
-$qVal = [int]$ProfileData.Win32PrioritySeparation
-$qHex = ("0x{0:X2}" -f $qVal)
-$categories.Add([PSCustomObject]@{
-Key     = "QuantumScheduler"
-Title   = "Quantum Scheduler (Win32PrioritySeparation)"
-Count   = $qHex
-Details = "Target value: Win32PrioritySeparation = $qHex ($qVal dec)`r`nRegistry path: HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl"
-})
-}
-$pwrList = if ($ProfileData.PSObject.Properties.Match("PowerDisplayTweaks").Count -gt 0) { @($ProfileData.PowerDisplayTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
-if ($pwrList.Count -gt 0) {
-$categories.Add([PSCustomObject]@{
-Key     = "PowerDisplay"
-Title   = "Power & Display Optimizations"
-Count   = "$($pwrList.Count) rules"
-Details = ($pwrList | ForEach-Object { " - $_" }) -join "`r`n"
-})
-}
-$usbList = if ($ProfileData.PSObject.Properties.Match("UsbSecurityLocks").Count -gt 0) { @($ProfileData.UsbSecurityLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
-if ($usbList.Count -gt 0) {
-$categories.Add([PSCustomObject]@{
-Key     = "UsbSecurity"
-Title   = "USB & BadUSB Perimeter Locks"
-Count   = "$($usbList.Count) layers"
-Details = ($usbList | ForEach-Object { " - Layer: $_" }) -join "`r`n"
-})
-}
-$srpList = @($ProfileData.ActiveSrpLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-$customSrpLines = [System.Collections.Generic.List[string]]::new()
-if ($null -ne $ProfileData.CustomSrpRoster) {
-foreach ($prop in $ProfileData.CustomSrpRoster.PSObject.Properties) {
-$customSrpLines.Add(" - [Custom] $($prop.Name) => $($prop.Value)")
-}
-}
-if ($srpList.Count -gt 0 -or $customSrpLines.Count -gt 0) {
-$srpDetail = [System.Collections.Generic.List[string]]::new()
-foreach ($s in $srpList) { $srpDetail.Add(" - $s") }
-foreach ($c in $customSrpLines) { $srpDetail.Add($c) }
-$categories.Add([PSCustomObject]@{
-Key     = "SrpLocks"
-Title   = "SRP + IFEO Execution Locks"
-Count   = "$($srpList.Count) active"
-Details = $srpDetail -join "`r`n"
-})
-}
-$svcList = @($ProfileData.DisabledServices | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-if ($svcList.Count -gt 0) {
-$categories.Add([PSCustomObject]@{
-Key     = "Services"
-Title   = "Disabled System Services"
-Count   = "$($svcList.Count) svcs"
-Details = ($svcList | Sort-Object | ForEach-Object { " - $_" }) -join "`r`n"
-})
-}
-$tskList = if ($ProfileData.PSObject.Properties.Match("DisabledTasks").Count -gt 0) { @($ProfileData.DisabledTasks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
-if ($tskList.Count -gt 0) {
-$categories.Add([PSCustomObject]@{
-Key     = "Tasks"
-Title   = "Disabled Telemetry Scheduled Tasks"
-Count   = "$($tskList.Count) groups"
-Details = ($tskList | ForEach-Object { " - $_" }) -join "`r`n"
-})
-}
-if ($ProfileData.PSObject.Properties.Match("StartMenuClean").Count -gt 0 -and $ProfileData.StartMenuClean -eq $true) {
-$categories.Add([PSCustomObject]@{
-Key     = "StartMenu"
-Title   = "Start Menu 3-Icon Clean Layout"
-Count   = "Enabled"
-Details = "Compiles native 3-icon start2.bin layout (Edge, Settings, Explorer), sets AllAppsViewMode=2, and archives start2_backup.bin."
-})
-}
-if ($ProfileData.PSObject.Properties.Match("DnsProfile").Count -gt 0 -and $null -ne $ProfileData.DnsProfile -and -not [string]::IsNullOrWhiteSpace($ProfileData.DnsProfile.Provider)) {
-$dp = $ProfileData.DnsProfile
-$dnsInfo = "Provider    : $($dp.Provider)`r`nNative DoH  : $(if($dp.EnableDoH){'Enabled'}else{'Disabled'})`r`nIPv6 DNS    : $(if($dp.EnableIPv6){'Enabled'}else{'Disabled'})"
-$categories.Add([PSCustomObject]@{
-Key     = "DnsProfile"
-Title   = "DNS & Native DoH Profile"
-Count   = ($dp.Provider -replace '\s*\([^)]*\)$', '')
-Details = $dnsInfo
-})
-}
-$affList = @($ProfileData.AffinityLasso | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-if ($affList.Count -gt 0) {
-$categories.Add([PSCustomObject]@{
-Key     = "AffinityLasso"
-Title   = "CPU Affinity Lasso Roster"
-Count   = "$($affList.Count) apps"
-Details = ($affList | Sort-Object | ForEach-Object { " - $_" }) -join "`r`n"
-})
-}
-$hwDetail = [System.Collections.Generic.List[string]]::new()
-if ($ProfileData.PSObject.Properties.Match("HardwareLocks").Count -gt 0 -and $null -ne $ProfileData.HardwareLocks) {
-$hl = $ProfileData.HardwareLocks
-foreach ($x in @($hl.CPPCUnhidden))  { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [CPPC] Unhide: $x") } }
-foreach ($x in @($hl.TimerTweaks))   { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [Timer] $x") } }
-foreach ($x in @($hl.NVMeTweaks))    { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [NVMe/IO] $x") } }
-foreach ($x in @($hl.GlobalNetwork)) { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [TCP] $x") } }
-}
-if ($hwDetail.Count -gt 0) {
-$categories.Add([PSCustomObject]@{
-Key     = "HardwareLocks"
-Title   = "Hardware Locks (CPPC / Timer / NVMe / TCP)"
-Count   = "$($hwDetail.Count) locks"
-Details = $hwDetail -join "`r`n"
-})
-}
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = "WinUltix - Inspect & Select Profile Categories to Import"
-$modal.Size = New-Object System.Drawing.Size(860, 620)
-$modal.MinimumSize = New-Object System.Drawing.Size(820, 520)
-$modal.StartPosition = "CenterParent"
-$modal.FormBorderStyle = "Sizable"
-$modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-$modal.ForeColor = [System.Drawing.Color]::White
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$srcMachine = if ($ProfileData.SourceMachine) { [string]$ProfileData.SourceMachine } else { "Unknown" }
-$srcVer     = if ($ProfileData.AppVersion) { [string]$ProfileData.AppVersion } else { "Unknown" }
-$srcTs      = if ($ProfileData.ExportTimestamp) { [string]$ProfileData.ExportTimestamp } else { "Unknown" }
-$lblMeta = New-Object System.Windows.Forms.Label
-$lblMeta.Text = "Snapshot: $srcMachine  |  App: $srcVer  |  Exported: $srcTs`r`nZero Black Boxes: Click any category on the left to inspect its exact items, and uncheck anything you want to skip."
-$lblMeta.UseMnemonic = $false
-$lblMeta.Location = New-Object System.Drawing.Point(15, 10)
-$lblMeta.Size = New-Object System.Drawing.Size(815, 38)
-$lblMeta.Font = Get-UltixFont -Role "ModalDesc"
-$lblMeta.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
-$lblMeta.Anchor = 'Top, Left, Right'
-$btnSelAll = New-Object System.Windows.Forms.Button
-$btnSelAll.Text = "Select All"
-$btnSelAll.UseMnemonic = $false
-$btnSelAll.Location = New-Object System.Drawing.Point(15, 54)
-$btnSelAll.Size = New-Object System.Drawing.Size(110, 28)
-$btnSelAll.BackColor = [System.Drawing.Color]::FromArgb(255, 50, 53, 58)
-$btnSelAll.ForeColor = [System.Drawing.Color]::White
-$btnSelAll.FlatStyle = "Flat"
-$btnSelAll.Font = Get-UltixFittedFont -Control $btnSelAll -Role "ToolbarButton"
-$btnSelAll.Enabled = ($categories.Count -gt 0)
-$btnSelNone = New-Object System.Windows.Forms.Button
-$btnSelNone.Text = "Deselect All"
-$btnSelNone.UseMnemonic = $false
-$btnSelNone.Location = New-Object System.Drawing.Point(132, 54)
-$btnSelNone.Size = New-Object System.Drawing.Size(115, 28)
-$btnSelNone.BackColor = [System.Drawing.Color]::FromArgb(255, 50, 53, 58)
-$btnSelNone.ForeColor = [System.Drawing.Color]::White
-$btnSelNone.FlatStyle = "Flat"
-$btnSelNone.Font = Get-UltixFittedFont -Control $btnSelNone -Role "ToolbarButton"
-$btnSelNone.Enabled = ($categories.Count -gt 0)
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fntPreviewHdr = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-$fntPreviewTxt = New-Object System.Drawing.Font("Consolas", 9.0)
-$localFonts.AddRange([System.Drawing.Font[]]@($fntPreviewHdr, $fntPreviewTxt))
-$lblPreviewHdr = New-Object System.Windows.Forms.Label
-$lblPreviewHdr.Text = "Category Contents Preview:"
-$lblPreviewHdr.UseMnemonic = $false
-$lblPreviewHdr.Location = New-Object System.Drawing.Point(415, 59)
-$lblPreviewHdr.Size = New-Object System.Drawing.Size(415, 20)
-$lblPreviewHdr.Font = $fntPreviewHdr
-$lblPreviewHdr.ForeColor = [System.Drawing.Color]::LightSkyBlue
-$lblPreviewHdr.Anchor = 'Top, Left, Right'
-$lvCats = New-Object System.Windows.Forms.ListView
-$lvCats.Location = New-Object System.Drawing.Point(15, 88)
-$lvCats.Size = New-Object System.Drawing.Size(390, 428)
-$lvCats.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
-$lvCats.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
-$lvCats.BorderStyle = "FixedSingle"
-$lvCats.Font = Get-UltixFont -Role "GridText"
-$lvCats.View = [System.Windows.Forms.View]::Details
-$lvCats.CheckBoxes = $true
-$lvCats.FullRowSelect = $true
-$lvCats.GridLines = $false
-$lvCats.Anchor = 'Top, Bottom, Left'
-Enable-UltixDoubleBuffer -Control $lvCats
-[void]$lvCats.Columns.Add("Category", 275)
-[void]$lvCats.Columns.Add("Scope", 92)
-$txtPreview = New-Object System.Windows.Forms.TextBox
-$txtPreview.Location = New-Object System.Drawing.Point(415, 88)
-$txtPreview.Size = New-Object System.Drawing.Size(415, 428)
-$txtPreview.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
-$txtPreview.ForeColor = [System.Drawing.Color]::FromArgb(255, 210, 222, 235)
-$txtPreview.BorderStyle = "FixedSingle"
-$txtPreview.Multiline = $true
-$txtPreview.ReadOnly = $true
-$txtPreview.WordWrap = $false
-$txtPreview.ScrollBars = "Both"
-$txtPreview.Font = $fntPreviewTxt
-$txtPreview.Anchor = 'Top, Bottom, Left, Right'
-$bgEven = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
-$bgOdd  = [System.Drawing.Color]::FromArgb(255, 36, 39, 45)
-for ($i = 0; $i -lt $categories.Count; $i++) {
-$cat = $categories[$i]
-$it = New-Object System.Windows.Forms.ListViewItem($cat.Title)
-[void]$it.SubItems.Add($cat.Count)
-$it.Tag = $cat
-$it.Checked = $true
-$it.BackColor = if (($i % 2) -eq 0) { $bgEven } else { $bgOdd }
-[void]$lvCats.Items.Add($it)
-}
-if ($lvCats.Items.Count -gt 0) {
-$lvCats.Items[0].Selected = $true
-$lblPreviewHdr.Text = "Contents: $($categories[0].Title) ($($categories[0].Count))"
-$txtPreview.Text = $categories[0].Details
-} else {
-$txtPreview.Text = "This JSON snapshot contains zero active settings to import."
-}
-$lvCats.Add_SelectedIndexChanged({
-if ($lvCats.SelectedItems.Count -gt 0 -and $null -ne $lvCats.SelectedItems[0].Tag) {
-$cObj = $lvCats.SelectedItems[0].Tag
-$lblPreviewHdr.Text = "Contents: $($cObj.Title) ($($cObj.Count))"
-$txtPreview.Text = $cObj.Details
-}
-}.GetNewClosure())
-$btnSelAll.Add_Click({
-$lvCats.BeginUpdate()
-foreach ($it in $lvCats.Items) { $it.Checked = $true }
-$lvCats.EndUpdate()
-}.GetNewClosure())
-$btnSelNone.Add_Click({
-$lvCats.BeginUpdate()
-foreach ($it in $lvCats.Items) { $it.Checked = $false }
-$lvCats.EndUpdate()
-}.GetNewClosure())
-$btnImport = New-Object System.Windows.Forms.Button
-$btnImport.Text = "Import Selected Categories"
-$btnImport.UseMnemonic = $false
-$btnImport.Location = New-Object System.Drawing.Point(15, 530)
-$btnImport.Size = New-Object System.Drawing.Size(390, 38)
-$btnImport.BackColor = [System.Drawing.Color]::FromArgb(255, 150, 60, 60)
-$btnImport.ForeColor = [System.Drawing.Color]::White
-$btnImport.FlatStyle = "Flat"
-$btnImport.Font = Get-UltixFittedFont -Control $btnImport -Role "ModalAction"
-$btnImport.DialogResult = [System.Windows.Forms.DialogResult]::OK
-$btnImport.Enabled = ($categories.Count -gt 0)
-$btnImport.Anchor = 'Bottom, Left'
-$btnCancel = New-Object System.Windows.Forms.Button
-$btnCancel.Text = "Cancel"
-$btnCancel.UseMnemonic = $false
-$btnCancel.Location = New-Object System.Drawing.Point(415, 530)
-$btnCancel.Size = New-Object System.Drawing.Size(415, 38)
-$btnCancel.BackColor = [System.Drawing.Color]::FromArgb(255, 60, 60, 60)
-$btnCancel.ForeColor = [System.Drawing.Color]::White
-$btnCancel.FlatStyle = "Flat"
-$btnCancel.Font = Get-UltixFittedFont -Control $btnCancel -Role "ModalAction"
-$btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-$btnCancel.Anchor = 'Bottom, Left, Right'
-$modal.Controls.AddRange(@($lblMeta, $btnSelAll, $btnSelNone, $lblPreviewHdr, $lvCats, $txtPreview, $btnImport, $btnCancel))
-$modal.CancelButton = $btnCancel
-try {
-$useOwner = ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired)
-$dlgRes   = if ($useOwner) { $modal.ShowDialog($global:form) } else { $modal.ShowDialog() }
-if ($dlgRes -eq [System.Windows.Forms.DialogResult]::OK) {
-$chosen = [System.Collections.Generic.List[string]]::new()
-foreach ($it in $lvCats.Items) {
-if ($it.Checked -and $null -ne $it.Tag) {
-$chosen.Add([string]$it.Tag.Key)
-}
-}
-return @($chosen)
-}
-return $null
-} finally {
-$modal.Dispose()
-foreach ($f in $localFonts) {
-if ($null -ne $f) { $f.Dispose() }
-}
-}
-}
-function Import-WinUltixProfile {
-param([System.Windows.Forms.Control[]]$ControlsToDisable = @())
-$ofd = New-Object System.Windows.Forms.OpenFileDialog
-$ofd.Filter = "WinUltix Profile (*.json)|*.json"
-$ofd.Title = "Import WinUltix Configuration Snapshot"
-$ofd.InitialDirectory = [Environment]::GetFolderPath("Desktop")
-try {
-if ($ofd.ShowDialog($global:form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
-$sourceFile = $ofd.FileName
-} finally {
-$ofd.Dispose()
-}
-try {
-$rawJson = Get-Content -LiteralPath $sourceFile -Raw -Encoding UTF8 -ErrorAction Stop
-$profileData = $rawJson | ConvertFrom-Json -ErrorAction Stop
-if ($profileData.SchemaVersion -ne "WinUltix_Snapshot_v1") {
-throw "Unsupported or corrupted WinUltix profile schema."
-}
-} catch {
-Write-GUI " -> [!] Profile import failed: $($_.Exception.Message)`n"
-return
-}
-$selectedCats = Show-WinUltixProfileImportModal -ProfileData $profileData
-if ($null -eq $selectedCats -or $selectedCats.Count -eq 0) {
-Write-GUI " -> Profile import cancelled.`n"
-return
-}
-Write-GUI "=== IMPORTING $($selectedCats.Count) CATEGORY(IES) FROM $($profileData.SourceMachine) (Background Thread) ==="
 Update-Progress 5
-Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($profileData, @($selectedCats)) -ScriptBlock {
-param($Snapshot, [string[]]$SelectedCategories)
-$UltixSync.TrackFailureLogs = $true
-$catSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($ck in $SelectedCategories) { [void]$catSet.Add($ck) }
-$importCtx = @{
-ModifiedRegItems  = @()
-DidClearStartMenu = $false
-CategoryErrors    = 0
-FailedCategories  = [System.Collections.Generic.List[string]]::new()
-}
-$UltixSync.Progress = 10
-$invokeCategory = {
-param([string]$CategoryLabel, [scriptblock]$Action)
-$savedProg = $UltixSync.Progress
-$UltixSync.LockProgress = $true
-$hadCatErr = $false
-try {
-& $Action
-} catch {
-$hadCatErr = $true
-$importCtx.CategoryErrors++
-$errDetail = $_.Exception.Message
-if ($null -ne $_.Exception.InnerException -and -not [string]::IsNullOrWhiteSpace($_.Exception.InnerException.Message)) {
-$errDetail = $_.Exception.InnerException.Message
-}
-$UltixSync.Logs.Enqueue("  [ERROR] Category '$CategoryLabel' failed: $errDetail")
-Write-UltixExpertResult -OutputText "Category '$CategoryLabel' failed: $errDetail" -ExitCode 1 -Module "PROFILE"
-} finally {
-$UltixSync.Progress     = $savedProg
-$UltixSync.LockProgress = $false
-}
-if ($null -ne $UltixSync.NestedErrors) {
-$nestedErr = $null
-while ($UltixSync.NestedErrors.TryDequeue([ref]$nestedErr)) {
-$hadCatErr = $true
-$importCtx.CategoryErrors++
-}
-}
-if ($hadCatErr -and -not $importCtx.FailedCategories.Contains($CategoryLabel)) {
-$importCtx.FailedCategories.Add($CategoryLabel)
-}
-}
-if ($catSet.Contains("SrpLocks") -and $null -ne $Snapshot.CustomSrpRoster) {
-& $invokeCategory "SrpLocks (Custom Roster)" {
-$customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
-foreach ($prop in $Snapshot.CustomSrpRoster.PSObject.Properties) {
-Set-UltixRegValue -Path $customSrpKey -Name $prop.Name -Value $prop.Value -Type String -Module "PROFILE"
-}
-}
-}
-if ($catSet.Contains("RegistryTweaks") -and @($Snapshot.RegistryTweaks).Count -gt 0) {
-& $invokeCategory "RegistryTweaks" {
-$targetSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($t in $Snapshot.RegistryTweaks) { [void]$targetSet.Add([string]$t) }
-$allRegStates = [System.Collections.Generic.List[object]]::new()
-foreach ($fn in @("Get-RegState_Taskbar", "Get-RegState_Explorer", "Get-RegState_Annoyances", "Get-RegState_Privacy", "Get-RegState_SystemBoot", "Get-RegState_Mouse", "Get-RegState_Gaming")) {
-if (Get-Command $fn -ErrorAction SilentlyContinue) {
-foreach ($st in (& $fn)) { $allRegStates.Add($st) }
-}
-}
-$toApplyReg = @($allRegStates | Where-Object {
-$targetSet.Contains($_.UIDisplayName) -and $_.IsDetected -and $_.ActionData.Name -ne "Win32PrioritySeparation"
-})
-if ($toApplyReg.Count -gt 0) {
-Invoke-ApplyRegistry -SelectedItems $toApplyReg -CategoryName "Imported Profile" -Operation "Apply"
-$importCtx.ModifiedRegItems = $toApplyReg
-}
-}
-}
-if ($catSet.Contains("QuantumScheduler") -and $Snapshot.PSObject.Properties.Match("Win32PrioritySeparation").Count -gt 0 -and $null -ne $Snapshot.Win32PrioritySeparation) {
-& $invokeCategory "QuantumScheduler" {
-$savedQuantum = [int]$Snapshot.Win32PrioritySeparation
-$prioKey = "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl"
-Set-UltixRegValue -Path $prioKey -Name "Win32PrioritySeparation" -Value $savedQuantum -Type DWord -Module "PROFILE"
-$UltixSync.Logs.Enqueue((" -> Restored Quantum Scheduler (Win32PrioritySeparation = 0x{0:X2} / {0} dec)." -f $savedQuantum))
-}
-}
-$UltixSync.Progress = 35
-if ($catSet.Contains("PowerDisplay") -and $Snapshot.PSObject.Properties.Match("PowerDisplayTweaks").Count -gt 0 -and @($Snapshot.PowerDisplayTweaks).Count -gt 0 -and (Get-Command Get-PowerDisplayState -ErrorAction SilentlyContinue)) {
-& $invokeCategory "PowerDisplay" {
-$pwrSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($p in $Snapshot.PowerDisplayTweaks) {
-[void]$pwrSet.Add((([string]$p) -replace '\s*\(Current[^)]*\)\s*$', '').Trim())
-}
-$toApplyPwr = @(Get-PowerDisplayState | Where-Object {
-$cleanName = ($_.UIDisplayName -replace '\s*\(Current[^)]*\)\s*$', '').Trim()
-$pwrSet.Contains($cleanName) -and $_.IsDetected
-})
-if ($toApplyPwr.Count -gt 0) {
-Invoke-ApplyPowerDisplay -SelectedItems $toApplyPwr -Operation "Apply"
-}
-}
-}
-$UltixSync.Progress = 50
-if ($catSet.Contains("UsbSecurity") -and $Snapshot.PSObject.Properties.Match("UsbSecurityLocks").Count -gt 0 -and @($Snapshot.UsbSecurityLocks).Count -gt 0 -and (Get-Command Get-UsbSecurityState -ErrorAction SilentlyContinue)) {
-& $invokeCategory "UsbSecurity" {
-$usbSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($u in $Snapshot.UsbSecurityLocks) { [void]$usbSet.Add([string]$u) }
-$toApplyUsb = @(Get-UsbSecurityState | Where-Object {
-($usbSet.Contains($_.ActionData.Layer) -or $usbSet.Contains($_.UIDisplayName)) -and $_.IsDetected
-})
-if ($toApplyUsb.Count -gt 0) {
-Invoke-ApplyUsbSecurity -SelectedItems $toApplyUsb -Operation "Apply"
-}
-}
-}
-$UltixSync.Progress = 65
-if ($catSet.Contains("SrpLocks") -and @($Snapshot.ActiveSrpLocks).Count -gt 0 -and (Get-Command Get-RegState_SRP -ErrorAction SilentlyContinue)) {
-& $invokeCategory "SrpLocks" {
-$srpSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($s in $Snapshot.ActiveSrpLocks) { [void]$srpSet.Add([string]$s) }
-$toApplySrp = @(Get-RegState_SRP | Where-Object { $srpSet.Contains($_.UIDisplayName) -and $_.IsDetected })
-if ($toApplySrp.Count -gt 0) {
-Invoke-ApplySRP -SelectedItems $toApplySrp -Operation "Apply"
-}
-}
-}
-$UltixSync.Progress = 80
-if ($catSet.Contains("Services") -and @($Snapshot.DisabledServices).Count -gt 0) {
-& $invokeCategory "Services" {
-$svcTargetSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($sv in $Snapshot.DisabledServices) { [void]$svcTargetSet.Add([string]$sv) }
-$mergedSvcCatalog = [System.Collections.Generic.List[object]]::new()
-$seenSvcNames     = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($svcFn in @("Get-ServicesState_Light", "Get-ServicesState_Heavy")) {
-if (Get-Command $svcFn -ErrorAction SilentlyContinue) {
-foreach ($sObj in (& $svcFn)) {
-if ($seenSvcNames.Add([string]$sObj.ActionData.Name)) {
-$mergedSvcCatalog.Add($sObj)
-}
-}
-}
-}
-$toApplySvc = @($mergedSvcCatalog | Where-Object { $svcTargetSet.Contains($_.ActionData.Name) -and $_.IsDetected })
-if ($toApplySvc.Count -gt 0) {
-Invoke-ApplyServices -SelectedItems $toApplySvc -ProfileName "Imported Profile" -Operation "Apply"
-}
-}
-}
-if ($catSet.Contains("Tasks") -and @($Snapshot.DisabledTasks).Count -gt 0 -and (Get-Command Get-TelemetryTasksState -ErrorAction SilentlyContinue)) {
-& $invokeCategory "Tasks" {
-$taskSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($tk in $Snapshot.DisabledTasks) { [void]$taskSet.Add([string]$tk) }
-$toApplyTasks = @(Get-TelemetryTasksState | Where-Object { $taskSet.Contains($_.UIDisplayName) -and $_.IsDetected })
-if ($toApplyTasks.Count -gt 0) {
-Invoke-ApplyTasks -SelectedItems $toApplyTasks -Operation "Apply"
-}
-}
-}
-$UltixSync.Progress = 90
-if ($catSet.Contains("StartMenu") -and $Snapshot.PSObject.Properties.Match("StartMenuClean").Count -gt 0 -and $Snapshot.StartMenuClean -eq $true -and (Get-Command Clear-StartMenu -ErrorAction SilentlyContinue)) {
-& $invokeCategory "StartMenu" {
-$smCur = @(Get-StartMenuState) | Select-Object -First 1
-if ($null -ne $smCur -and $smCur.IsDetected) {
-[void](Clear-StartMenu -Operation "Apply")
-if ($null -eq $UltixSync.NestedErrors -or $UltixSync.NestedErrors.Count -eq 0) {
-$importCtx.DidClearStartMenu = $true
-}
-}
-}
-}
-if ($catSet.Contains("DnsProfile") -and $Snapshot.PSObject.Properties.Match("DnsProfile").Count -gt 0 -and $null -ne $Snapshot.DnsProfile -and -not [string]::IsNullOrWhiteSpace($Snapshot.DnsProfile.Provider) -and (Get-Command Set-CustomDNS -ErrorAction SilentlyContinue)) {
-& $invokeCategory "DnsProfile" {
-Set-CustomDNS -Provider ([string]$Snapshot.DnsProfile.Provider) -EnableDoH ([bool]$Snapshot.DnsProfile.EnableDoH) -EnableIPv6 ([bool]$Snapshot.DnsProfile.EnableIPv6)
-}
-}
-$wantAff = $catSet.Contains("AffinityLasso")
-$wantHw  = $catSet.Contains("HardwareLocks")
-if ($wantAff -or $wantHw) {
-& $invokeCategory "Hardware & Affinity" {
-$filteredHwSnapshot = [PSCustomObject]@{
-AffinityLasso = if ($wantAff) { @($Snapshot.AffinityLasso) } else { @() }
-HardwareLocks = if ($wantHw)  { $Snapshot.HardwareLocks }      else { $null }
-}
-if (Get-Command Import-UltixHardwareSnapshot -ErrorAction SilentlyContinue) {
-Import-UltixHardwareSnapshot -ProfileData $filteredHwSnapshot
-} elseif ($wantAff -and @($Snapshot.AffinityLasso).Count -gt 0) {
-$affPath = "HKCU:\Software\WinUltix\AffinityLasso"
-foreach ($exe in $Snapshot.AffinityLasso) {
-Set-UltixRegValue -Path $affPath -Name $exe -Value 1 -Type DWord -Module "PROFILE"
-}
-$UltixSync.Logs.Enqueue(" -> Restored $(@($Snapshot.AffinityLasso).Count) process(es) to Affinity Lasso roster.")
-}
-}
-}
-$UltixSync.Progress = 100
-return [PSCustomObject]@{
-UltixImportResult  = $true
-ModifiedRegItems   = @($importCtx.ModifiedRegItems)
-DidClearStartMenu  = [bool]$importCtx.DidClearStartMenu
-CategoryErrors     = [int]$importCtx.CategoryErrors
-FailedCategories   = @($importCtx.FailedCategories)
-SyncRef            = $UltixSync
-}
-} -OnComplete ({
-param($taskOut)
+$sb          = (Get-Command -Name $ScannerFunction).ScriptBlock
+$isAuditOnly = $AuditOnly.IsPresent
+$skipClean   = $SkipModalIfClean.IsPresent
+$useRevert   = $EnableRevert.IsPresent
+Invoke-AsyncTask -ScriptBlock $sb -Arguments $ScannerArguments -ControlsToDisable $ControlsToDisable -OnComplete ({
+param($output)
 Update-Progress 0
-$resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixImportResult").Count -gt 0 }) | Select-Object -Last 1
-if ($null -ne $resObj -and @($resObj.ModifiedRegItems).Count -gt 0) {
-if ($resObj.DidClearStartMenu) {
-try {
-[void](Invoke-UltixStep -Command "[WinUltix.ShellInterop]::BroadcastShellRefresh()" -Action {
-[WinUltix.ShellInterop]::BroadcastShellRefresh()
-} -SuccessOutput "Broadcasted WM_SETTINGCHANGE & SHChangeNotify" -Module "PROFILE")
-} catch {
-Write-GUI "    [!] Shell broadcast refresh failed: $($_.Exception.Message)"
-}
-$needsSearch = @($resObj.ModifiedRegItems | Where-Object { $null -ne $_.ActionData -and $_.ActionData.RestartSearch -eq $true }).Count -gt 0
-if ($needsSearch) { [void](Stop-UltixProcess -Name "SearchHost" -Module "PROFILE") }
+[array]$auditData = @($output | Where-Object { $null -ne $_ })
+$detected = @($auditData | Where-Object { $_.IsDetected })
+if ($isAuditOnly) {
+if ($detected.Count -gt 0) {
+$recCount = 0
+$optCount = 0
+foreach ($d in $detected) {
+$isOpt = Test-UltixItemOptIn -Item $d
+if ($isOpt) {
+$optCount++
+Write-GUI "  [*] Optional (${AuditPrefix}): $($d.UIDisplayName)"
 } else {
-Update-ShellEnvironment -ModifiedItems $resObj.ModifiedRegItems -Module "PROFILE"
+$recCount++
+Write-GUI "  [!] ${AuditPrefix}: $($d.UIDisplayName)"
 }
 }
-Update-DNSLabel
-$catErrs  = if ($null -ne $resObj) { [int]$resObj.CategoryErrors } else { 0 }
-$itemErrs = if ($null -ne $resObj -and $null -ne $resObj.SyncRef) { [int]$resObj.SyncRef.TrackedFailures } else { 0 }
-if (($catErrs + $itemErrs) -gt 0) {
-if ($null -ne $resObj -and @($resObj.FailedCategories).Count -gt 0) {
-Write-GUI "  [!] Categories with fatal errors: $(@($resObj.FailedCategories) -join ', ')"
-}
-Write-GUI "=== PROFILE IMPORT COMPLETED WITH WARNINGS/ERRORS (Category errors: $catErrs | Item/Stream errors: $itemErrs) ===`n"
+if ($optCount -gt 0) {
+Write-GUI "-> STATUS: $recCount recommended, $optCount optional item(s) flagged.`n"
 } else {
-Write-GUI "=== PROFILE IMPORT COMPLETED (ALL CATEGORIES SUCCEEDED) ===`n"
+Write-GUI "-> STATUS: $($detected.Count) item(s) flagged.`n"
+}
+} else {
+Write-GUI "  [OK] Optimized / Clean.`n"
+}
+return
+}
+if ($skipClean -and $detected.Count -eq 0) {
+Write-GUI "  [OK] System is completely clean. Nothing to process.`n"
+return
+}
+$modalRes = Show-ActionModal -Title $ModalTitle -Description $ModalDescription -AuditResults $auditData -EnableRevert:$useRevert
+if ($null -ne $modalRes -and $null -ne $modalRes.Items -and $modalRes.Items.Count -gt 0) {
+if (-not [string]::IsNullOrWhiteSpace($ExecutorFunction)) {
+$execCmd = Get-Command -Name $ExecutorFunction -ErrorAction SilentlyContinue
+if ($null -ne $execCmd) {
+$invokeParams = @{ SelectedItems = $modalRes.Items }
+if ($execCmd.Parameters.ContainsKey("Operation")) {
+$invokeParams["Operation"] = $modalRes.Action
+}
+if ($execCmd.Parameters.ContainsKey("ControlsToDisable")) {
+$invokeParams["ControlsToDisable"] = $ControlsToDisable
+}
+foreach ($kvp in $ExecutorExtraParams.GetEnumerator()) {
+$invokeParams[$kvp.Key] = $kvp.Value
+}
+& $ExecutorFunction @invokeParams
+} else {
+Write-GUI "  [ERROR] Executor function '$ExecutorFunction' was not found. Selected action ($($modalRes.Action)) could not be dispatched.`n"
+}
+}
+if ($null -ne $PostExecuteScript) {
+& $PostExecuteScript $modalRes.Items $modalRes.Action
+}
+} else {
+Write-GUI " -> Operation cancelled.`n"
 }
 }.GetNewClosure())
 }
@@ -5900,7 +6477,6 @@ Name      = "Opera Cache"
 DetectDir = "AppData\Local\Opera Software\Opera Stable"
 RelPaths  = @(
 "AppData\Local\Opera Software\Opera Stable\Cache",
-"AppData\Local\Opera Software\Opera Stable\Cache\Cache_Data",
 "AppData\Local\Opera Software\Opera Stable\Network\Cache",
 "AppData\Local\Opera Software\Opera Stable\Code Cache",
 "AppData\Local\Opera Software\Opera Stable\GPUCache"
@@ -5911,7 +6487,6 @@ Name      = "Opera GX Cache"
 DetectDir = "AppData\Local\Opera Software\Opera GX Stable"
 RelPaths  = @(
 "AppData\Local\Opera Software\Opera GX Stable\Cache",
-"AppData\Local\Opera Software\Opera GX Stable\Cache\Cache_Data",
 "AppData\Local\Opera Software\Opera GX Stable\Network\Cache",
 "AppData\Local\Opera Software\Opera GX Stable\Code Cache",
 "AppData\Local\Opera Software\Opera GX Stable\GPUCache"
@@ -5922,7 +6497,6 @@ Name      = "Discord Cache"
 DetectDir = "AppData\Roaming\discord"
 RelPaths  = @(
 "AppData\Roaming\discord\Cache",
-"AppData\Roaming\discord\Cache\Cache_Data",
 "AppData\Roaming\discord\Code Cache",
 "AppData\Roaming\discord\GPUCache"
 )
@@ -6106,97 +6680,6 @@ Write-GUI " -> Dispatching cleanup worker to background Runspace..."
 Update-Progress 5
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
 param([array]$Items)
-$purgeDirectory = {
-param([string]$RootPath, [hashtable]$Stats)
-$walkStack  = [System.Collections.Generic.Stack[string]]::new()
-$dirsToTrim = [System.Collections.Generic.Stack[string]]::new()
-$walkStack.Push($RootPath)
-while ($walkStack.Count -gt 0) {
-$curDir = $walkStack.Pop()
-try {
-foreach ($fPath in [System.IO.Directory]::EnumerateFiles($curDir)) {
-try {
-$fAttr = [System.IO.File]::GetAttributes($fPath)
-if (($fAttr -band ([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System)) -ne 0) {
-[System.IO.File]::SetAttributes($fPath, [System.IO.FileAttributes]::Normal)
-}
-} catch { }
-try {
-[System.IO.File]::Delete($fPath)
-$Stats.Deleted++
-} catch {
-$Stats.Skipped++
-if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-$Stats.FirstError = $_.Exception.Message
-}
-}
-}
-} catch {
-$Stats.Skipped++
-if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-$Stats.FirstError = $_.Exception.Message
-}
-}
-try {
-foreach ($subDir in [System.IO.Directory]::EnumerateDirectories($curDir)) {
-$isReparse = $false
-try {
-$dAttr = [System.IO.File]::GetAttributes($subDir)
-$isReparse = (($dAttr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-} catch { }
-if ($isReparse) {
-try {
-[System.IO.Directory]::Delete($subDir, $false)
-$Stats.Deleted++
-} catch {
-$Stats.Skipped++
-if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-$Stats.FirstError = $_.Exception.Message
-}
-}
-} else {
-$walkStack.Push($subDir)
-$dirsToTrim.Push($subDir)
-}
-}
-} catch {
-$Stats.Skipped++
-if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-$Stats.FirstError = $_.Exception.Message
-}
-}
-}
-while ($dirsToTrim.Count -gt 0) {
-$dirPath = $dirsToTrim.Pop()
-try {
-$dAttr = [System.IO.File]::GetAttributes($dirPath)
-$stripMask = ([System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System)
-if (($dAttr -band $stripMask) -ne 0) {
-$cleanAttr = ($dAttr -band (-bnot $stripMask))
-if ($cleanAttr -eq 0) { $cleanAttr = [System.IO.FileAttributes]::Directory }
-[System.IO.File]::SetAttributes($dirPath, $cleanAttr)
-}
-} catch { }
-try {
-[System.IO.Directory]::Delete($dirPath, $false)
-$Stats.Deleted++
-} catch {
-$stillHasEntries = $false
-try {
-$enum = [System.IO.Directory]::EnumerateFileSystemEntries($dirPath).GetEnumerator()
-try { $stillHasEntries = $enum.MoveNext() } finally { $enum.Dispose() }
-} catch {
-$stillHasEntries = $false
-}
-if (-not $stillHasEntries) {
-$Stats.Skipped++
-if ([string]::IsNullOrEmpty($Stats.FirstError)) {
-$Stats.FirstError = $_.Exception.Message
-}
-}
-}
-}
-}
 $total            = $Items.Count
 $current          = 0
 $totalLockedItems = 0
@@ -6228,8 +6711,12 @@ try {
 foreach ($svcName in $servicesToManage) {
 $svcObj = Get-Service -Name $svcName -ErrorAction SilentlyContinue
 if ($null -ne $svcObj) {
+$isSvcRunning = $false
+try {
 $isSvcRunning = ($svcObj.Status -eq 'Running' -or $svcObj.Status -eq 'StartPending')
+} finally {
 $svcObj.Dispose()
+}
 if ($isSvcRunning) {
 $svcStopped = Stop-UltixService -ServiceName $svcName -Module "Z1_Cleanup" -PassThru
 if ($svcStopped) {
@@ -6341,31 +6828,18 @@ if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [!] Partial ACL escalation on $path (icacls returned non-zero); proceeding with purge...")
 }
 }
-$dirStats = @{ Deleted = 0; Skipped = 0; FirstError = "" }
-try {
-[void](Invoke-UltixStep -Command "Remove-Item -LiteralPath '$path\*' -Recurse -Force" -Action {
-& $purgeDirectory $path $dirStats
-if ($dirStats.Skipped -gt 0) {
-throw "Partial purge ($path): deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError))"
-}
-if ($dirStats.Deleted -gt 0) {
-"Purged $($dirStats.Deleted) item(s) from NTFS Recycle Bin: $path"
-} else {
-"NTFS Recycle Bin already empty: $path"
-}
-} -Module "Z1_Cleanup")
-if ($null -ne $UltixSync) {
-if ($dirStats.Deleted -gt 0) {
-$UltixSync.Logs.Enqueue("    [OK] Purged $($dirStats.Deleted) item(s) from $path.")
-} else {
-$UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
-}
-}
-} catch {
-$totalLockedItems += $dirStats.Skipped
+$dirRes = Remove-UltixDirectoryTree -Path $path -KeepRoot -Module "Z1_Cleanup"
+if ($dirRes.Skipped -gt 0) {
+$totalLockedItems += $dirRes.Skipped
 $totalWarnings++
 if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Partial purge on ${path}: deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError)).")
+$UltixSync.Logs.Enqueue("    [!] Partial purge on ${path}: deleted $($dirRes.Deleted), locked/skipped $($dirRes.Skipped) ($($dirRes.FirstError)).")
+}
+} elseif ($null -ne $UltixSync) {
+if ($dirRes.Deleted -gt 0) {
+$UltixSync.Logs.Enqueue("    [OK] Purged $($dirRes.Deleted) item(s) from $path.")
+} else {
+$UltixSync.Logs.Enqueue("    [OK] $path is already empty.")
 }
 }
 }
@@ -6389,24 +6863,11 @@ $ruleSkipped++
 if ([string]::IsNullOrEmpty($ruleFirstErr)) { $ruleFirstErr = $_.Exception.Message }
 }
 } else {
-$dirStats = @{ Deleted = 0; Skipped = 0; FirstError = "" }
-try {
-[void](Invoke-UltixStep -Command "Remove-Item -LiteralPath '$tPath\*' -Recurse -Force" -Action {
-& $purgeDirectory $tPath $dirStats
-if ($dirStats.Skipped -gt 0) {
-throw "Partial purge ($tPath): deleted $($dirStats.Deleted), locked/skipped $($dirStats.Skipped) ($($dirStats.FirstError))"
-}
-if ($dirStats.Deleted -gt 0) {
-"Emptied directory ($($dirStats.Deleted) item(s)): $tPath"
-} else {
-"Directory already empty: $tPath"
-}
-} -Module "Z1_Cleanup")
-$ruleDeleted += $dirStats.Deleted
-} catch {
-$ruleDeleted += $dirStats.Deleted
-$ruleSkipped += $dirStats.Skipped
-if ([string]::IsNullOrEmpty($ruleFirstErr)) { $ruleFirstErr = $dirStats.FirstError }
+$dirRes = Remove-UltixDirectoryTree -Path $tPath -KeepRoot -Module "Z1_Cleanup"
+$ruleDeleted += $dirRes.Deleted
+$ruleSkipped += $dirRes.Skipped
+if ($dirRes.Skipped -gt 0 -and [string]::IsNullOrEmpty($ruleFirstErr)) {
+$ruleFirstErr = $dirRes.FirstError
 }
 }
 }
@@ -6448,16 +6909,18 @@ $UltixSync.Logs.Enqueue("    [!] Failed to restore service '$svcName': $($_.Exce
 }
 }
 return [PSCustomObject]@{
-LockedItems = $totalLockedItems
-Warnings    = $totalWarnings
+UltixCleanupResult = $true
+LockedItems        = $totalLockedItems
+Warnings           = $totalWarnings
 }
 } -OnComplete {
-param($resObj)
+param($taskOut)
 Update-Progress 0
+$resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixCleanupResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -ne $resObj -and ($resObj.LockedItems -gt 0 -or $resObj.Warnings -gt 0)) {
-Write-GUI " -> Cleanup completed with warnings ($($resObj.LockedItems) locked/skipped item(s), $($resObj.Warnings) warning(s)).`n"
+Write-GUI " -> [!] Cleanup finished with warnings ($($resObj.LockedItems) locked/skipped item(s), $($resObj.Warnings) warning(s)).`n"
 } else {
-Write-GUI " -> Cleanup operation completed.`n"
+Write-GUI " -> [OK] Cleanup operation completed.`n"
 }
 }
 }
@@ -6472,19 +6935,19 @@ foreach ($m in [regex]::Matches($devDrvOut, '(?i)\b(oem\d+\.inf)\b')) {
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 30 }
 $boundDeviceIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$enumRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
+$enumRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $enumRoot) {
 try {
 foreach ($busName in $enumRoot.GetSubKeyNames()) {
-$busKey = $enumRoot.OpenSubKey($busName, $false)
+$busKey = try { $enumRoot.OpenSubKey($busName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $busKey) { continue }
 try {
 foreach ($devName in $busKey.GetSubKeyNames()) {
-$devKey = $busKey.OpenSubKey($devName, $false)
+$devKey = try { $busKey.OpenSubKey($devName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $devKey) { continue }
 try {
 foreach ($instName in $devKey.GetSubKeyNames()) {
-$instKey = $devKey.OpenSubKey($instName, $false)
+$instKey = try { $devKey.OpenSubKey($instName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $instKey) { continue }
 try {
 $drvLink = [string]$instKey.GetValue("Driver", "")
@@ -6511,17 +6974,17 @@ if ($null -ne $UltixSync) { $UltixSync.Progress = 45 }
 $alwaysLockClasses = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 [void]$alwaysLockClasses.Add("{e2f84ce7-8efa-411c-aa69-97454ca4cb57}")
 [void]$alwaysLockClasses.Add("{5c4c3332-344d-483c-8739-259e934c9cc8}")
-$classRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false)
+$classRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Class", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $classRoot) {
 try {
 foreach ($clsGuid in $classRoot.GetSubKeyNames()) {
-$clsKey = $classRoot.OpenSubKey($clsGuid, $false)
+$clsKey = try { $classRoot.OpenSubKey($clsGuid, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $clsKey) { continue }
 try {
 $isAlwaysLockedClass = $alwaysLockClasses.Contains($clsGuid)
 foreach ($subName in $clsKey.GetSubKeyNames()) {
 if ($subName -notmatch '^\d{4}$') { continue }
-$subKey = $clsKey.OpenSubKey($subName, $false)
+$subKey = try { $clsKey.OpenSubKey($subName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $subKey) { continue }
 try {
 $infPath = [string]$subKey.GetValue("InfPath", "")
@@ -6545,19 +7008,19 @@ $classRoot.Dispose()
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 55 }
 $activePrintFolders = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$printEnvRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Print\Environments", $false)
+$printEnvRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Control\Print\Environments", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $printEnvRoot) {
 try {
 foreach ($archName in $printEnvRoot.GetSubKeyNames()) {
-$driversRoot = $printEnvRoot.OpenSubKey("$archName\Drivers", $false)
+$driversRoot = try { $printEnvRoot.OpenSubKey("$archName\Drivers", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $driversRoot) { continue }
 try {
 foreach ($verName in $driversRoot.GetSubKeyNames()) {
-$verKey = $driversRoot.OpenSubKey($verName, $false)
+$verKey = try { $driversRoot.OpenSubKey($verName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $verKey) { continue }
 try {
 foreach ($prnDrvName in $verKey.GetSubKeyNames()) {
-$prnKey = $verKey.OpenSubKey($prnDrvName, $false)
+$prnKey = try { $verKey.OpenSubKey($prnDrvName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $prnKey) { continue }
 try {
 $pInf = [string]$prnKey.GetValue("InfPath", "")
@@ -6585,12 +7048,12 @@ $printEnvRoot.Dispose()
 if ($null -ne $UltixSync) { $UltixSync.Progress = 65 }
 $repoBase  = "$env:SystemRoot\System32\DriverStore\FileRepository"
 $oemToRepo = @{}
-$drvInfRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverInfFiles", $false)
+$drvInfRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverInfFiles", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $drvInfRoot) {
 try {
 foreach ($infKeyName in $drvInfRoot.GetSubKeyNames()) {
 if ($infKeyName -notmatch '^(?i)(oem\d+\.inf)$') { continue }
-$infKey = $drvInfRoot.OpenSubKey($infKeyName, $false)
+$infKey = try { $drvInfRoot.OpenSubKey($infKeyName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $infKey) { continue }
 try {
 $pkgFolder = [string]$infKey.GetValue("", "")
@@ -6609,11 +7072,11 @@ $infKey.Dispose()
 $drvInfRoot.Dispose()
 }
 }
-$drvDbRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverPackages", $false)
+$drvDbRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\DriverDatabase\DriverPackages", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $drvDbRoot) {
 try {
 foreach ($pkgName in $drvDbRoot.GetSubKeyNames()) {
-$pkgKey = $drvDbRoot.OpenSubKey($pkgName, $false)
+$pkgKey = try { $drvDbRoot.OpenSubKey($pkgName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $pkgKey) { continue }
 try {
 $oemVal = [string]$pkgKey.GetValue("", "")
@@ -6701,7 +7164,7 @@ $isAudit = $AuditOnly.IsPresent
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock $sb -OnComplete ({
 param($output)
 Update-Progress 0
-[array]$allDrv = @($output | Where-Object { $null -ne $_ })
+[array]$allDrv = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject -and $null -ne $_.PSObject.Properties["OemInf"] })
 $orphans = @($allDrv | Where-Object { -not $_.IsLocked })
 $totalOrphanMB = [math]::Round((($orphans | Measure-Object -Property SizeMB -Sum).Sum), 2)
 if ($isAudit) {
@@ -6770,21 +7233,29 @@ $UltixSync.Logs.Enqueue("    [!] Failed to invoke pnputil for $($drv.OemInf): $(
 }
 }
 return [PSCustomObject]@{
-ReclaimedMB = [math]::Round($freedMB, 2)
-Removed     = $removedCount
-RebootReq   = $rebootCount
-Skipped     = $skippedCount
+UltixDriverSweepResult = $true
+ReclaimedMB            = [math]::Round($freedMB, 2)
+Removed                = $removedCount
+RebootReq              = $rebootCount
+Skipped                = $skippedCount
 }
 } -OnComplete ({
-param($resObj)
+param($taskOut)
 Update-Progress 0
+$resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixDriverSweepResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -eq $resObj) {
 Write-GUI " -> DriverStore sweep completed.`n"
 return
 }
 $rbNote = if ($resObj.RebootReq -gt 0) { " | Reboot required for $($resObj.RebootReq) package(s)" } else { "" }
 $skNote = if ($resObj.Skipped -gt 0) { " | Skipped: $($resObj.Skipped)" } else { "" }
-Write-GUI " -> DriverStore sweep completed. Purged: $($resObj.Removed) ($($resObj.ReclaimedMB) MB reclaimed$skNote$rbNote).`n"
+if ($resObj.Removed -eq 0 -and $resObj.Skipped -gt 0) {
+Write-GUI " -> [!] DriverStore sweep finished: 0 purged ($($resObj.Skipped) protected/skipped$rbNote).`n"
+} elseif ($resObj.Skipped -gt 0) {
+Write-GUI " -> [!] DriverStore sweep finished with warnings: $($resObj.Removed) purged ($($resObj.ReclaimedMB) MB reclaimed$skNote$rbNote).`n"
+} else {
+Write-GUI " -> [OK] DriverStore sweep completed: $($resObj.Removed) purged ($($resObj.ReclaimedMB) MB reclaimed$rbNote).`n"
+}
 }.GetNewClosure())
 }.GetNewClosure())
 }
@@ -6795,18 +7266,18 @@ if (-not [System.IO.Directory]::Exists($installerDir)) { return @() }
 $activePackages = @{}
 $patchLookup    = @{}
 $activePatchIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$userDataRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData", $false)
+$userDataRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $userDataRoot) {
 try {
 foreach ($sidName in $userDataRoot.GetSubKeyNames()) {
-$sidKey = $userDataRoot.OpenSubKey($sidName, $false)
+$sidKey = try { $userDataRoot.OpenSubKey($sidName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $sidKey) { continue }
 try {
-$patchesKey = $sidKey.OpenSubKey("Patches", $false)
+$patchesKey = try { $sidKey.OpenSubKey("Patches", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $patchesKey) {
 try {
 foreach ($patchId in $patchesKey.GetSubKeyNames()) {
-$pKey = $patchesKey.OpenSubKey($patchId, $false)
+$pKey = try { $patchesKey.OpenSubKey($patchId, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $pKey) { continue }
 try {
 $lp = [string]$pKey.GetValue("LocalPackage", "")
@@ -6825,14 +7296,14 @@ $pKey.Dispose()
 $patchesKey.Dispose()
 }
 }
-$prodsKey = $sidKey.OpenSubKey("Products", $false)
+$prodsKey = try { $sidKey.OpenSubKey("Products", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $prodsKey) {
 try {
 foreach ($prodGuid in $prodsKey.GetSubKeyNames()) {
-$prodKey = $prodsKey.OpenSubKey($prodGuid, $false)
+$prodKey = try { $prodsKey.OpenSubKey($prodGuid, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $prodKey) { continue }
 try {
-$instPropKey = $prodKey.OpenSubKey("InstallProperties", $false)
+$instPropKey = try { $prodKey.OpenSubKey("InstallProperties", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $instPropKey) {
 try {
 $lp = [string]$instPropKey.GetValue("LocalPackage", "")
@@ -6849,7 +7320,7 @@ Publisher   = if (-not [string]::IsNullOrWhiteSpace($pub)) { $pub } else { "Micr
 $instPropKey.Dispose()
 }
 }
-$prodPatchesKey = $prodKey.OpenSubKey("Patches", $false)
+$prodPatchesKey = try { $prodKey.OpenSubKey("Patches", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -ne $prodPatchesKey) {
 try {
 foreach ($boundPatchId in $prodPatchesKey.GetSubKeyNames()) {
@@ -6888,11 +7359,11 @@ Publisher   = "Active MSP Patch"
 }
 }
 foreach ($uninstSubPath in @("SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", "SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) {
-$uninstRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($uninstSubPath, $false)
+$uninstRoot = try { [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($uninstSubPath, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $uninstRoot) { continue }
 try {
 foreach ($uName in $uninstRoot.GetSubKeyNames()) {
-$uKey = $uninstRoot.OpenSubKey($uName, $false)
+$uKey = try { $uninstRoot.OpenSubKey($uName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $uKey) { continue }
 try {
 $lp = [string]$uKey.GetValue("LocalPackage", "")
@@ -6918,11 +7389,11 @@ $uninstRoot.Dispose()
 foreach ($prof in (Get-UltixUserProfiles)) {
 if (-not $prof.IsHiveLoaded -or $prof.SID -notmatch '^S-1-5-21-') { continue }
 foreach ($uRel in @("Software\Microsoft\Windows\CurrentVersion\Uninstall", "Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall")) {
-$uUserRoot = [Microsoft.Win32.Registry]::Users.OpenSubKey("$($prof.SID)\$uRel", $false)
+$uUserRoot = try { [Microsoft.Win32.Registry]::Users.OpenSubKey("$($prof.SID)\$uRel", $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $uUserRoot) { continue }
 try {
 foreach ($uName in $uUserRoot.GetSubKeyNames()) {
-$uKey = $uUserRoot.OpenSubKey($uName, $false)
+$uKey = try { $uUserRoot.OpenSubKey($uName, $false) } catch [System.Security.SecurityException], [System.UnauthorizedAccessException], [System.IO.IOException] { $null }
 if ($null -eq $uKey) { continue }
 try {
 $lp = [string]$uKey.GetValue("LocalPackage", "")
@@ -6980,7 +7451,7 @@ if (-not [string]::IsNullOrWhiteSpace($auth)) { $pubName  = $auth.Trim() }
 } catch {
 } finally {
 if ($null -ne $sumInfo) {
-[void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($sumInfo)
+[void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($sumInfo)
 }
 }
 }
@@ -7043,7 +7514,7 @@ $isAudit = $AuditOnly.IsPresent
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock $sb -OnComplete ({
 param($output)
 Update-Progress 0
-[array]$allItems = @($output | Where-Object { $null -ne $_ })
+[array]$allItems = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject -and $null -ne $_.PSObject.Properties["FullPath"] })
 $orphans = @($allItems | Where-Object { -not $_.IsLocked })
 $totalOrphanMB = [math]::Round((($orphans | Measure-Object -Property SizeMB -Sum).Sum), 2)
 if ($isAudit) {
@@ -7089,97 +7560,14 @@ $cmdLogged = $false
 $cmdClosed = $false
 try {
 if ($pkg.IsDirectory) {
-Write-UltixExpertCommand -CommandText "Remove-Item -LiteralPath '$($pkg.FullPath)\*' -Recurse -Force" -Module "Z1_Cleanup"
-$cmdLogged = $true
-$pcDeleted    = 0
-$pcSkipped    = 0
-[int64]$pcBytes = 0
-$pcFirstErr   = ""
-$walkStack  = [System.Collections.Generic.Stack[string]]::new()
-$dirsToTrim = [System.Collections.Generic.Stack[string]]::new()
-$walkStack.Push($pkg.FullPath)
-while ($walkStack.Count -gt 0) {
-$curDir = $walkStack.Pop()
-try {
-foreach ($fPath in [System.IO.Directory]::EnumerateFiles($curDir)) {
-$fLen = [int64]0
-try { $fLen = ([System.IO.FileInfo]::new($fPath)).Length } catch { }
-try { [System.IO.File]::SetAttributes($fPath, [System.IO.FileAttributes]::Normal) } catch { }
-try {
-[System.IO.File]::Delete($fPath)
-$pcDeleted++
-$pcBytes += $fLen
-} catch {
-$pcSkipped++
-if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-}
-}
-} catch {
-$pcSkipped++
-if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-}
-try {
-foreach ($subDir in [System.IO.Directory]::EnumerateDirectories($curDir)) {
-$isReparse = $false
-try {
-$isReparse = (([System.IO.File]::GetAttributes($subDir) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-} catch { }
-if ($isReparse) {
-try {
-[System.IO.Directory]::Delete($subDir, $false)
-$pcDeleted++
-} catch {
-$pcSkipped++
-if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-}
-} else {
-$walkStack.Push($subDir)
-$dirsToTrim.Push($subDir)
-}
-}
-} catch {
-$pcSkipped++
-if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-}
-}
-while ($dirsToTrim.Count -gt 0) {
-$dPath = $dirsToTrim.Pop()
-try {
-$dAttr = [System.IO.File]::GetAttributes($dPath)
-if (($dAttr -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-$cleanAttr = ($dAttr -band (-bnot [System.IO.FileAttributes]::ReadOnly))
-if ($cleanAttr -eq 0) { $cleanAttr = [System.IO.FileAttributes]::Directory }
-[System.IO.File]::SetAttributes($dPath, $cleanAttr)
-}
-} catch { }
-try {
-[System.IO.Directory]::Delete($dPath, $false)
-$pcDeleted++
-} catch {
-$stillHasEntries = $false
-try {
-$enum = [System.IO.Directory]::EnumerateFileSystemEntries($dPath).GetEnumerator()
-try { $stillHasEntries = $enum.MoveNext() } finally { $enum.Dispose() }
-} catch {
-$stillHasEntries = $false
-}
-if (-not $stillHasEntries) {
-$pcSkipped++
-if ([string]::IsNullOrEmpty($pcFirstErr)) { $pcFirstErr = $_.Exception.Message }
-}
-}
-}
-$actualMB = [math]::Round($pcBytes / 1MB, 2)
+$dirRes   = Remove-UltixDirectoryTree -Path $pkg.FullPath -KeepRoot -Module "Z1_Cleanup"
+$actualMB = [math]::Round($dirRes.BytesFreed / 1MB, 2)
 $freedMB += $actualMB
-if ($pcSkipped -gt 0) {
+if ($dirRes.Skipped -gt 0) {
 $failedItems++
-Write-UltixExpertResult -OutputText "Partial purge ($($pkg.FullPath)): deleted $pcDeleted ($actualMB MB), locked/skipped $pcSkipped ($pcFirstErr)" -ExitCode 1 -Module "Z1_Cleanup"
-$cmdClosed = $true
-$UltixSync.Logs.Enqueue("    [!] Partial purge on Windows Installer `$PatchCache`$: deleted $pcDeleted item(s) ($actualMB MB), locked/skipped $pcSkipped ($pcFirstErr).")
+$UltixSync.Logs.Enqueue("    [!] Partial purge on Windows Installer `$PatchCache`$: deleted $($dirRes.Deleted) item(s) ($actualMB MB), locked/skipped $($dirRes.Skipped) ($($dirRes.FirstError)).")
 } else {
-Write-UltixExpertResult -OutputText "Purged $($pkg.FullPath) ($pcDeleted item(s), $actualMB MB)" -ExitCode 0 -Module "Z1_Cleanup"
-$cmdClosed = $true
-$UltixSync.Logs.Enqueue("    [OK] Purged Windows Installer `$PatchCache`$ ($pcDeleted item(s), $actualMB MB reclaimed).")
+$UltixSync.Logs.Enqueue("    [OK] Purged Windows Installer `$PatchCache`$ ($($dirRes.Deleted) item(s), $actualMB MB reclaimed).")
 }
 } elseif (Test-Path -LiteralPath $pkg.FullPath -PathType Leaf) {
 Write-UltixExpertCommand -CommandText "Remove-Item -LiteralPath '$($pkg.FullPath)' -Force" -Module "Z1_Cleanup"
@@ -7200,20 +7588,22 @@ $UltixSync.Logs.Enqueue("    [!] Locked/Skipped $($pkg.FileName): $($_.Exception
 }
 }
 return [PSCustomObject]@{
-ReclaimedMB = [math]::Round($freedMB, 2)
-FailedItems = $failedItems
+UltixInstallerSweepResult = $true
+ReclaimedMB               = [math]::Round($freedMB, 2)
+FailedItems               = $failedItems
 }
 } -OnComplete ({
-param($resObj)
+param($taskOut)
 Update-Progress 0
+$resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixInstallerSweepResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -eq $resObj) {
 Write-GUI " -> Windows Installer sweep completed.`n"
 return
 }
 if ($resObj.FailedItems -gt 0) {
-Write-GUI " -> Windows Installer sweep completed with warnings. Reclaimed: $($resObj.ReclaimedMB) MB ($($resObj.FailedItems) item(s) locked/partial).`n"
+Write-GUI " -> [!] Windows Installer sweep finished with warnings. Reclaimed: $($resObj.ReclaimedMB) MB ($($resObj.FailedItems) item(s) locked/partial).`n"
 } else {
-Write-GUI " -> Windows Installer sweep completed. Reclaimed: $($resObj.ReclaimedMB) MB.`n"
+Write-GUI " -> [OK] Windows Installer sweep completed. Reclaimed: $($resObj.ReclaimedMB) MB.`n"
 }
 }.GetNewClosure())
 }.GetNewClosure())
@@ -7386,8 +7776,13 @@ foreach ($apRoot in @("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths
 if (-not (Test-Path -LiteralPath $apRoot)) { continue }
 foreach ($sub in (Get-ChildItem -LiteralPath $apRoot -ErrorAction SilentlyContinue)) {
 try {
-$defVal = [string]$sub.GetValue("")
+$defVal = [string]$sub.GetValue("", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
 if ([string]::IsNullOrWhiteSpace($defVal)) { continue }
+$defKind = try {
+if ($sub.GetValueKind("") -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) { "ExpandString" } else { "String" }
+} catch {
+"String"
+}
 $exePath = [System.Environment]::ExpandEnvironmentVariables($defVal.Trim()).Trim()
 if ($exePath -match '^"([^"]+)"') {
 $exePath = $matches[1]
@@ -7400,7 +7795,27 @@ if (Test-IsOrphanedDiskPath -RawPath $exePath) {
 $extraProps = @{}
 foreach ($pName in $sub.Property) {
 if (-not [string]::IsNullOrEmpty($pName) -and $pName -ne "(Default)") {
-$extraProps[$pName] = [string]$sub.GetValue($pName)
+$rawSubVal = $sub.GetValue($pName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+$subKind   = try { $sub.GetValueKind($pName) } catch { [Microsoft.Win32.RegistryValueKind]::String }
+$subKindStr = switch ($subKind) {
+([Microsoft.Win32.RegistryValueKind]::ExpandString) { "ExpandString" }
+([Microsoft.Win32.RegistryValueKind]::DWord)        { "DWord" }
+([Microsoft.Win32.RegistryValueKind]::QWord)        { "QWord" }
+([Microsoft.Win32.RegistryValueKind]::Binary)       { "Binary" }
+([Microsoft.Win32.RegistryValueKind]::MultiString)  { "MultiString" }
+default                                             { "String" }
+}
+$serializedData = if ($subKindStr -eq "Binary" -and $rawSubVal -is [byte[]]) {
+[Convert]::ToBase64String($rawSubVal)
+} elseif ($subKindStr -eq "MultiString" -and $rawSubVal -is [System.Array]) {
+@($rawSubVal | ForEach-Object { [string]$_ })
+} else {
+[string]$rawSubVal
+}
+$extraProps[$pName] = [PSCustomObject]@{
+Kind = $subKindStr
+Data = $serializedData
+}
 }
 }
 $cleanRegPath = $sub.PSPath -replace '^Microsoft\.PowerShell\.Core\\', ''
@@ -7412,13 +7827,14 @@ RegPath       = $cleanRegPath
 ValueName     = "(Default)"
 RawValueData  = $defVal
 SubValues     = $extraProps
-ValueKind     = "String"
+ValueKind     = $defKind
 EntryType     = "SubKey"
 IsDetected    = $true
 UIDisplayName = "[App Paths] $($sub.PSChildName) -> $exePath"
 })
 }
 } catch {
+$null = $_
 } finally {
 $sub.Dispose()
 }
@@ -7443,7 +7859,7 @@ $isAudit = $AuditOnly.IsPresent
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock $sb -OnComplete ({
 param($output)
 Update-Progress 0
-[array]$orphans = @($output | Where-Object { $null -ne $_ })
+[array]$orphans = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject -and $null -ne $_.PSObject.Properties["RegPath"] })
 if ($isAudit) {
 if ($orphans.Count -gt 0) {
 $grouped = $orphans | Group-Object Category
@@ -7489,7 +7905,8 @@ Write-GUI " -> Restoring registry backup in background thread: $selectedBackup..
 Update-Progress 5
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($selectedBackup) -ScriptBlock {
 param([string]$BackupFile)
-$bData    = @(Get-Content -LiteralPath $BackupFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop)
+$rawJson  = Get-Content -LiteralPath $BackupFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+$bData    = @(if ($null -ne $rawJson) { $rawJson })
 $total    = [math]::Max(1, $bData.Count)
 $cur      = 0
 $restored = 0
@@ -7509,41 +7926,99 @@ $entryLabel     = if ($entry.PSObject.Properties.Match("TargetName").Count -gt 0
 try {
 if ($entry.EntryType -eq "SubKey") {
 $expertReported = $true
-try {
-Set-UltixRegValue -Path $entry.RegPath -Name "(Default)" -Value ([string]$entry.RawValueData) -Type String -Module "Z1_Cleanup"
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-Grant-UltixRegistryKeyAccess -RegistryPath $entry.RegPath
-Set-UltixRegValue -Path $entry.RegPath -Name "(Default)" -Value ([string]$entry.RawValueData) -Type String -Module "Z1_Cleanup"
+New-UltixRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
+$expertReported = $false
+$wKey = Open-UltixWritableRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
+if ($null -eq $wKey) {
+throw [System.IO.IOException]::new("Unable to open writable registry handle for '$($entry.RegPath)'.")
 }
+try {
+$defKindEnum = if ($entry.PSObject.Properties.Match("ValueKind").Count -gt 0 -and [string]$entry.ValueKind -eq "ExpandString") {
+[Microsoft.Win32.RegistryValueKind]::ExpandString
+} else {
+[Microsoft.Win32.RegistryValueKind]::String
+}
+$expertReported = $true
+[void](Invoke-UltixStep -Command "Set-Item -LiteralPath '$($entry.RegPath)' -Value '$(([string]$entry.RawValueData).Replace("'", "''"))' -Force" -Action {
+$wKey.SetValue("", [string]$entry.RawValueData, $defKindEnum)
+} -SuccessOutput "Restored (Default) ($defKindEnum)" -Module "Z1_Cleanup")
 if ($entry.PSObject.Properties.Match("SubValues").Count -gt 0 -and $null -ne $entry.SubValues) {
 foreach ($sp in $entry.SubValues.PSObject.Properties) {
 if ([string]::IsNullOrEmpty($sp.Name) -or $sp.Name -eq "(Default)") { continue }
-Set-UltixRegValue -Path $entry.RegPath -Name $sp.Name -Value ([string]$sp.Value) -Type String -Module "Z1_Cleanup"
+$svKind = "String"
+$svRaw  = $sp.Value
+if ($null -ne $svRaw -and $svRaw -is [PSCustomObject] -and
+$null -ne $svRaw.PSObject.Properties["Kind"] -and
+$null -ne $svRaw.PSObject.Properties["Data"]) {
+$svKind = [string]$svRaw.Kind
+$svRaw  = $svRaw.Data
+}
+$svKindEnum = [Microsoft.Win32.RegistryValueKind]::String
+$svTypedVal = [string]$svRaw
+switch ($svKind) {
+"ExpandString" {
+$svKindEnum = [Microsoft.Win32.RegistryValueKind]::ExpandString
+$svTypedVal = [string]$svRaw
+}
+"Binary" {
+$svKindEnum = [Microsoft.Win32.RegistryValueKind]::Binary
+if (-not [string]::IsNullOrWhiteSpace([string]$svRaw)) {
+$svTypedVal = [Convert]::FromBase64String([string]$svRaw)
+} else {
+$svTypedVal = [byte[]]::new(0)
+}
+}
+"DWord" {
+$svKindEnum = [Microsoft.Win32.RegistryValueKind]::DWord
+if ([string]$svRaw -match '^-?\d+$') {
+$p64 = [int64]$svRaw
+$svTypedVal = if ($p64 -gt [int]::MaxValue -and $p64 -le [uint32]::MaxValue) {
+[BitConverter]::ToInt32([BitConverter]::GetBytes([uint32]$p64), 0)
+} else {
+[int]$p64
+}
+} else {
+$svTypedVal = [int]0
+}
+}
+"QWord" {
+$svKindEnum = [Microsoft.Win32.RegistryValueKind]::QWord
+$svTypedVal = if ([string]$svRaw -match '^-?\d+$') { [int64]$svRaw } else { [int64]0 }
+}
+"MultiString" {
+$svKindEnum = [Microsoft.Win32.RegistryValueKind]::MultiString
+if ($svRaw -is [System.Array]) {
+$strList = [System.Collections.Generic.List[string]]::new()
+foreach ($msEl in $svRaw) { $strList.Add([string]$msEl) }
+$svTypedVal = $strList.ToArray()
+} else {
+$svTypedVal = [string[]]@([string]$svRaw)
+}
+}
+default {
+$svKind     = "String"
+$svKindEnum = [Microsoft.Win32.RegistryValueKind]::String
+$svTypedVal = [string]$svRaw
+}
+}
+$expertReported = $true
+[void](Invoke-UltixStep -Command "Set-ItemProperty -LiteralPath '$($entry.RegPath)' -Name '$($sp.Name)' -Type $svKind -Force" -Action {
+$wKey.SetValue([string]$sp.Name, $svTypedVal, $svKindEnum)
+} -SuccessOutput "Restored $svKind value '$($sp.Name)'" -Module "Z1_Cleanup")
 }
 }
 $restored++
+} finally {
+$wKey.Dispose()
+}
 } else {
 if (-not (Test-Path -LiteralPath $entry.RegPath)) {
 $expertReported = $true
-[void](Invoke-UltixStep -Command "New-Item -Path '$($entry.RegPath)' -Force" -Action {
-New-Item -Path $entry.RegPath -Force -ErrorAction Stop | Out-Null
-} -SuccessOutput "Created key: $($entry.RegPath)" -Module "Z1_Cleanup")
+New-UltixRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
 $expertReported = $false
 }
-$kind    = if ($entry.PSObject.Properties.Match("ValueKind").Count -gt 0 -and $entry.ValueKind) { [string]$entry.ValueKind } else { "String" }
-$regItem = $null
-$wKey    = $null
-try {
-$regItem = Get-Item -LiteralPath $entry.RegPath -ErrorAction Stop
-$wKey    = $regItem.OpenSubKey("", $true)
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-if ($null -ne $regItem) { $regItem.Dispose(); $regItem = $null }
-Grant-UltixRegistryKeyAccess -RegistryPath $entry.RegPath
-$regItem = Get-Item -LiteralPath $entry.RegPath -ErrorAction Stop
-$wKey    = $regItem.OpenSubKey("", $true)
-} finally {
-if ($null -ne $regItem) { $regItem.Dispose() }
-}
+$kind = if ($entry.PSObject.Properties.Match("ValueKind").Count -gt 0 -and $entry.ValueKind) { [string]$entry.ValueKind } else { "String" }
+$wKey = Open-UltixWritableRegKey -Path $entry.RegPath -EscalateAcl -Module "Z1_Cleanup"
 if ($null -eq $wKey) {
 throw [System.IO.IOException]::new("Unable to open writable registry handle for '$($entry.RegPath)'.")
 }
@@ -7591,13 +8066,15 @@ $UltixSync.Logs.Enqueue("    [!] Skipped restore ($entryLabel): $($_.Exception.M
 }
 }
 return [PSCustomObject]@{
-RestoredCount = $restored
-SkippedCount  = $skipped
-BackupPath    = $BackupFile
+UltixRegRestoreResult = $true
+RestoredCount         = $restored
+SkippedCount          = $skipped
+BackupPath            = $BackupFile
 }
 } -OnComplete ({
-param($resObj)
+param($taskOut)
 Update-Progress 0
+$resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixRegRestoreResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -eq $resObj) { return }
 if ($resObj.SkippedCount -gt 0) {
 Write-GUI " -> [!] Partial restore: restored $($resObj.RestoredCount) entry(s), skipped $($resObj.SkippedCount) locked/invalid entry(s) from: $($resObj.BackupPath)`n"
@@ -7631,11 +8108,19 @@ $parentDir = Split-Path -Path $BackupPath -Parent
 if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir)) {
 New-Item -Path $parentDir -ItemType Directory -Force | Out-Null
 }
-$jsonPayload = @($Selected) | ConvertTo-Json -Depth 4
+$jsonPayload = @($Selected) | ConvertTo-Json -Depth 6
 $jsonPayload | Set-Content -LiteralPath $BackupPath -Encoding UTF8 -Force -ErrorAction Stop
+try {
 $shadowDir = "$env:LOCALAPPDATA\WinUltix"
-if (-not (Test-Path -LiteralPath $shadowDir)) { New-Item -Path $shadowDir -ItemType Directory -Force | Out-Null }
-$jsonPayload | Set-Content -LiteralPath "$shadowDir\RegOrphans_LastBackup.json" -Encoding UTF8 -Force -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath $shadowDir)) {
+New-Item -Path $shadowDir -ItemType Directory -Force -ErrorAction Stop | Out-Null
+}
+$jsonPayload | Set-Content -LiteralPath "$shadowDir\RegOrphans_LastBackup.json" -Encoding UTF8 -Force -ErrorAction Stop
+} catch {
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [!] Failed to write shadow backup ($env:LOCALAPPDATA\WinUltix\RegOrphans_LastBackup.json): $($_.Exception.Message)")
+}
+}
 $total   = $Selected.Count
 $cur     = 0
 $removed = 0
@@ -7659,19 +8144,7 @@ Remove-UltixRegItem -Path $item.RegPath -Module "Z1_Cleanup"
 $removed++
 }
 } else {
-$regItem = $null
-$wKey    = $null
-try {
-$regItem = Get-Item -LiteralPath $item.RegPath -ErrorAction Stop
-$wKey    = $regItem.OpenSubKey("", $true)
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-if ($null -ne $regItem) { $regItem.Dispose(); $regItem = $null }
-Grant-UltixRegistryKeyAccess -RegistryPath $item.RegPath
-$regItem = Get-Item -LiteralPath $item.RegPath -ErrorAction Stop
-$wKey    = $regItem.OpenSubKey("", $true)
-} finally {
-if ($null -ne $regItem) { $regItem.Dispose() }
-}
+$wKey = Open-UltixWritableRegKey -Path $item.RegPath -EscalateAcl -Module "Z1_Cleanup"
 if ($null -eq $wKey) {
 throw [System.IO.IOException]::new("Unable to open writable registry handle for '$($item.RegPath)'.")
 }
@@ -7697,13 +8170,15 @@ $UltixSync.Logs.Enqueue("    [!] Access denied / skipped ($($item.TargetName)): 
 }
 }
 return [PSCustomObject]@{
-RemovedCount = $removed
-SkippedCount = $skipped
-SavedPath    = $BackupPath
+UltixRegPurgeResult = $true
+RemovedCount        = $removed
+SkippedCount        = $skipped
+SavedPath           = $BackupPath
 }
 } -OnComplete ({
-param($resObj)
+param($taskOut)
 Update-Progress 0
+$resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixRegPurgeResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -ne $resObj) {
 if ($resObj.SkippedCount -gt 0) {
 Write-GUI " -> [!] Partial purge: removed $($resObj.RemovedCount) orphaned reference(s), skipped $($resObj.SkippedCount) locked entry(s). Backup saved to: $($resObj.SavedPath)`n"
@@ -7837,7 +8312,7 @@ $UltixSync.Logs.Enqueue(" -> Removing Ghost Service: $($item.Name)")
 $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($item.Name)"
 if (-not (Test-Path -LiteralPath $svcRegPath)) {
 if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [OK] Already absent: $($item.Name)")
+$UltixSync.Logs.Enqueue("    [SKIPPED] Already absent: $($item.Name)")
 }
 continue
 }
@@ -7899,6 +8374,7 @@ $UltixSync.Logs.Enqueue("    [OK] Purged registry key: $($item.Name)")
 }
 } else {
 $failed++
+Write-UltixExpertCommand -CommandText "Test-Path -LiteralPath '$svcRegPath'" -Module "Z1_Cleanup"
 Write-UltixExpertResult -OutputText "Registry key still present after delete: $svcRegPath" -ExitCode 1 -Module "Z1_Cleanup"
 if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [!] Registry key still present after deletion attempt: $($item.Name)")
@@ -7915,13 +8391,15 @@ if ($removed -gt 0) {
 Set-UltixRebootRequired -Reason "Ghost Services"
 }
 return [PSCustomObject]@{
-Removed     = $removed
-PendingBoot = $pendingBoot
-Failed      = $failed
+UltixGhostSvcResult = $true
+Removed             = $removed
+PendingBoot         = $pendingBoot
+Failed              = $failed
 }
 } -OnComplete ({
-param($resObj)
+param($taskOut)
 Update-Progress 0
+$resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixGhostSvcResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -eq $resObj) {
 Write-GUI " -> Ghost services sweep completed.`n"
 return
@@ -7934,7 +8412,7 @@ Write-GUI " -> [!] Partial purge: removed $($resObj.Removed) ghost service key(s
 } elseif ($resObj.Failed -gt 0) {
 Write-GUI " -> [!] Failed to remove $($resObj.Failed) ghost service key(s) (locked by OS/ACL).`n"
 } else {
-Write-GUI " -> No ghost service keys were modified.`n"
+Write-GUI " -> [SKIPPED] No ghost service keys were modified (already absent).`n"
 }
 }.GetNewClosure())
 }
@@ -8100,34 +8578,119 @@ if ([string]::IsNullOrWhiteSpace($PackageFamilyName)) { return $false }
 $deprovRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned"
 $deprovPath = "$deprovRoot\$PackageFamilyName"
 if (Test-Path -LiteralPath $deprovPath) { return $true }
-Write-UltixExpertCommand -CommandText "New-Item -Path '$deprovPath' -Force" -Module $Module
 try {
-New-Item -Path $deprovPath -Force -ErrorAction Stop | Out-Null
-Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $PackageFamilyName" -ExitCode 0 -Module $Module
+New-UltixRegKey -Path $deprovPath -EscalateAcl -Module $Module
 return $true
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
+} catch {
+Write-GUI "    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)"
+return $false
+}
+}
+function Remove-UltixProvisionedAppxSafe {
+param(
+[Parameter(Mandatory=$true)][string]$PackageName,
+[string]$DisplayName = "",
+[string]$Module = "Z2_Bloatware"
+)
+$label      = if (-not [string]::IsNullOrWhiteSpace($DisplayName)) { $DisplayName } else { $PackageName }
+$provPfn    = Resolve-UltixPackageFamilyName -PackageName $PackageName
+$status     = "Failed"
+$restartReq = $false
+$errorMsg   = ""
+$lockOk     = $false
 try {
-if (Test-Path -LiteralPath $deprovRoot) {
-Grant-UltixRegistryKeyAccess -RegistryPath $deprovRoot
+Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$PackageName'" -Module $Module
+$provRes = Remove-AppxProvisionedPackage -Online -PackageName $PackageName -ErrorAction Stop
+Write-UltixExpertResult -OutputText "Deprovisioned base image: $label" -ExitCode 0 -Module $Module
+if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
+$restartReq = $true
+Set-UltixRebootRequired -Reason "Appx Deprovision"
+}
+$status = "Removed"
+} catch {
+$errorMsg = $_.Exception.Message
+Write-UltixExpertResult -OutputText $errorMsg -ExitCode 1 -Module $Module
+if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $errorMsg -match "(?i)0x80070002|0x80070003") {
+$status = "StubMissing"
 } else {
-Grant-UltixRegistryKeyAccess -RegistryPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore"
+$status = "Failed"
 }
-New-Item -Path $deprovPath -Force -ErrorAction Stop | Out-Null
-Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $PackageFamilyName (ACL Escalated)" -ExitCode 0 -Module $Module
-return $true
+} finally {
+if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
+$lockOk = Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module $Module
+}
+}
+return [PSCustomObject]@{
+Status        = $status
+RestartNeeded = $restartReq
+LockApplied   = $lockOk
+ErrorMessage  = $errorMsg
+}
+}
+function Remove-UltixInstalledAppxSafe {
+param(
+[Parameter(Mandatory=$true)][string]$PackageFullName,
+[string]$DisplayName = "",
+[string]$PackageFamilyName = "",
+[string]$Module = "Z2_Bloatware"
+)
+$label        = if (-not [string]::IsNullOrWhiteSpace($DisplayName)) { $DisplayName } else { $PackageFullName }
+$usedFallback = $false
+$status       = "Failed"
+$errorMsg     = ""
+try {
+Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$PackageFullName' -AllUsers" -Module $Module
+try {
+Remove-AppxPackage -Package $PackageFullName -AllUsers -ErrorAction Stop
 } catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)")
+Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module $Module
+Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$PackageFullName'" -Module $Module
+Remove-AppxPackage -Package $PackageFullName -ErrorAction Stop
+$usedFallback = $true
 }
-return $false
+$scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
+Write-UltixExpertResult -OutputText "Removed Appx package: $label ($scopeNote)" -ExitCode 0 -Module $Module
+if (-not [string]::IsNullOrWhiteSpace($PackageFamilyName)) {
+[void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $PackageFamilyName -Module $Module)
 }
+$status = "Removed"
 } catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)")
+$errorMsg = $_.Exception.Message
+Write-UltixExpertResult -OutputText $errorMsg -ExitCode 1 -Module $Module
+$status = "Failed"
 }
-return $false
+return [PSCustomObject]@{
+Status       = $status
+UsedFallback = $usedFallback
+ErrorMessage = $errorMsg
+}
+}
+function Remove-UltixCapabilitySafe {
+param(
+[Parameter(Mandatory=$true)][string]$Name,
+[string]$Module = "Z2_Bloatware"
+)
+$status     = "Failed"
+$restartReq = $false
+$errorMsg   = ""
+try {
+Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$Name'" -Module $Module
+$capRes = Remove-WindowsCapability -Online -Name $Name -ErrorAction Stop
+Write-UltixExpertResult -OutputText "Removed FOD capability: $Name" -ExitCode 0 -Module $Module
+if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
+$restartReq = $true
+Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
+}
+$status = "Removed"
+} catch {
+$errorMsg = $_.Exception.Message
+Write-UltixExpertResult -OutputText $errorMsg -ExitCode 1 -Module $Module
+$status = "Failed"
+}
+return [PSCustomObject]@{
+Status        = $status
+RestartNeeded = $restartReq
+ErrorMessage  = $errorMsg
 }
 }
 function Get-UltixInboxNicFodStatus {
@@ -8723,28 +9286,39 @@ Write-UltixExpertResult -OutputText "Removed OneDrive directory: $TargetDir" -Ex
 } else {
 Write-UltixExpertResult -OutputText "Directory still present (locked): $TargetDir" -ExitCode 1 -Module "Z2_Bloatware"
 }
-$expProcs = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-if ($expProcs.Count -eq 0) {
-try {
-[void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
-Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-} -SuccessOutput "Explorer shell restarted" -Module "Z2_Bloatware")
-} catch {
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to restart explorer.exe: $($_.Exception.Message)") }
-}
-} else {
-foreach ($ep in $expProcs) { if ($null -ne $ep) { $ep.Dispose() } }
-}
+Restart-UltixExplorerSafe -Module "Z2_Bloatware"
 return $removedAfterRetry
 }
 if ((Stop-UltixProcess -Name @("OneDrive", "OneDriveSetup", "OneDriveStandaloneUpdater", "FileCoAuth") -Module "Z2_Bloatware") -gt 0) {
 Start-Sleep -Milliseconds 600
 }
 $userProfiles = @(Get-UltixUserProfiles)
-$loadedHives  = @($userProfiles | Where-Object { $_.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($_.HiveRoot) })
-if ($loadedHives.Count -eq 0) {
-$loadedHives = @([PSCustomObject]@{ SID = "CurrentUser"; UserName = $env:USERNAME; LocalPath = $env:USERPROFILE; HiveRoot = "HKCU:"; IsHiveLoaded = $true })
+$currentSid   = ""
+$winId        = $null
+try {
+$winId = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+if ($null -ne $winId -and $null -ne $winId.User) { $currentSid = $winId.User.Value }
+} catch {
+$currentSid = ""
+} finally {
+if ($null -ne $winId) { $winId.Dispose() }
 }
+$loadedHives        = [System.Collections.Generic.List[object]]::new()
+$hasCurrentUserHive = $false
+foreach ($prof in $userProfiles) {
+if ($prof.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($prof.HiveRoot)) {
+$loadedHives.Add($prof)
+if ($prof.HiveRoot -eq "HKCU:" -or (-not [string]::IsNullOrWhiteSpace($currentSid) -and $prof.SID -eq $currentSid)) {
+$hasCurrentUserHive = $true
+}
+}
+}
+if (-not $hasCurrentUserHive) {
+$loadedHives.Add([PSCustomObject]@{ SID = "CurrentUser"; UserName = $env:USERNAME; LocalPath = $env:USERPROFILE; HiveRoot = "HKCU:"; IsHiveLoaded = $true })
+}
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 $registryTargetsToVerify = [System.Collections.Generic.List[string]]::new()
 foreach ($item in $Items) {
 $current++
@@ -8755,6 +9329,7 @@ $UltixSync.Logs.Enqueue(" -> Purging: $($item.UIDisplayName)")
 $data = $item.ActionData
 try {
 if ($data.Type -eq "Core") {
+$coreHadIssue = $false
 $odTasksFound = @(Get-ScheduledTask -TaskName "*OneDrive*" -ErrorAction SilentlyContinue)
 if ($odTasksFound.Count -gt 0) {
 Write-UltixExpertCommand -CommandText "Get-ScheduledTask -TaskName '*OneDrive*' | Unregister-ScheduledTask -Confirm:`$false" -Module "Z2_Bloatware"
@@ -8767,6 +9342,7 @@ Unregister-ScheduledTask -InputObject $odTask -Confirm:$false -ErrorAction Stop
 $unregOk++
 } catch {
 $unregFail++
+$coreHadIssue = $true
 if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [!] Failed to unregister OneDrive task '$($odTask.TaskName)': $($_.Exception.Message)")
 }
@@ -8821,20 +9397,24 @@ foreach ($cp in $childProcs) { if ($null -ne $cp) { $cp.Dispose() } }
 Start-Sleep -Milliseconds 500
 }
 foreach ($dir in ($installDirs | Select-Object -Unique)) {
+$needsCoreDirRemoval = $false
 if ($dir -like "$env:ProgramFiles*" -or $dir -like "${env:ProgramFiles(x86)}*") {
-if (Test-Path -LiteralPath $dir) {
-[void](Remove-UltixOneDriveDirectory -TargetDir $dir)
-}
+$needsCoreDirRemoval = (Test-Path -LiteralPath $dir)
 } elseif ([System.IO.File]::Exists((Join-Path $dir "OneDrive.exe"))) {
-[void](Remove-UltixOneDriveDirectory -TargetDir $dir)
+$needsCoreDirRemoval = $true
+}
+if ($needsCoreDirRemoval) {
+if (-not (Remove-UltixOneDriveDirectory -TargetDir $dir)) {
+$coreHadIssue = $true
+Set-UltixRebootRequired -Reason "OneDrive Cleanup"
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Folder partially locked (reboot required): $dir") }
+}
 }
 }
 $runTargets = [System.Collections.Generic.List[string]]::new()
-$runTargets.Add("HKCU:\Software\Microsoft\Windows\CurrentVersion\Run")
 $runTargets.Add("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
 $runTargets.Add("HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")
 $nsRoots = [System.Collections.Generic.List[string]]::new()
-$nsRoots.Add("HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace")
 foreach ($prof in $loadedHives) {
 $runTargets.Add("$($prof.HiveRoot)\Software\Microsoft\Windows\CurrentVersion\Run")
 $runTargets.Add("$($prof.HiveRoot)\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")
@@ -8878,6 +9458,11 @@ Remove-UltixRegItem -Path "$nsPath\$cName" -IgnoreMissing -Module "Z2_Bloatware"
 }
 }
 }
+if ($coreHadIssue) {
+$failedCount++
+} else {
+$removedCount++
+}
 if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [+] Core installation payloads, tasks & multi-profile Run/NameSpace hooks neutralized (SystemRoot stub preserved for SFC).")
 }
@@ -8886,20 +9471,33 @@ elseif ($data.Type -eq "Registry") {
 $registryTargetsToVerify.Add([string]$data.Path)
 if (Test-Path -LiteralPath $data.Path) {
 Remove-UltixRegItem -Path $data.Path -Module "Z2_Bloatware"
+$removedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Registry key removed: $($data.Path)") }
+} else {
+$skippedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already absent: $($data.Path)") }
 }
 }
 elseif ($data.Type -eq "Folder") {
 $targetDir = $data.Path
 if (-not [string]::IsNullOrWhiteSpace($targetDir) -and (Test-Path -LiteralPath $targetDir)) {
 if (Remove-UltixOneDriveDirectory -TargetDir $targetDir) {
+$removedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Folder eradicated: $targetDir") }
 } else {
+$failedCount++
+Set-UltixRebootRequired -Reason "OneDrive Cleanup"
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Folder partially locked (reboot required): $targetDir") }
 }
+} else {
+$skippedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already absent: $targetDir") }
 }
+} else {
+$skippedCount++
 }
 } catch {
+$failedCount++
 if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [!] Error purging $($item.UIDisplayName): $($_.Exception.Message)")
 }
@@ -8908,14 +9506,33 @@ $UltixSync.Logs.Enqueue("    [!] Error purging $($item.UIDisplayName): $($_.Exce
 [void](Stop-UltixProcess -Name @("OneDrive", "OneDriveSetup", "OneDriveStandaloneUpdater", "FileCoAuth") -Module "Z2_Bloatware")
 foreach ($regPath in ($registryTargetsToVerify | Select-Object -Unique)) {
 if (-not [string]::IsNullOrWhiteSpace($regPath)) {
+try {
 Remove-UltixRegItem -Path $regPath -IgnoreMissing -Module "Z2_Bloatware"
+} catch {
+$failedCount++
+if ($null -ne $UltixSync) {
+$UltixSync.Logs.Enqueue("    [!] Post-sweep failed for ${regPath}: $($_.Exception.Message)")
+}
+}
 }
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
+}
 } -OnComplete {
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> Selected OneDrive components eliminated.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}OneDrive cleanup finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] OneDrive cleanup finished (status summary unavailable).`n"
+}
 }
 }
 function Invoke-RemoveCapabilities {
@@ -8929,33 +9546,50 @@ Update-Progress 5
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
 param([array]$Items)
 Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-$total   = $Items.Count
-$current = 0
+$total        = $Items.Count
+$current      = 0
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 foreach ($item in $Items) {
 $current++
 if ($null -ne $UltixSync) {
 $UltixSync.Progress = [int](($current / $total) * 100)
 $UltixSync.Logs.Enqueue(" -> Removing Capability: $($item.UIDisplayName)")
 }
-foreach ($cap in $item.ActionData) {
-try {
-Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$($cap.Name)'" -Module "Z2_Bloatware"
-$capRes = Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop
-Write-UltixExpertResult -OutputText "Removed FOD capability: $($cap.Name)" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
-Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
+$caps = @($item.ActionData | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace($_.Name) })
+if ($caps.Count -eq 0) {
+$skippedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already absent / not installed.") }
+continue
 }
+foreach ($cap in $caps) {
+$capRes = Remove-UltixCapabilitySafe -Name $cap.Name -Module "Z2_Bloatware"
+if ($capRes.Status -eq "Removed") {
+$removedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Removed FOD: $($cap.Name)") }
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($_.Exception.Message)") }
+} else {
+$failedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($capRes.ErrorMessage)") }
 }
 }
+}
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
 }
 } -OnComplete {
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> System features (FOD) removal completed.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}System features (FOD) removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] System features (FOD) removal finished (status summary unavailable).`n"
+}
 }
 }
 function Invoke-GarbageCollector {
@@ -8970,71 +9604,64 @@ Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedIt
 param([array]$Items)
 Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
 $orderedItems = @($Items | Sort-Object @{ Expression = { if ($_.ActionData.Type -eq "Provisioned") { 0 } else { 1 } } })
-$total   = $orderedItems.Count
-$current = 0
+$total        = $orderedItems.Count
+$current      = 0
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 foreach ($item in $orderedItems) {
 $current++
 if ($null -ne $UltixSync) {
 $UltixSync.Progress = [int](($current / $total) * 100)
 $UltixSync.Logs.Enqueue(" -> Cleaning: $($item.UIDisplayName)")
 }
-try {
 if ($item.ActionData.Type -eq "Provisioned") {
-$provPfn = Resolve-UltixPackageFamilyName -PackageName $item.ActionData.Target
-try {
-Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($item.ActionData.Target)'" -Module "Z2_Bloatware"
-$provRes = Remove-AppxProvisionedPackage -Online -PackageName $item.ActionData.Target -ErrorAction Stop
-Write-UltixExpertResult -OutputText "Deprovisioned orphaned base: $($item.ActionData.Target)" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-Set-UltixRebootRequired -Reason "Appx Deprovision"
-}
+$provRes = Remove-UltixProvisionedAppxSafe -PackageName $item.ActionData.Target -DisplayName $item.ActionData.Target -Module "Z2_Bloatware"
+if ($provRes.Status -eq "Removed") {
+$removedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Deprovisioned orphaned base: $($item.ActionData.Target)") }
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-if ($null -ne $UltixSync) {
-if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
-$UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($item.ActionData.Target) (0x80070002/03) - enforcing Deprovisioned lock.")
+} elseif ($provRes.Status -eq "StubMissing") {
+if ($provRes.LockApplied) { $skippedCount++ } else { $failedCount++ }
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($item.ActionData.Target) (0x80070002/03) - enforcing Deprovisioned lock.") }
 } else {
-$UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($_.Exception.Message)")
-}
-}
-} finally {
-if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-[void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
-}
+$failedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($provRes.ErrorMessage)") }
 }
 } elseif ($item.ActionData.Type -eq "Framework") {
-$usedFallback = $false
-Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($item.ActionData.Target)' -AllUsers" -Module "Z2_Bloatware"
-try {
-Remove-AppxPackage -Package $item.ActionData.Target -AllUsers -ErrorAction Stop
-} catch {
-Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
-Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($item.ActionData.Target)'" -Module "Z2_Bloatware"
-Remove-AppxPackage -Package $item.ActionData.Target -ErrorAction Stop
-$usedFallback = $true
-}
-$scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
-Write-UltixExpertResult -OutputText "Removed orphaned framework: $($item.ActionData.Target) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
+$appRes = Remove-UltixInstalledAppxSafe -PackageFullName $item.ActionData.Target -DisplayName $item.ActionData.Target -Module "Z2_Bloatware"
+if ($appRes.Status -eq "Removed") {
+$removedCount++
 if ($null -ne $UltixSync) {
-if ($usedFallback) {
+if ($appRes.UsedFallback) {
 $UltixSync.Logs.Enqueue("    [!] Removed orphaned framework (CurrentUser only - AllUsers failed): $($item.ActionData.Target)")
 } else {
 $UltixSync.Logs.Enqueue("    [OK] Removed orphaned framework: $($item.ActionData.Target)")
 }
 }
+} else {
+$failedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($appRes.ErrorMessage)") }
 }
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($_.Exception.Message)")
+} else {
+$skippedCount++
 }
 }
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
 }
 } -OnComplete {
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> Appx Garbage Collector finished its run.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}Appx Garbage Collector finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] Appx Garbage Collector finished (status summary unavailable).`n"
+}
 }
 }
 function Invoke-RemoveBloatware {
@@ -9067,28 +9694,59 @@ if (-not [string]::IsNullOrWhiteSpace($p.PackageName)) {
 [void]$provisionedSet.Add($p.PackageName)
 }
 }
-$loadedHives = @(Get-UltixUserProfiles | Where-Object { $_.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($_.HiveRoot) })
+$currentSid = ""
+$winId      = $null
+try {
+$winId = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+if ($null -ne $winId -and $null -ne $winId.User) { $currentSid = $winId.User.Value }
+} catch {
+$currentSid = ""
+} finally {
+if ($null -ne $winId) { $winId.Dispose() }
+}
+$loadedHives        = [System.Collections.Generic.List[object]]::new()
+$hasCurrentUserHive = $false
+foreach ($prof in @(Get-UltixUserProfiles)) {
+if ($prof.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($prof.HiveRoot)) {
+$loadedHives.Add($prof)
+if ($prof.HiveRoot -eq "HKCU:" -or (-not [string]::IsNullOrWhiteSpace($currentSid) -and $prof.SID -eq $currentSid)) {
+$hasCurrentUserHive = $true
+}
+}
+}
+if (-not $hasCurrentUserHive) {
+$loadedHives.Add([PSCustomObject]@{ SID = "CurrentUser"; UserName = $env:USERNAME; LocalPath = $env:USERPROFILE; HiveRoot = "HKCU:"; IsHiveLoaded = $true })
+}
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 foreach ($item in $Items) {
 $current++
 if ($null -ne $UltixSync) {
 $UltixSync.Progress = [int](($current / $total) * 100)
 $UltixSync.Logs.Enqueue(" -> Purging: $($item.UIDisplayName)")
 }
-if ($item.ActionData.IsRecall -eq $true -or $item.UIDisplayName -match "(?i)Recall") {
+$isRecallItem  = ($item.ActionData.IsRecall -eq $true -or $item.UIDisplayName -match "(?i)Recall")
+$isCopilotItem = ($item.UIDisplayName -match "(?i)Copilot")
+$provList      = @($item.ActionData.Provisioned)
+$instList      = @($item.ActionData.Installed)
+if ($isRecallItem) {
 if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [*] Enforcing DisableAIDataAnalysis & TurnOffSavingSnapshots GPO locks...")
 }
 $aiPolicies = [System.Collections.Generic.List[string]]::new()
 $aiPolicies.Add("HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI")
-$aiPolicies.Add("HKCU:\Software\Policies\Microsoft\Windows\WindowsAI")
 foreach ($h in $loadedHives) {
 $aiPolicies.Add("$($h.HiveRoot)\Software\Policies\Microsoft\Windows\WindowsAI")
 }
+$recallPolFailed = $false
 foreach ($pol in ($aiPolicies | Select-Object -Unique)) {
 try {
 Set-UltixRegValue -Path $pol -Name "DisableAIDataAnalysis" -Value 1 -Type DWord -Module "Z2_Bloatware"
 Set-UltixRegValue -Path $pol -Name "TurnOffSavingSnapshots" -Value 1 -Type DWord -Module "Z2_Bloatware"
 } catch {
+$recallPolFailed = $true
+$failedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to enforce Recall AI policy at ${pol}: $($_.Exception.Message)") }
 }
 }
@@ -9100,107 +9758,116 @@ try {
 Write-UltixExpertCommand -CommandText "Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -Remove -NoRestart" -Module "Z2_Bloatware"
 $recallRes = Disable-WindowsOptionalFeature -Online -FeatureName "Recall" -Remove -NoRestart -ErrorAction Stop
 Write-UltixExpertResult -OutputText "Recall feature disabled and payload removed" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $recallRes -and $recallRes.RestartNeeded) { Set-UltixRebootRequired -Reason "Recall Feature" }
+$removedCount++
+if ($null -ne $recallRes -and $recallRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $recallRes.RestartNeeded) {
+Set-UltixRebootRequired -Reason "Recall Feature"
+}
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Windows Recall feature disabled and payload removed.") }
 } catch {
+Write-UltixExpertResult -OutputText "Remove payload failed ($($_.Exception.Message)) -> retrying without -Remove" -ExitCode 1 -Module "Z2_Bloatware"
 try {
 Write-UltixExpertCommand -CommandText "Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart" -Module "Z2_Bloatware"
 $recallRes = Disable-WindowsOptionalFeature -Online -FeatureName "Recall" -NoRestart -ErrorAction Stop
 Write-UltixExpertResult -OutputText "Recall feature disabled" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $recallRes -and $recallRes.RestartNeeded) { Set-UltixRebootRequired -Reason "Recall Feature" }
+$removedCount++
+if ($null -ne $recallRes -and $recallRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $recallRes.RestartNeeded) {
+Set-UltixRebootRequired -Reason "Recall Feature"
+}
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Windows Recall feature disabled.") }
 } catch {
+$failedCount++
 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] CBS Recall feature modification skipped: $($_.Exception.Message)") }
 }
 }
+} elseif (-not $recallPolFailed -and $provList.Count -eq 0 -and $instList.Count -eq 0) {
+$removedCount++
 }
 }
-if ($item.UIDisplayName -match "(?i)Copilot") {
+if ($isCopilotItem) {
 if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [*] Applying local policy constraints for Windows Copilot...")
 }
 $policies = [System.Collections.Generic.List[string]]::new()
 $policies.Add("HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot")
-$policies.Add("HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot")
 foreach ($h in $loadedHives) {
 $policies.Add("$($h.HiveRoot)\Software\Policies\Microsoft\Windows\WindowsCopilot")
 }
+$copilotPolFailed = $false
 foreach ($pol in ($policies | Select-Object -Unique)) {
 try {
 Set-UltixRegValue -Path $pol -Name "TurnOffWindowsCopilot" -Value 1 -Type DWord -Module "Z2_Bloatware"
 } catch {
+$copilotPolFailed = $true
+$failedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to enforce Copilot policy at ${pol}: $($_.Exception.Message)") }
 }
 }
+if (-not $copilotPolFailed -and $provList.Count -eq 0 -and $instList.Count -eq 0) {
+$removedCount++
 }
-foreach ($prov in $item.ActionData.Provisioned) {
-if (-not $provisionedSet.Contains($prov.PackageName)) { continue }
-$provPfn = Resolve-UltixPackageFamilyName -PackageName $prov.PackageName
-try {
-Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($prov.PackageName)'" -Module "Z2_Bloatware"
-$provRes = Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop
+}
+if (-not $isRecallItem -and -not $isCopilotItem -and $provList.Count -eq 0 -and $instList.Count -eq 0) {
+$skippedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already removed / not installed.") }
+continue
+}
+foreach ($prov in $provList) {
+if (-not $provisionedSet.Contains($prov.PackageName)) {
+$skippedCount++
+continue
+}
+$provRes = Remove-UltixProvisionedAppxSafe -PackageName $prov.PackageName -DisplayName $prov.DisplayName -Module "Z2_Bloatware"
 [void]$provisionedSet.Remove($prov.PackageName)
-Write-UltixExpertResult -OutputText "Deprovisioned base image: $($prov.DisplayName)" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-Set-UltixRebootRequired -Reason "Appx Deprovision"
-}
+if ($provRes.Status -eq "Removed") {
+$removedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Deprovisioned base image: $($prov.DisplayName)") }
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-[void]$provisionedSet.Remove($prov.PackageName)
-if ($null -ne $UltixSync) {
-if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
-$UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($prov.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.")
+} elseif ($provRes.Status -eq "StubMissing") {
+if ($provRes.LockApplied) { $skippedCount++ } else { $failedCount++ }
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($prov.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.") }
 } else {
-$UltixSync.Logs.Enqueue("    [-] Error deprovisioning $($prov.DisplayName): $($_.Exception.Message)")
+$failedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error deprovisioning $($prov.DisplayName): $($provRes.ErrorMessage)") }
 }
 }
-} finally {
-if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-[void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
-}
-}
-}
-foreach ($pkg in $item.ActionData.Installed) {
-$pfn          = $pkg.PackageFamilyName
-$usedFallback = $false
-try {
-Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($pkg.PackageFullName)' -AllUsers" -Module "Z2_Bloatware"
-try {
-Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
-} catch {
-Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
-Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($pkg.PackageFullName)'" -Module "Z2_Bloatware"
-Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
-$usedFallback = $true
-}
-$scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
-Write-UltixExpertResult -OutputText "Removed Appx package: $($pkg.Name) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
-if (-not [string]::IsNullOrWhiteSpace($pfn)) {
-[void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $pfn -Module "Z2_Bloatware")
-}
+foreach ($pkg in $instList) {
+$appRes = Remove-UltixInstalledAppxSafe -PackageFullName $pkg.PackageFullName -DisplayName $pkg.Name -PackageFamilyName $pkg.PackageFamilyName -Module "Z2_Bloatware"
+if ($appRes.Status -eq "Removed") {
+$removedCount++
 if ($null -ne $UltixSync) {
-if ($usedFallback) {
+if ($appRes.UsedFallback) {
 $UltixSync.Logs.Enqueue("    [!] Removed Appx (CurrentUser only - AllUsers failed): $($pkg.Name)")
 } else {
 $UltixSync.Logs.Enqueue("    [+] Removed Appx: $($pkg.Name)")
 }
 }
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
+} else {
 if ($pkg.Name -match "(?i)Copilot|Recall") {
+$skippedCount++
 if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] API uninstallation blocked for $($pkg.Name). Relying on GPO lockdown.") }
 } else {
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error removing $($pkg.Name): $($_.Exception.Message)") }
+$failedCount++
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error removing $($pkg.Name): $($appRes.ErrorMessage)") }
 }
 }
 }
+}
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
 }
 } -OnComplete {
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> Aggressive Bloatware Removal completed.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}Aggressive Bloatware Removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] Aggressive Bloatware Removal finished (status summary unavailable).`n"
+}
 }
 }
 function Invoke-RemoveCapabilityStubs {
@@ -9244,7 +9911,7 @@ $isPermanent = ($_.Exception.HResult -eq -2146498523 -or $_.Exception.Message -m
 if ($isPermanent) {
 $permCount++
 if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [*] Skipped permanent/protected CBS package (0x800f0825): $($item.ActionData)")
+$UltixSync.Logs.Enqueue("    [SKIPPED] Permanent/protected CBS package (0x800f0825): $($item.ActionData)")
 }
 } else {
 $failedCount++
@@ -9264,7 +9931,8 @@ param($resOut)
 Update-Progress 0
 $stat = @($resOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("Removed").Count -gt 0 }) | Select-Object -Last 1
 if ($null -ne $stat) {
-Write-GUI " -> CBS stub purge finished: $($stat.Removed) removed, $($stat.Permanent) permanent/skipped, $($stat.Failed) failed.`n"
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Permanent -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}CBS stub purge finished: $($stat.Removed) removed, $($stat.Permanent) permanent/skipped, $($stat.Failed) failed.`n"
 } else {
 Write-GUI " -> CBS capability stub purge completed.`n"
 }
@@ -9284,7 +9952,7 @@ return $pkgs
 } -OnComplete ({
 param($output)
 Update-Progress 0
-[array]$pkgs = @($output | Where-Object { $null -ne $_ })
+[array]$pkgs = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["PackageFullName"] -and -not [string]::IsNullOrWhiteSpace($_.PackageFullName) })
 if ($pkgs.Count -eq 0) {
 Write-GUI " -> No removable Appx packages found.`n"
 return
@@ -9314,68 +9982,63 @@ $provByDisplay[$key] = [System.Collections.Generic.List[string]]::new()
 }
 $provByDisplay[$key].Add($p.PackageName)
 }
-$total   = $Selected.Count
-$current = 0
+$total        = $Selected.Count
+$current      = 0
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 foreach ($app in $Selected) {
 $current++
 $UltixSync.Progress = [int](($current / $total) * 100)
 $UltixSync.Logs.Enqueue(" -> Removing Appx: $($app.Name)")
+$provHardFailed = $false
 $dispKey = if (-not [string]::IsNullOrWhiteSpace($app.Name)) { $app.Name.ToLowerInvariant() } else { "" }
 if (-not [string]::IsNullOrWhiteSpace($dispKey) -and $provByDisplay.ContainsKey($dispKey)) {
 foreach ($provPkgName in $provByDisplay[$dispKey]) {
-$provPfn = Resolve-UltixPackageFamilyName -PackageName $provPkgName
-try {
-Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$provPkgName'" -Module "Z2_Bloatware"
-$provRes = Remove-AppxProvisionedPackage -Online -PackageName $provPkgName -ErrorAction Stop
-Write-UltixExpertResult -OutputText "Deprovisioned base image: $($app.Name)" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-Set-UltixRebootRequired -Reason "Appx Deprovision"
-}
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
+$provRes = Remove-UltixProvisionedAppxSafe -PackageName $provPkgName -DisplayName $app.Name -Module "Z2_Bloatware"
+if ($provRes.Status -eq "StubMissing") {
 $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.Name) (0x80070002/03) - enforcing Deprovisioned lock.")
-} else {
-$UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.Name): $($_.Exception.Message)")
-}
-} finally {
-if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-[void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
-}
+} elseif ($provRes.Status -eq "Failed") {
+$provHardFailed = $true
+$UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.Name): $($provRes.ErrorMessage)")
 }
 }
 $provByDisplay.Remove($dispKey)
 }
-$usedFallback = $false
-try {
-Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($app.PackageFullName)' -AllUsers" -Module "Z2_Bloatware"
-try {
-Remove-AppxPackage -Package $app.PackageFullName -AllUsers -ErrorAction Stop
-} catch {
-Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
-Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($app.PackageFullName)'" -Module "Z2_Bloatware"
-Remove-AppxPackage -Package $app.PackageFullName -ErrorAction Stop
-$usedFallback = $true
-}
-$scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
-Write-UltixExpertResult -OutputText "Removed Appx package: $($app.Name) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
-if (-not [string]::IsNullOrWhiteSpace($app.PackageFamilyName)) {
-[void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $app.PackageFamilyName -Module "Z2_Bloatware")
-}
-if ($usedFallback) {
+$appRes = Remove-UltixInstalledAppxSafe -PackageFullName $app.PackageFullName -DisplayName $app.Name -PackageFamilyName $app.PackageFamilyName -Module "Z2_Bloatware"
+if ($appRes.Status -eq "Removed") {
+if ($provHardFailed) {
+$failedCount++
+$UltixSync.Logs.Enqueue("    [!] $($app.Name) removed from user account(s), but base-image deprovisioning failed.")
+} else {
+$removedCount++
+if ($appRes.UsedFallback) {
 $UltixSync.Logs.Enqueue("    [!] $($app.Name) removed (CurrentUser only - AllUsers failed).")
 } else {
 $UltixSync.Logs.Enqueue("    [OK] $($app.Name) removed and deprovisioned.")
 }
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-$UltixSync.Logs.Enqueue("    [!] Error removing $($app.Name): $($_.Exception.Message)")
 }
+} else {
+$failedCount++
+$UltixSync.Logs.Enqueue("    [!] Error removing $($app.Name): $($appRes.ErrorMessage)")
+}
+}
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
 }
 } -OnComplete ({
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> Selected Appx removal routine finished.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}Selected Appx removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] Selected Appx removal finished (status summary unavailable).`n"
+}
 }.GetNewClosure())
 }.GetNewClosure())
 }
@@ -9393,7 +10056,7 @@ return $pkgs
 } -OnComplete ({
 param($output)
 Update-Progress 0
-[array]$pkgs = @($output | Where-Object { $null -ne $_ })
+[array]$pkgs = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["PackageName"] -and -not [string]::IsNullOrWhiteSpace($_.PackageName) })
 if ($pkgs.Count -eq 0) {
 Write-GUI " -> No provisioned packages found in system image.`n"
 return
@@ -9413,38 +10076,43 @@ return
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$res.Items) -ScriptBlock {
 param([array]$Selected)
 Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-$total   = $Selected.Count
-$current = 0
+$total        = $Selected.Count
+$current      = 0
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 foreach ($app in $Selected) {
 $current++
 $UltixSync.Progress = [int](($current / $total) * 100)
 $UltixSync.Logs.Enqueue(" -> Deprovisioning: $($app.DisplayName)")
-$provPfn = Resolve-UltixPackageFamilyName -PackageName $app.PackageName
-try {
-Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($app.PackageName)'" -Module "Z2_Bloatware"
-$provRes = Remove-AppxProvisionedPackage -Online -PackageName $app.PackageName -ErrorAction Stop
-Write-UltixExpertResult -OutputText "$($app.DisplayName) deprovisioned from base image" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-Set-UltixRebootRequired -Reason "Appx Deprovision"
-}
+$provRes = Remove-UltixProvisionedAppxSafe -PackageName $app.PackageName -DisplayName $app.DisplayName -Module "Z2_Bloatware"
+if ($provRes.Status -eq "Removed") {
+$removedCount++
 $UltixSync.Logs.Enqueue("    [OK] $($app.DisplayName) deprovisioned.")
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
+} elseif ($provRes.Status -eq "StubMissing") {
+if ($provRes.LockApplied) { $skippedCount++ } else { $failedCount++ }
 $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.")
 } else {
-$UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.DisplayName): $($_.Exception.Message)")
-}
-} finally {
-if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-[void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
+$failedCount++
+$UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.DisplayName): $($provRes.ErrorMessage)")
 }
 }
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
 }
 } -OnComplete ({
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> Selected Provisioned packages removed from image.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}Provisioned Appx removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] Provisioned Appx removal finished (status summary unavailable).`n"
+}
 }.GetNewClosure())
 }.GetNewClosure())
 }
@@ -9491,7 +10159,7 @@ return $caps
 } -OnComplete ({
 param($output)
 Update-Progress 0
-[array]$caps = @($output | Where-Object { $null -ne $_ })
+[array]$caps = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["Name"] -and -not [string]::IsNullOrWhiteSpace($_.Name) })
 if ($caps.Count -eq 0) {
 Write-GUI " -> No installed Capabilities returned.`n"
 return
@@ -9510,30 +10178,44 @@ return
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$res.Items) -ScriptBlock {
 param([array]$Selected)
 Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-$total = $Selected.Count
-$current = 0
+$total        = $Selected.Count
+$current      = 0
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 foreach ($cap in $Selected) {
 $current++
 $UltixSync.Progress = [int](($current / $total) * 100)
-if ($cap.IsLocked) { continue }
+if ($cap.IsLocked) {
+$skippedCount++
+continue
+}
 $UltixSync.Logs.Enqueue(" -> Removing capability: $($cap.Name)")
-try {
-Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$($cap.Name)'" -Module "Z2_Bloatware"
-$capRes = Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop
-Write-UltixExpertResult -OutputText "$($cap.Name) removed" -ExitCode 0 -Module "Z2_Bloatware"
-if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
-Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
-}
+$capRes = Remove-UltixCapabilitySafe -Name $cap.Name -Module "Z2_Bloatware"
+if ($capRes.Status -eq "Removed") {
+$removedCount++
 $UltixSync.Logs.Enqueue("    [OK] $($cap.Name) removed.")
-} catch {
-Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-$UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($_.Exception.Message)")
+} else {
+$failedCount++
+$UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($capRes.ErrorMessage)")
 }
+}
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
 }
 } -OnComplete ({
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> Capability removal finished.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+Write-GUI " -> ${prefix}Capability removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] Capability removal finished (status summary unavailable).`n"
+}
 }.GetNewClosure())
 }.GetNewClosure())
 }
@@ -9571,7 +10253,7 @@ return $feats
 } -OnComplete ({
 param($output)
 Update-Progress 0
-[array]$feats = @($output | Where-Object { $null -ne $_ })
+[array]$feats = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["FeatureName"] -and -not [string]::IsNullOrWhiteSpace($_.FeatureName) })
 if ($feats.Count -eq 0) {
 Write-GUI " -> No Optional Features returned from DISM.`n"
 return
@@ -9591,23 +10273,32 @@ return
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($res.Items, $res.Action) -ScriptBlock {
 param([array]$Selected, [string]$Action)
 Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-$total   = $Selected.Count
-$current = 0
+$total        = $Selected.Count
+$current      = 0
+$removedCount = 0
+$failedCount  = 0
+$skippedCount = 0
 foreach ($feat in $Selected) {
 $current++
 $UltixSync.Progress = [int](($current / $total) * 100)
-if ($feat.IsLocked) { continue }
+if ($feat.IsLocked) {
+$skippedCount++
+continue
+}
 if ($feat.RawState -match 'Pending$') {
+$skippedCount++
 Set-UltixRebootRequired -Reason "Optional Features"
 $UltixSync.Logs.Enqueue("    [!] Skipped $($feat.FeatureName) - CBS reboot pending ($($feat.RawState)).")
 continue
 }
 if ($Action -eq "Primary" -and $feat.RawState -match '^Disabled') {
-$UltixSync.Logs.Enqueue("    [*] Skipped $($feat.FeatureName) - already $($feat.RawState).")
+$skippedCount++
+$UltixSync.Logs.Enqueue("    [SKIPPED] $($feat.FeatureName) - already $($feat.RawState).")
 continue
 }
 if ($Action -ne "Primary" -and $feat.RawState -eq "Enabled") {
-$UltixSync.Logs.Enqueue("    [*] Skipped $($feat.FeatureName) - already Enabled.")
+$skippedCount++
+$UltixSync.Logs.Enqueue("    [SKIPPED] $($feat.FeatureName) - already Enabled.")
 continue
 }
 try {
@@ -9616,6 +10307,7 @@ $UltixSync.Logs.Enqueue(" -> Disabling feature: $($feat.FeatureName)")
 Write-UltixExpertCommand -CommandText "Disable-WindowsOptionalFeature -Online -FeatureName '$($feat.FeatureName)' -NoRestart" -Module "Z2_Bloatware"
 $featRes = Disable-WindowsOptionalFeature -Online -FeatureName $feat.FeatureName -NoRestart -ErrorAction Stop
 Write-UltixExpertResult -OutputText "$($feat.FeatureName) disabled" -ExitCode 0 -Module "Z2_Bloatware"
+$removedCount++
 $needsReboot = ($null -ne $featRes -and $featRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $featRes.RestartNeeded)
 if ($needsReboot) {
 Set-UltixRebootRequired -Reason "Optional Features"
@@ -9628,6 +10320,7 @@ $UltixSync.Logs.Enqueue(" -> Enabling feature: $($feat.FeatureName)")
 Write-UltixExpertCommand -CommandText "Enable-WindowsOptionalFeature -Online -FeatureName '$($feat.FeatureName)' -All -NoRestart" -Module "Z2_Bloatware"
 $featRes = Enable-WindowsOptionalFeature -Online -FeatureName $feat.FeatureName -All -NoRestart -ErrorAction Stop
 Write-UltixExpertResult -OutputText "$($feat.FeatureName) enabled" -ExitCode 0 -Module "Z2_Bloatware"
+$removedCount++
 $needsReboot = ($null -ne $featRes -and $featRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $featRes.RestartNeeded)
 if ($needsReboot) {
 Set-UltixRebootRequired -Reason "Optional Features"
@@ -9637,6 +10330,7 @@ $UltixSync.Logs.Enqueue("    [OK] $($feat.FeatureName) enabled (Applied live).")
 }
 }
 } catch {
+$failedCount++
 Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
 $isMissingSrc = ($_.Exception.HResult -in @(-2146498529, -2146498298) -or $_.Exception.Message -match '(?i)0x800f081f|0x800f0906')
 if ($Action -ne "Primary" -and ($feat.RawState -eq "DisabledWithPayloadRemoved" -or $isMissingSrc)) {
@@ -9646,10 +10340,24 @@ $UltixSync.Logs.Enqueue("    [!] Failed to modify $($feat.FeatureName): $($_.Exc
 }
 }
 }
+return [PSCustomObject]@{
+UltixZ2Result = $true
+Removed       = $removedCount
+Failed        = $failedCount
+Skipped       = $skippedCount
+Action        = $Action
+}
 } -OnComplete ({
-param($nullOut)
+param($resOut)
 Update-Progress 0
-Write-GUI " -> Optional Features processing completed.`n"
+$stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+if ($null -ne $stat) {
+$prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+$verb   = if ($stat.Action -eq "Primary") { "disabled" } else { "enabled" }
+Write-GUI " -> ${prefix}Optional Features processing finished: $($stat.Removed) $verb, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+} else {
+Write-GUI " -> [!] Optional Features processing finished (status summary unavailable).`n"
+}
 }.GetNewClosure())
 }.GetNewClosure())
 }
@@ -9748,104 +10456,6 @@ $allTabButtons.AddRange($row.Controls)
 $allTabButtons.AddRange([System.Windows.Forms.Control[]]@($btnAppxUser, $btnAppxImg, $btnCapsGrid, $btnOptGrid))
 $TabControl.Controls.Add($tabApps)
 }
-function Invoke-RegistryAudit {
-param([array]$Rules)
-$results  = [System.Collections.Generic.List[PSCustomObject]]::new()
-$keyCache = @{}
-$testRegEntry = {
-param(
-[hashtable]$Entry,
-[hashtable]$Cache
-)
-$readRegValue = {
-param([string]$TargetPath, [string]$ValName, [string]$ValType, [hashtable]$KeyMap)
-if (-not $KeyMap.ContainsKey($TargetPath)) {
-$KeyMap[$TargetPath] = if (Test-Path -LiteralPath $TargetPath) {
-Get-Item -LiteralPath $TargetPath -ErrorAction SilentlyContinue
-} else {
-$null
-}
-}
-$rk = $KeyMap[$TargetPath]
-if ($null -eq $rk) {
-return @{ Key = $null; Exists = $false; Value = $null }
-}
-$lookup = if ($ValName -eq "" -or $ValName -eq "(Default)") { "" } else { $ValName }
-$raw    = $rk.GetValue($lookup, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-if ($null -eq $raw) {
-return @{ Key = $rk; Exists = $false; Value = $null }
-}
-$norm = if ($ValType -eq "DWord" -and $raw -is [int] -and $raw -lt 0) {
-[BitConverter]::ToUInt32([BitConverter]::GetBytes($raw), 0)
-} else {
-$raw
-}
-return @{ Key = $rk; Exists = $true; Value = $norm }
-}
-$entryDetected = $true
-$readRes       = & $readRegValue $Entry.Path $Entry.Name $Entry.Type $Cache
-$regKey        = $readRes.Key
-$valueExists   = $readRes.Exists
-$currentValue  = $readRes.Value
-if (-not $valueExists -and $Entry.ContainsKey("FallbackReadPath") -and -not [string]::IsNullOrWhiteSpace($Entry.FallbackReadPath)) {
-$fbRes = & $readRegValue $Entry.FallbackReadPath $Entry.Name $Entry.Type $Cache
-if ($fbRes.Exists) {
-$valueExists  = $true
-$currentValue = $fbRes.Value
-}
-}
-if ($Entry.Expected -eq "DELETE_KEY") {
-if ($null -eq $regKey) { $entryDetected = $false }
-} elseif ($Entry.Expected -eq "DELETE_VALUE") {
-if (-not $valueExists) { $entryDetected = $false }
-} elseif ($Entry.ContainsKey("IgnoreIfAbsent") -and $Entry.IgnoreIfAbsent -eq $true -and -not $valueExists) {
-$entryDetected = $false
-} elseif ($Entry.ContainsKey("ValidValues")) {
-if ($valueExists -and ($Entry.ValidValues -contains $currentValue)) {
-$entryDetected = $false
-}
-} elseif ($Entry.ContainsKey("MatchRegex")) {
-if ($valueExists -and ([string]$currentValue -match $Entry.MatchRegex)) {
-$entryDetected = $false
-}
-} else {
-if ($valueExists -and ([string]$currentValue -eq [string]$Entry.Expected)) {
-$entryDetected = $false
-}
-}
-if ($entryDetected -and $Entry.ContainsKey("AltName") -and $null -ne $regKey) {
-$altRaw = $regKey.GetValue($Entry.AltName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-if ($null -ne $altRaw -and ([string]$altRaw -eq [string]$Entry.AltExpected)) {
-$entryDetected = $false
-}
-}
-return $entryDetected
-}
-try {
-foreach ($rule in $Rules) {
-$isDetected = (& $testRegEntry $rule $keyCache)
-if (-not $isDetected -and $rule.ContainsKey("CompanionRules") -and $null -ne $rule.CompanionRules) {
-foreach ($comp in @($rule.CompanionRules)) {
-if (& $testRegEntry $comp $keyCache) {
-$isDetected = $true
-break
-}
-}
-}
-$results.Add([PSCustomObject]@{
-UIDisplayName = $rule.UIDisplayName
-IsDetected    = $isDetected
-OptIn         = [bool]$rule.OptIn
-ActionData    = $rule
-})
-}
-} finally {
-foreach ($k in $keyCache.Values) {
-if ($null -ne $k -and $k -is [System.IDisposable]) { $k.Dispose() }
-}
-}
-return @($results)
-}
 function Get-RegState_Taskbar {
 $rules = @(
 @{ UIDisplayName = "Taskbar: Align to Left (Disables Windows 11 center alignment)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = "TaskbarAl"; Expected = 0; Default = 1; Type = "DWord" }
@@ -9934,44 +10544,6 @@ $rules = @(
 )
 return Invoke-RegistryAudit -Rules $rules
 }
-function Get-RegState_Privacy {
-$rules = @()
-$rules += @{ UIDisplayName = "Privacy: Suppress UX Experience Reporting (Telemetry)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\ExperienceReporting"; Name = "SuppressExperienceReporting"; Expected = 1; Default = 0; Type = "DWord" }
-$rules += @{ UIDisplayName = "Privacy: Block OS Telemetry & Data Collection"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"; Name = "AllowTelemetry"; Expected = 0; Default = 3; Type = "DWord" }
-$rules += @{ UIDisplayName = "Privacy: Disable App Advertising ID"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; Name = "Enabled"; Expected = 0; Default = 1; Type = "DWord" }
-$rules += @{ UIDisplayName = "Privacy: Disable Timeline & Activity History tracking"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"; Name = "PublishUserActivities"; Expected = 0; Default = 1; Type = "DWord" }
-$rules += @{ UIDisplayName = "Privacy: Disable Tailored Experiences"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy"; Name = "TailoredExperiencesWithDiagnosticDataEnabled"; Expected = 0; Default = 1; Type = "DWord" }
-$rules += @{ UIDisplayName = "Privacy: Disable Cloud Speech Recognition"; Path = "HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy"; Name = "HasAccepted"; Expected = 0; Default = 1; Type = "DWord" }
-$rules += @{ UIDisplayName = "Privacy: Restrict Implicit Ink/Text Collection"; Path = "HKCU:\Software\Microsoft\InputPersonalization"; Name = "RestrictImplicitInkCollection"; Expected = 1; Default = 0; Type = "DWord" }
-$rules += @{ UIDisplayName = "Background Apps: Block UWP apps from running globally (Optional)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications"; Name = "GlobalUserDisabled"; Expected = 1; Default = 0; Type = "DWord"; OptIn = $true }
-$uwpBlocks = @("LetAppsRunInBackground", "LetAppsAccessSync", "LetAppsActivateWithVoice", "LetAppsAccessCallHistory", "LetAppsAccessPhone", "LetAppsAccessMessaging", "LetAppsAccessEmail", "LetAppsAccessContacts", "LetAppsAccessDocuments", "LetAppsAccessDownloads", "LetAppsAccessMusic", "LetAppsAccessPictures", "LetAppsAccessVideos", "LetAppsAccessFileSystem", "LetAppsAccessLocation", "LetAppsAccessMotion", "LetAppsAccessTrustedDevices", "LetAppsSyncWithDevices", "LetAppsAccessDiagnostics", "LetAppsAccessTasks", "LetAppsAccessCalendar")
-foreach ($app in $uwpBlocks) { $rules += @{ UIDisplayName = "UWP Permissions: Block $app"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = $app; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord" } }
-$uwpOptInBlocks = @("LetAppsAccessIdentity", "LetAppsAccessAccountInfo", "LetAppsAccessBluetooth", "LetAppsAccessRadios", "LetAppsAccessNotifications")
-foreach ($optApp in $uwpOptInBlocks) { $rules += @{ UIDisplayName = "UWP Permissions: Block $optApp (Optional - May affect Xbox/BT apps)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = $optApp; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true } }
-$rules += @{ UIDisplayName = "UWP Permissions: Block LetAppsAccessCamera (Warning: Blocks Webcams globally)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = "LetAppsAccessCamera"; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true }
-$rules += @{ UIDisplayName = "UWP Permissions: Block LetAppsAccessMicrophone (Warning: Blocks Mics globally)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = "LetAppsAccessMicrophone"; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true }
-$rules += @{ UIDisplayName = "Edge: Disable Startup Boost (Background Process)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "StartupBoostEnabled"; Expected = 0; Default = 1; Type = "DWord" }
-$rules += @{ UIDisplayName = "Edge: Disable Background Mode"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "BackgroundModeEnabled"; Expected = 0; Default = 1; Type = "DWord" }
-$cdm = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
-$cdmKeys = @("OemPreInstalledAppsEnabled", "PreInstalledAppsEnabled", "SilentInstalledAppsEnabled", "ContentDeliveryAllowed", "FeatureManagementEnabled", "PreInstalledAppsEverEnabled", "SoftLandingEnabled", "SubscribedContentEnabled", "SystemPaneSuggestionsEnabled", "SubscribedContent-310093Enabled", "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled", "SubscribedContent-338393Enabled", "SubscribedContent-353694Enabled", "SubscribedContent-353696Enabled")
-foreach ($k in $cdmKeys) { $rules += @{ UIDisplayName = "Junk Blocker: Disable Content Delivery ($k)"; Path = $cdm; Name = $k; Expected = 0; Default = 1; Type = "DWord" } }
-return Invoke-RegistryAudit -Rules $rules
-}
-function Get-RegState_SystemBoot {
-$ramKB = [WinUltix.NativeMethods]::GetTotalPhysicalMemoryKB()
-$rules = @(
-@{ UIDisplayName = "Boot: Disable Fast Startup (Prevents kernel hibernation bugs)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"; Name = "HiberbootEnabled"; Expected = 0; Default = 1; Type = "DWord" }
-@{ UIDisplayName = "Boot: Disable Explorer Startup Delay (Instant Desktop Load)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"; Name = "StartupDelayInMSec"; Expected = 0; Default = "DELETE_KEY"; Type = "DWord" }
-@{ UIDisplayName = "Kernel: Consolidate SvcHost Processes (Dynamic RAM Threshold)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control"; Name = "SvcHostSplitThresholdInKB"; Expected = $ramKB; Default = 3670016; ValidValues = @($ramKB, ($ramKB + 1048576)); Type = "DWord" }
-@{ UIDisplayName = "Security: Block BIOS/UEFI Software Injections (WPBT)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"; Name = "DisableWpbtExecution"; Expected = 1; Default = 0; Type = "DWord" }
-@{ UIDisplayName = "System: Block OneDrive File Sync Integration"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive"; Name = "DisableFileSyncNGSC"; Expected = 1; Default = 0; Type = "DWord" }
-@{ UIDisplayName = "System: Block OneDrive Network Traffic Pre-Sign-In"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive"; Name = "PreventNetworkTrafficPreUserSignIn"; Expected = 1; Default = 0; Type = "DWord" }
-@{ UIDisplayName = "Security: Disable Remote Desktop (RDP) access"; Path = "HKLM:\System\CurrentControlSet\Control\Terminal Server"; Name = "fDenyTSConnections"; Expected = 1; Default = 0; Type = "DWord"; OptIn = $true }
-@{ UIDisplayName = "System: Disable Insider Preview Builds"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PreviewBuilds"; Name = "AllowBuildPreview"; Expected = 0; Default = 1; Type = "DWord" }
-@{ UIDisplayName = "Boot: Enable Verbose Status Messages"; Path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"; Name = "verbosestatus"; Expected = 1; Default = 0; Type = "DWord" }
-)
-return Invoke-RegistryAudit -Rules $rules
-}
 function Get-RegState_Mouse {
 $rules = @(
 @{ UIDisplayName = "Mouse: Disable 'Enhance pointer precision' (Raw Input)"; Path = "HKCU:\Control Panel\Mouse"; Name = "MouseSpeed"; Expected = "0"; Default = "1"; Type = "String" }
@@ -10023,612 +10595,6 @@ CompanionRules = @(
 @{ UIDisplayName = "Security: Disable Hypervisor-protected Code Integrity (HVCI)(Warning: Lowers memory latency but removes kernel-mode malware protection)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity"; Name = "Enabled"; Expected = 0; Default = 1; Type = "DWord"; OptIn = $true }
 )
 return Invoke-RegistryAudit -Rules $rules
-}
-function Get-DeterministicSrpGuid {
-param([Parameter(Mandatory=$true)][string]$InputString)
-$md5 = [System.Security.Cryptography.MD5]::Create()
-$hashBytes = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($InputString.ToLowerInvariant()))
-$md5.Dispose()
-return "{" + ([guid]::new($hashBytes)).ToString().ToUpper() + "}"
-}
-function Get-RegState_SRP {
-$targets = @(
-@{ UIDisplayName = "SRP+IFEO Lock: Windows Widgets (Widgets.exe)"; TargetPath = "$env:ProgramFiles\WindowsApps\MicrosoftWindows.Client.WebExperience*\Dashboard\Widgets.exe"; ExeName = "Widgets.exe"; IsCustom = $false }
-@{ UIDisplayName = "SRP+IFEO Lock: Compatibility Telemetry (CompatTelRunner.exe)"; TargetPath = "$env:windir\System32\CompatTelRunner.exe"; ExeName = "CompatTelRunner.exe"; IsCustom = $false }
-@{ UIDisplayName = "SRP+IFEO Lock: Hardware Telemetry (DeviceCensus.exe)"; TargetPath = "$env:windir\System32\DeviceCensus.exe"; ExeName = "DeviceCensus.exe"; IsCustom = $false }
-@{ UIDisplayName = "SRP+IFEO Lock: GameBar Telemetry (GameBarPresenceWriter.exe)"; TargetPath = "$env:windir\System32\GameBarPresenceWriter.exe"; ExeName = "GameBarPresenceWriter.exe"; IsCustom = $false }
-@{ UIDisplayName = "SRP+IFEO Lock: Edge Background Updater - Blocks WinGet Edge/WebView2 updates (MicrosoftEdgeUpdate.exe)"; TargetPath = "${env:ProgramFiles(x86)}\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe"; ExeName = "MicrosoftEdgeUpdate.exe"; IsCustom = $false; OptIn = $true }
-)
-$customKey = "HKLM:\SOFTWARE\WinUltix\SRP"
-if (Test-Path -LiteralPath $customKey) {
-$customEntries = Get-Item -LiteralPath $customKey -ErrorAction SilentlyContinue
-if ($null -ne $customEntries) {
-try {
-foreach ($prop in $customEntries.Property) {
-$customPath = $customEntries.GetValue($prop, $null)
-if (-not [string]::IsNullOrWhiteSpace($customPath)) {
-$exeLeaf = [System.IO.Path]::GetFileName($customPath)
-$targets += @{ UIDisplayName = "SRP+IFEO Lock (Custom): $prop"; TargetPath = $customPath; ExeName = $exeLeaf; IsCustom = $true }
-}
-}
-} finally {
-$customEntries.Dispose()
-}
-}
-}
-$results  = [System.Collections.Generic.List[PSCustomObject]]::new()
-$srpRoot  = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
-$srpBase  = "$srpRoot\0\Paths"
-$ifeoBase = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
-$srpRootProps = Get-ItemProperty -LiteralPath $srpRoot -Name "DefaultLevel", "TransparentEnabled" -ErrorAction SilentlyContinue
-$saferMasterActive = ($null -ne $srpRootProps -and $srpRootProps.DefaultLevel -eq 262144 -and $srpRootProps.TransparentEnabled -eq 1)
-foreach ($target in $targets) {
-$guid = Get-DeterministicSrpGuid -InputString $target.TargetPath
-$ruleKey = "$srpBase\$guid"
-$srpRuleProps = Get-ItemProperty -LiteralPath $ruleKey -Name "SaferFlags", "ItemData" -ErrorAction SilentlyContinue
-$srpLocked = ($saferMasterActive -and $null -ne $srpRuleProps -and $srpRuleProps.SaferFlags -eq 0)
-$ifeoKey = "$ifeoBase\$($target.ExeName)"
-$ifeoLocked = $false
-if (Test-Path -LiteralPath $ifeoKey) {
-$ifeoProps = Get-ItemProperty -LiteralPath $ifeoKey -Name "Debugger", "UseFilter" -ErrorAction SilentlyContinue
-if ($target.IsCustom -and $target.TargetPath -notmatch '[\*\?]') {
-$filterSubKey = "$ifeoKey\$guid"
-$subProps = Get-ItemProperty -LiteralPath $filterSubKey -Name "Debugger", "FilterFullPath" -ErrorAction SilentlyContinue
-$ifeoLocked = (
-($null -ne $ifeoProps -and $ifeoProps.UseFilter -eq 1 -and $null -ne $subProps -and $subProps.Debugger -match "systray\.exe" -and $subProps.FilterFullPath -eq $target.TargetPath) -or
-($null -ne $ifeoProps -and $ifeoProps.Debugger -match "systray\.exe")
-)
-} else {
-$ifeoLocked = ($null -ne $ifeoProps -and $ifeoProps.Debugger -match "systray\.exe")
-}
-}
-$isDetected = -not ($srpLocked -and $ifeoLocked)
-$results.Add([PSCustomObject]@{
-UIDisplayName = $target.UIDisplayName
-IsDetected    = $isDetected
-OptIn         = [bool]$target.OptIn
-ActionData    = $target
-})
-}
-return @($results)
-}
-function Invoke-ApplySRP {
-param(
-[Parameter(Mandatory=$true)][array]$SelectedItems,
-[ValidateSet('Apply', 'Revert')][string]$Operation = 'Apply',
-[System.Windows.Forms.Control[]]$ControlsToDisable = @(),
-[switch]$ClearCustomRosterOnSuccess
-)
-if ($SelectedItems.Count -eq 0) {
-Write-GUI " -> No execution locks selected."
-return
-}
-Update-Progress 5
-Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $Operation, $ClearCustomRosterOnSuccess.IsPresent) -ScriptBlock {
-param([array]$Items, [string]$Op, [bool]$ClearCustomRoster)
-$total               = $Items.Count
-$current             = 0
-$errorCount          = 0
-$gpUpdateFailed      = $false
-$customRosterCleared = $false
-$srpRoot  = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
-$srpPaths = "$srpRoot\0\Paths"
-$ifeoBase = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
-$nullStub = "$env:SystemRoot\System32\systray.exe"
-$logLine = {
-param([string]$Msg)
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-}
-if ($Op -eq 'Apply') {
-$srpSettings = [ordered]@{
-"AuthenticodeEnabled" = 0
-"DefaultLevel"        = 262144
-"TransparentEnabled"  = 1
-"PolicyScope"         = 0
-}
-foreach ($kvp in $srpSettings.GetEnumerator()) {
-Set-UltixRegValue -Path $srpRoot -Name $kvp.Key -Value $kvp.Value -Type DWord -Module "Z3_Registry"
-}
-$exeTypes = [string[]]@("BAT","CMD","COM","EXE","HTA","LNK","MSI","OCX","PIF","REG","SCR","VBS","WSF")
-Set-UltixRegValue -Path $srpRoot -Name "ExecutableTypes" -Value $exeTypes -Type MultiString -Module "Z3_Registry"
-foreach ($srpContainer in @("$srpRoot\0", "$srpRoot\262144", $srpPaths)) {
-if (-not (Test-Path -LiteralPath $srpContainer)) {
-[void](Invoke-UltixStep -Command "New-Item -Path '$srpContainer' -Force" -Action {
-New-Item -Path $srpContainer -Force -ErrorAction Stop | Out-Null
-"Created registry container: $srpContainer"
-} -Module "Z3_Registry")
-}
-}
-}
-$actionVerb    = if ($Op -eq 'Apply') { "Enforcing" } else { "Removing" }
-$policyChanged = $false
-foreach ($item in $Items) {
-$current++
-if ($null -ne $UltixSync) {
-$UltixSync.Progress = [int](($current / $total) * 75)
-$UltixSync.Logs.Enqueue(" -> $($actionVerb): $($item.UIDisplayName)")
-} else {
-Update-Progress ([int](($current / $total) * 75))
-Write-GUI " -> $($actionVerb): $($item.UIDisplayName)"
-}
-$target       = $item.ActionData
-$guid         = Get-DeterministicSrpGuid -InputString $target.TargetPath
-$ruleKey      = "$srpPaths\$guid"
-$ifeoKey      = "$ifeoBase\$($target.ExeName)"
-$filterSubKey = "$ifeoKey\$guid"
-try {
-if ($Op -eq 'Apply') {
-if (Test-Path -LiteralPath $srpPaths) {
-foreach ($subKey in @(Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)) {
-$subPath      = $subKey.PSPath
-$subChild     = $subKey.PSChildName
-$existingData = $null
-try {
-$existingData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
-} finally {
-if ($null -ne $subKey -and $subKey -is [System.IDisposable]) { $subKey.Dispose() }
-}
-if ($existingData -eq $target.TargetPath -and $subChild -ne $guid) {
-Remove-UltixRegItem -Path $subPath -IgnoreMissing -Module "Z3_Registry"
-}
-}
-}
-Set-UltixRegValue -Path $ruleKey -Name "Description" -Value "WinUltix SRP Lockdown" -Type String -Module "Z3_Registry"
-Set-UltixRegValue -Path $ruleKey -Name "ItemData" -Value $target.TargetPath -Type String -Module "Z3_Registry"
-Set-UltixRegValue -Path $ruleKey -Name "SaferFlags" -Value 0 -Type DWord -Module "Z3_Registry"
-if ($target.IsCustom -and $target.TargetPath -notmatch '[\*\?]') {
-Set-UltixRegValue -Path $ifeoKey -Name "UseFilter" -Value 1 -Type DWord -Module "Z3_Registry"
-Set-UltixRegValue -Path $ifeoKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z3_Registry"
-Set-UltixRegValue -Path $filterSubKey -Name "FilterFullPath" -Value $target.TargetPath -Type String -Module "Z3_Registry"
-Set-UltixRegValue -Path $filterSubKey -Name "Debugger" -Value $nullStub -Type String -Module "Z3_Registry"
-Set-UltixRegValue -Path $filterSubKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z3_Registry"
-} else {
-Remove-UltixRegItem -Path $ifeoKey -Name "UseFilter" -IgnoreMissing -Module "Z3_Registry"
-Set-UltixRegValue -Path $ifeoKey -Name "Debugger" -Value $nullStub -Type String -Module "Z3_Registry"
-Set-UltixRegValue -Path $ifeoKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z3_Registry"
-}
-$procName = [System.IO.Path]::GetFileNameWithoutExtension($target.ExeName)
-$killRes  = Stop-UltixProcess -Name $procName -Module "Z3_Registry" -PassThru
-if ($killRes.Killed -gt 0) {
-& $logLine "    [OK] Flushed active process ($procName) from memory."
-}
-if ($killRes.Failed -gt 0) {
-& $logLine "    [!] Active process ($procName) could not be terminated ($($killRes.Failed) denied); lock will apply on next launch."
-}
-$policyChanged = $true
-} else {
-$itemRemoved = $false
-if (Test-Path -LiteralPath $srpPaths) {
-foreach ($subKey in @(Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)) {
-$subPath  = $subKey.PSPath
-$subChild = $subKey.PSChildName
-$itemData = $null
-try {
-$itemData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
-} finally {
-if ($null -ne $subKey -and $subKey -is [System.IDisposable]) { $subKey.Dispose() }
-}
-if ($subChild -eq $guid -or $itemData -eq $target.TargetPath) {
-Remove-UltixRegItem -Path $subPath -Module "Z3_Registry"
-$itemRemoved   = $true
-$policyChanged = $true
-}
-}
-}
-if (Test-Path -LiteralPath $ifeoKey) {
-if (Test-Path -LiteralPath $filterSubKey) {
-Remove-UltixRegItem -Path $filterSubKey -IgnoreMissing -Module "Z3_Registry"
-$itemRemoved   = $true
-$policyChanged = $true
-}
-$isManaged = (Get-ItemProperty -LiteralPath $ifeoKey -Name "WinUltixManaged" -ErrorAction SilentlyContinue).WinUltixManaged
-$dbgVal    = (Get-ItemProperty -LiteralPath $ifeoKey -Name "Debugger" -ErrorAction SilentlyContinue).Debugger
-if ($isManaged -eq 1 -or $dbgVal -match "systray\.exe") {
-if (-not $target.IsCustom -or $dbgVal -match "systray\.exe") {
-Remove-UltixRegItem -Path $ifeoKey -Name "Debugger" -IgnoreMissing -Module "Z3_Registry"
-}
-$remainingSubKeys = @(Get-ChildItem -LiteralPath $ifeoKey -ErrorAction SilentlyContinue)
-$remSubCount = $remainingSubKeys.Count
-foreach ($rk in $remainingSubKeys) {
-if ($null -ne $rk -and $rk -is [System.IDisposable]) { $rk.Dispose() }
-}
-if ($remSubCount -eq 0) {
-Remove-UltixRegItem -Path $ifeoKey -Name "UseFilter" -IgnoreMissing -Module "Z3_Registry"
-Remove-UltixRegItem -Path $ifeoKey -Name "WinUltixManaged" -IgnoreMissing -Module "Z3_Registry"
-}
-$remainingProps = @()
-$ifeoItem = Get-Item -LiteralPath $ifeoKey -ErrorAction SilentlyContinue
-if ($null -ne $ifeoItem) {
-try { $remainingProps = @($ifeoItem.Property) } finally { $ifeoItem.Dispose() }
-}
-if ($remSubCount -eq 0 -and $remainingProps.Count -eq 0) {
-Remove-UltixRegItem -Path $ifeoKey -IgnoreMissing -Module "Z3_Registry"
-}
-$itemRemoved   = $true
-$policyChanged = $true
-}
-}
-if ($itemRemoved) {
-& $logLine "    [OK] SRP & IFEO restriction rules purged from registry."
-} else {
-& $logLine "    [*] No active SRP/IFEO lock found for this target (No-op)."
-}
-}
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to modify execution lock ($($item.UIDisplayName)): $($_.Exception.Message)"
-}
-}
-if ($Op -eq 'Revert' -and (Test-Path -LiteralPath $srpPaths)) {
-$remainingSrp = @(Get-ChildItem -LiteralPath $srpPaths -ErrorAction SilentlyContinue)
-$remSrpCount  = $remainingSrp.Count
-foreach ($rs in $remainingSrp) {
-if ($null -ne $rs -and $rs -is [System.IDisposable]) { $rs.Dispose() }
-}
-if ($remSrpCount -eq 0) {
-try {
-Remove-UltixRegItem -Path $srpRoot -IgnoreMissing -Module "Z3_Registry"
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to remove empty Safer root key: $($_.Exception.Message)"
-}
-}
-}
-if ($Op -eq 'Revert' -and $ClearCustomRoster) {
-if ($errorCount -eq 0) {
-$customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
-if (Test-Path -LiteralPath $customSrpKey) {
-try {
-Remove-UltixRegItem -Path $customSrpKey -IgnoreMissing -Module "Z3_Registry"
-$customRosterCleared = $true
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to purge custom SRP roster ($customSrpKey): $($_.Exception.Message)"
-}
-}
-} else {
-& $logLine "    [!] Retained custom SRP roster (HKLM:\SOFTWARE\WinUltix\SRP) because $errorCount revert error(s) occurred."
-}
-}
-$exitCode = $null
-if ($policyChanged) {
-& $logLine " -> Refreshing Safer API policy tokens (gpupdate.exe /force in background)..."
-if ($null -ne $UltixSync) { $UltixSync.Progress = 85 }
-try {
-$exitCode = Invoke-UltixExe -FilePath "gpupdate.exe" -Arguments @("/force") -Module "Z3_Registry"
-if ($exitCode -ne 0) {
-$gpUpdateFailed = $true
-$errorCount++
-& $logLine "    [ERROR] gpupdate.exe /force failed (ExitCode: $exitCode). Safer API tokens may require sign-out or reboot."
-}
-} catch {
-$gpUpdateFailed = $true
-$errorCount++
-& $logLine "    [ERROR] Failed to execute gpupdate.exe /force: $($_.Exception.Message)"
-}
-}
-if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
-return [PSCustomObject]@{
-UltixSrpResult      = $true
-PolicyChanged       = $policyChanged
-ExitCode            = $exitCode
-GpUpdateFailed      = $gpUpdateFailed
-ErrorCount          = $errorCount
-CustomRosterCleared = $customRosterCleared
-Operation           = $Op
-}
-} -OnComplete ({
-param($taskOut)
-Update-Progress 0
-$res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixSrpResult").Count -gt 0 }) | Select-Object -Last 1
-if ($null -ne $res) {
-if ($res.PolicyChanged -and -not $res.GpUpdateFailed -and $res.ExitCode -eq 0) {
-Write-GUI "    [OK] Kernel IFEO and AuthZ policy tokens updated (ExitCode: $($res.ExitCode))."
-}
-if ($res.CustomRosterCleared) {
-Write-GUI "    [OK] Custom SRP+IFEO tracking roster (HKLM:\SOFTWARE\WinUltix\SRP) purged."
-}
-if ($res.ErrorCount -gt 0) {
-Write-GUI " -> [!] Execution lock operation finished with $($res.ErrorCount) error(s) ($Operation).`n"
-} elseif ($res.PolicyChanged) {
-Write-GUI " -> Execution lock operation completed ($Operation).`n"
-} else {
-Write-GUI " -> Execution lock operation completed ($Operation - no active locks changed).`n"
-}
-} else {
-Write-GUI " -> Execution lock operation completed ($Operation).`n"
-}
-}.GetNewClosure())
-}
-function Invoke-ApplyRegistry {
-param(
-[Parameter(Mandatory=$true)][array]$SelectedItems,
-[Parameter(Mandatory=$true)][string]$CategoryName,
-[ValidateSet('Apply', 'Revert')][string]$Operation = 'Apply',
-[System.Windows.Forms.Control[]]$ControlsToDisable = @(),
-[switch]$RefreshShell
-)
-if ($SelectedItems.Count -eq 0) {
-Write-GUI " -> No tweaks selected."
-return
-}
-$doShellRefresh = $RefreshShell.IsPresent
-Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $CategoryName, $Operation) -ScriptBlock {
-param([array]$Items, [string]$CatName, [string]$Op)
-$total        = $Items.Count
-$current      = 0
-$errorCount   = 0
-$touchedMouse = $false
-$actionVerb   = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
-$logLine = {
-param([string]$Msg)
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-}
-$invokeWithAclEscalation = {
-param([string]$RegPath, [scriptblock]$OpBlock)
-try {
-& $OpBlock
-} catch {
-$aclTarget = $RegPath -replace '^Registry::HKEY_CLASSES_ROOT\\', 'HKLM:\SOFTWARE\Classes\'
-if ($aclTarget -match '^HKLM:\\' -and (Get-Command -Name Grant-UltixRegistryKeyAccess -ErrorAction SilentlyContinue)) {
-Grant-UltixRegistryKeyAccess -RegistryPath $aclTarget
-& $OpBlock
-} else {
-throw
-}
-}
-}
-$markRebootIfNeeded = {
-param($RuleObj)
-if ($RuleObj.Name -in @("PlatformAoAcOverride", "DisableWpbtExecution", "SvcHostSplitThresholdInKB", "HwSchMode", "OverlayTestMode", "OverlayMinFPS", "DisablePagingExecutive", "EnableVirtualizationBasedSecurity") -or
-$RuleObj.Path -match 'HypervisorEnforcedCodeIntegrity') {
-Set-UltixRebootRequired -Reason "Kernel/Boot Reg"
-}
-}
-$disarmUcpdDriver = {
-$ucpdRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\UCPD"
-if (Test-Path -LiteralPath $ucpdRegPath) {
-$ucpdStart = (Get-ItemProperty -LiteralPath $ucpdRegPath -Name "Start" -ErrorAction SilentlyContinue).Start
-if ($null -ne $ucpdStart -and [int]$ucpdStart -ne 4) {
-Set-ProtectedServiceStart -ServiceName "UCPD" -StartValue 4 -Module "Z3_Registry"
-[void](Invoke-UltixStep -Command "Disable-ScheduledTask -TaskPath '\Microsoft\Windows\AppxDeploymentClient\' -TaskName 'UCPD velocity'" -Action {
-$ucpdTask = Get-ScheduledTask -TaskPath "\Microsoft\Windows\AppxDeploymentClient\" -TaskName "UCPD velocity" -ErrorAction SilentlyContinue
-if ($null -eq $ucpdTask) {
-"Task not present (No-op)"
-} else {
-Disable-ScheduledTask -InputObject $ucpdTask -ErrorAction Stop | Out-Null
-"Disarmed UCPD velocity task"
-}
-} -Module "Z3_Registry")
-Set-UltixRebootRequired -Reason "UCPD Filter"
-return $true
-}
-}
-return $false
-}
-$testUcpdKernelActive = {
-$sc = $null
-try {
-$sc = New-Object System.ServiceProcess.ServiceController("UCPD")
-return ($sc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
-} catch {
-return $false
-} finally {
-if ($null -ne $sc) { $sc.Dispose() }
-}
-}
-foreach ($item in $Items) {
-$current++
-if ($null -ne $UltixSync) {
-$UltixSync.Progress = [int](($current / $total) * 100)
-$UltixSync.Logs.Enqueue(" -> $($actionVerb): $($item.UIDisplayName)")
-} else {
-Update-Progress ([int](($current / $total) * 100))
-Write-GUI " -> $($actionVerb): $($item.UIDisplayName)"
-}
-$reg = $item.ActionData
-$entriesToProcess = [System.Collections.Generic.List[hashtable]]::new()
-$entriesToProcess.Add($reg)
-if ($reg.ContainsKey("CompanionRules") -and $null -ne $reg.CompanionRules) {
-foreach ($comp in @($reg.CompanionRules)) {
-$entriesToProcess.Add($comp)
-}
-}
-foreach ($entry in $entriesToProcess) {
-if ($entry.Path -eq "HKCU:\Control Panel\Mouse") {
-$touchedMouse = $true
-}
-$entryLabel  = if ([string]::IsNullOrEmpty($entry.Name)) { $entry.Path } else { $entry.Name }
-$targetValue = if ($Op -eq 'Apply') { $entry.Expected } else { $entry.Default }
-if ($null -eq $targetValue -and $Op -eq 'Revert') {
-$errorCount++
-& $logLine "    [!] Missing 'Default' property in array definition ($entryLabel). Skipping."
-continue
-}
-$altSynced          = $false
-$ucpdActiveInKernel = $false
-try {
-if ($targetValue -eq 'DELETE_KEY') {
-if (Test-Path -LiteralPath $entry.Path) {
-& $invokeWithAclEscalation $entry.Path {
-Remove-UltixRegItem -Path $entry.Path -Module "Z3_Registry"
-}
-}
-if ($entry.DeleteParentOnRevert -eq $true) {
-$parentKey = Split-Path -Path $entry.Path -Parent
-if ($parentKey -match '\\CLSID\\\{[0-9A-Fa-f-]{36}\}$' -and (Test-Path -LiteralPath $parentKey)) {
-Remove-UltixRegItem -Path $parentKey -IgnoreMissing -Module "Z3_Registry"
-}
-}
-continue
-}
-if ($targetValue -eq 'DELETE_VALUE') {
-if (Test-Path -LiteralPath $entry.Path) {
-if ($entry.Name -eq "DirectXUserGlobalSettings") {
-$existingDx = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
-$cleanedDx  = ($existingDx -replace "SwapEffectUpgradeEnable=\d+;?", "").Trim()
-if ([string]::IsNullOrWhiteSpace($cleanedDx)) {
-Remove-UltixRegItem -Path $entry.Path -Name $entry.Name -IgnoreMissing -Module "Z3_Registry"
-} else {
-Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $cleanedDx -Type String -Module "Z3_Registry"
-}
-} else {
-& $invokeWithAclEscalation $entry.Path {
-Remove-UltixRegItem -Path $entry.Path -Name $entry.Name -IgnoreMissing -Module "Z3_Registry"
-}
-& $markRebootIfNeeded $entry
-}
-}
-continue
-}
-if ($Op -eq 'Apply' -and $entry.ContainsKey("ValidValues") -and (Test-Path -LiteralPath $entry.Path)) {
-$curRaw = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
-if ($null -ne $curRaw) {
-$curNorm = if ($entry.Type -eq "DWord" -and $curRaw -is [int] -and $curRaw -lt 0) {
-[BitConverter]::ToUInt32([BitConverter]::GetBytes($curRaw), 0)
-} else {
-$curRaw
-}
-if ($entry.ValidValues -contains $curNorm -or $entry.ValidValues -contains $curRaw) {
-if ($entry.Name -eq "Win32PrioritySeparation" -and $curNorm -ne $entry.Expected) {
-& $logLine ("    [OK] Preserved active Quantum Scheduler preset (0x{0:X2} / {0} dec)." -f [int]$curNorm)
-}
-continue
-}
-}
-}
-if ($entry.ContainsKey("AltName")) {
-try {
-[void](& $disarmUcpdDriver)
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
-}
-$ucpdActiveInKernel = (& $testUcpdKernelActive)
-if ($Op -eq 'Apply') {
-try {
-Set-UltixRegValue -Path $entry.Path -Name $entry.AltName -Value $entry.AltExpected -Type DWord -Module "Z3_Registry"
-Set-UltixRegValue -Path $entry.Path -Name "DisableWidgetsOnLockScreen" -Value 1 -Type DWord -Module "Z3_Registry"
-$altSynced = $true
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to enforce $($entry.AltName) policy: $($_.Exception.Message)"
-}
-} else {
-try {
-Remove-UltixRegItem -Path $entry.Path -Name $entry.AltName -IgnoreMissing -Module "Z3_Registry"
-Remove-UltixRegItem -Path $entry.Path -Name "DisableWidgetsOnLockScreen" -IgnoreMissing -Module "Z3_Registry"
-$altSynced = $true
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to revert $($entry.AltName) policy: $($_.Exception.Message)"
-}
-}
-}
-if ($entry.Name -eq "DirectXUserGlobalSettings" -and $Op -eq 'Apply') {
-$existingDx = (Get-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -ErrorAction SilentlyContinue).$($entry.Name)
-if ([string]::IsNullOrWhiteSpace($existingDx)) {
-$newDx = "SwapEffectUpgradeEnable=1;"
-} elseif ($existingDx -match "SwapEffectUpgradeEnable=\d+") {
-$newDx = $existingDx -replace "SwapEffectUpgradeEnable=\d+", "SwapEffectUpgradeEnable=1"
-} else {
-$sep   = if ($existingDx.EndsWith(";")) { "" } else { ";" }
-$newDx = "$existingDx${sep}SwapEffectUpgradeEnable=1;"
-}
-Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $newDx -Type String -Module "Z3_Registry"
-} elseif ($entry.ContainsKey("AltName") -and $ucpdActiveInKernel) {
-$ucpdState = @{ Intercepted = $false }
-[void](Invoke-UltixStep -Command "Set-ItemProperty -LiteralPath '$($entry.Path)' -Name '$($entry.Name)' -Value $targetValue -Type $($entry.Type) -Force" -Action {
-try {
-if (-not (Test-Path -LiteralPath $entry.Path)) {
-New-Item -Path $entry.Path -Force -ErrorAction Stop | Out-Null
-}
-Set-ItemProperty -LiteralPath $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type -Force -ErrorAction Stop | Out-Null
-"$($entry.Name) = $targetValue ($($entry.Type))"
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-if (-not $altSynced) { throw }
-$ucpdState.Intercepted = $true
-"Intercepted by active UCPD.sys filter (bypassed via $($entry.AltName); reboot required)"
-}
-} -Module "Z3_Registry")
-if ($ucpdState.Intercepted) {
-Set-UltixRebootRequired -Reason "UCPD Filter"
-if ($Op -eq 'Apply') {
-& $logLine "    [+] Bypassed active UCPD.sys filter via $($entry.AltName)=$($entry.AltExpected) (Reboot required to unload UCPD.sys)."
-} else {
-& $logLine "    [+] Reverted $($entry.AltName) policy; reboot required to unload active UCPD.sys filter and restore $($entry.Name)."
-}
-} else {
-& $markRebootIfNeeded $entry
-}
-} else {
-& $invokeWithAclEscalation $entry.Path {
-Set-UltixRegValue -Path $entry.Path -Name $entry.Name -Value $targetValue -Type $entry.Type -Module "Z3_Registry"
-}
-& $markRebootIfNeeded $entry
-}
-} catch {
-if ($entry.ContainsKey("AltName") -and $altSynced) {
-try {
-[void](& $disarmUcpdDriver)
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to disarm UCPD service/task: $($_.Exception.Message)"
-}
-Set-UltixRebootRequired -Reason "UCPD Filter"
-if ($Op -eq 'Apply') {
-& $logLine "    [+] Bypassed UCPD.sys filter via $($entry.AltName)=$($entry.AltExpected) & disarmed UCPD driver (Reboot required)."
-} else {
-& $logLine "    [+] Reverted $($entry.AltName) policy & disarmed UCPD filter (Reboot unlocks $($entry.Name))."
-}
-} else {
-$errorCount++
-& $logLine "    [ERROR] Failed to modify key ($entryLabel): $($_.Exception.Message)"
-}
-}
-}
-}
-if ($touchedMouse) {
-try {
-$mProps = Get-ItemProperty -LiteralPath "HKCU:\Control Panel\Mouse" -Name "MouseThreshold1", "MouseThreshold2", "MouseSpeed" -ErrorAction SilentlyContinue
-$t1 = if ($null -ne $mProps -and $mProps.MouseThreshold1 -match '^\d+$') { [int]$mProps.MouseThreshold1 } else { 0 }
-$t2 = if ($null -ne $mProps -and $mProps.MouseThreshold2 -match '^\d+$') { [int]$mProps.MouseThreshold2 } else { 0 }
-$sp = if ($null -ne $mProps -and $mProps.MouseSpeed -match '^\d+$')      { [int]$mProps.MouseSpeed }      else { 0 }
-[void](Invoke-UltixStep -Command "[WinUltix.NativeMethods]::ApplyLiveMouseParams($t1, $t2, $sp)" -Action {
-if (-not [WinUltix.NativeMethods]::ApplyLiveMouseParams($t1, $t2, $sp)) {
-throw "user32!SystemParametersInfoW(SPI_SETMOUSE) returned false"
-}
-"Live-reloaded win32kfull.sys pointer curve ($t1/$t2/$sp)"
-} -Module "Z3_Registry")
-& $logLine "    [OK] Live-reloaded win32kfull.sys pointer acceleration table (SPI_SETMOUSE: $t1/$t2/$sp)."
-} catch {
-$errorCount++
-& $logLine "    [!] Live SPI_SETMOUSE reload failed (changes will apply on next logon): $($_.Exception.Message)"
-}
-}
-return [PSCustomObject]@{
-UltixRegResult = $true
-ErrorCount     = $errorCount
-ProcessedCount = $current
-Operation      = $Op
-}
-} -OnComplete ({
-param($taskOut)
-Update-Progress 0
-$resObj   = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixRegResult").Count -gt 0 }) | Select-Object -Last 1
-$errCount = if ($null -ne $resObj) { [int]$resObj.ErrorCount } else { 0 }
-if ($errCount -gt 0) {
-Write-GUI " -> [!] $CategoryName registry modifications finished with $errCount error(s) ($Operation)."
-} else {
-Write-GUI " -> $CategoryName registry modifications completed ($Operation)."
-}
-if ($doShellRefresh) {
-Update-ShellEnvironment -ModifiedItems $SelectedItems -Module "Z3_Registry"
-}
-if ($null -eq $UltixSync) {
-Write-GUI ""
-}
-}.GetNewClosure())
 }
 function Get-StartMenuState {
 if ($null -ne $UltixSync) { $UltixSync.Progress = 25 }
@@ -10719,26 +10685,11 @@ if ($Operation -eq 'Revert') {
 Write-GUI " -> Restoring original Start Menu layout from backup (start2_backup.bin)..."
 Update-Progress 15
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
-$logLine = {
-param([string]$Msg)
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-}
-$ensureExplorerRunning = {
-$expProcs    = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-$hasExplorer = ($expProcs.Count -gt 0)
-foreach ($ep in $expProcs) {
-if ($null -ne $ep) { $ep.Dispose() }
-}
-if (-not $hasExplorer) {
-[void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
-Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-} -SuccessOutput "Explorer shell restarted" -Module "Z3_Registry")
-}
-}
+$shellState = @{ ExplorerKilled = $false; ExplorerRestarted = $false }
 $pkgDir = Get-ChildItem -Path "$env:LOCALAPPDATA\Packages" -Filter "Microsoft.Windows.StartMenuExperienceHost_*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $pkgDir) {
-& $logLine "    [ERROR] StartMenuExperienceHost package directory not found. Aborting revert."
-return [PSCustomObject]@{ UltixStartMenuResult = $true; ErrorCount = 1; Operation = "Revert" }
+Write-GUI "    [ERROR] StartMenuExperienceHost package directory not found. Aborting revert."
+return [PSCustomObject]@{ UltixStartMenuResult = $true; ErrorCount = 1; ExplorerRestarted = $false; Operation = "Revert" }
 }
 $startStatePath = Join-Path -Path $pkgDir.FullName -ChildPath "LocalState"
 $origBin        = Join-Path $startStatePath "start2.bin"
@@ -10746,15 +10697,17 @@ $bakBin         = "$env:LOCALAPPDATA\WinUltix\start2_backup.bin"
 $errorCount     = 0
 try {
 if ($null -ne $UltixSync) { $UltixSync.Progress = 40 }
-[void](Stop-UltixProcess -Name @("StartMenuExperienceHost", "ShellExperienceHost", "explorer") -Module "Z3_Registry")
+[void](Stop-UltixProcess -Name @("StartMenuExperienceHost", "ShellExperienceHost") -Module "Z3_Registry")
+$expKill = Stop-UltixProcess -Name @("explorer") -Module "Z3_Registry" -PassThru
+if ($expKill.Killed -gt 0 -or $expKill.Exited -gt 0) { $shellState.ExplorerKilled = $true }
 Start-Sleep -Milliseconds 350
 if (Test-Path -LiteralPath $bakBin) {
 [void](Invoke-UltixStep -Command "Copy-Item -LiteralPath '$bakBin' -Destination '$origBin' -Force" -Action {
 Copy-Item -LiteralPath $bakBin -Destination $origBin -Force -ErrorAction Stop
 } -SuccessOutput "Restored original start2.bin database" -Module "Z3_Registry")
-& $logLine "    [OK] Restored original start2.bin from $bakBin."
+Write-GUI "    [OK] Restored original start2.bin from $bakBin."
 } else {
-& $logLine "    [*] No start2_backup.bin found in %LOCALAPPDATA%\WinUltix; reverting registry view flags only."
+Write-GUI "    [*] No start2_backup.bin found in %LOCALAPPDATA%\WinUltix; reverting registry view flags only."
 }
 Remove-UltixRegItem -Path "HKCU:\Software\WinUltix" -Name "StartMenuClearedSize" -IgnoreMissing -Module "Z3_Registry"
 Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start" -Name "AllAppsViewMode" -Value 0 -Type DWord -Module "Z3_Registry"
@@ -10774,13 +10727,12 @@ Remove-Item -LiteralPath $defaultJsonPath -Force -ErrorAction Stop
 }
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Start Menu revert failed: $($_.Exception.Message)"
+Write-GUI "    [ERROR] Start Menu revert failed: $($_.Exception.Message)"
 } finally {
-try {
-& $ensureExplorerRunning
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to restart explorer.exe: $($_.Exception.Message)"
+Restart-UltixExplorerSafe -Module "Z3_Registry"
+if ($shellState.ExplorerKilled) {
+$shellState.ExplorerRestarted = $true
+if ($null -ne $UltixSync) { $UltixSync.ExplorerRestarted = $true }
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
 }
@@ -10788,16 +10740,20 @@ return [PSCustomObject]@{
 UltixStartMenuResult = $true
 ErrorCount           = $errorCount
 Operation            = "Revert"
+ExplorerRestarted    = $shellState.ExplorerRestarted
 }
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$res      = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixStartMenuResult").Count -gt 0 }) | Select-Object -Last 1
+$res      = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixStartMenuResult"
 $errCount = if ($null -ne $res) { [int]$res.ErrorCount } else { 0 }
 if ($errCount -gt 0) {
-Write-GUI " -> [!] Start Menu revert finished with $errCount error(s).`n"
+Write-GUI " -> [!] Start Menu revert finished with $errCount error(s)."
 } else {
-Write-GUI " -> Start Menu layout and view settings restored.`n"
+Write-GUI " -> Start Menu layout and view settings restored."
+}
+if ($null -eq $UltixSync) {
+Write-GUI ""
 }
 }.GetNewClosure())
 return
@@ -10805,30 +10761,11 @@ return
 Write-GUI " -> Initializing deterministic Start Menu reset (3-Icon + Classic List + No Recent Files)..."
 Update-Progress 5
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
-$logLine = {
-param([string]$Msg)
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-}
-$ensureExplorerRunning = {
-param([int]$PostStartDelayMs = 0)
-$expProcs    = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-$hasExplorer = ($expProcs.Count -gt 0)
-foreach ($ep in $expProcs) {
-if ($null -ne $ep) { $ep.Dispose() }
-}
-if (-not $hasExplorer) {
-[void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
-Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-} -SuccessOutput "Explorer shell started" -Module "Z3_Registry")
-if ($PostStartDelayMs -gt 0) {
-Start-Sleep -Milliseconds $PostStartDelayMs
-}
-}
-}
+$shellState = @{ ExplorerKilled = $false; ExplorerRestarted = $false }
 $pkgDir = Get-ChildItem -Path "$env:LOCALAPPDATA\Packages" -Filter "Microsoft.Windows.StartMenuExperienceHost_*" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $pkgDir) {
-& $logLine "    [ERROR] StartMenuExperienceHost package directory not found. Aborting."
-return [PSCustomObject]@{ UltixStartMenuResult = $true; ErrorCount = 1; Operation = "Apply" }
+Write-GUI "    [ERROR] StartMenuExperienceHost package directory not found. Aborting."
+return [PSCustomObject]@{ UltixStartMenuResult = $true; ErrorCount = 1; ExplorerRestarted = $false; Operation = "Apply" }
 }
 $startStatePath   = Join-Path -Path $pkgDir.FullName -ChildPath "LocalState"
 $provGuid         = "B5292708-1619-419B-9923-E5D9F3925E71"
@@ -10842,7 +10779,7 @@ $hadEnrollmentBefore = $true
 $errorCount          = 0
 try {
 if ($null -ne $UltixSync) { $UltixSync.Progress = 15 }
-& $logLine " -> [1/7] Disabling ContentDeliveryManager, Recent Files & forcing Classic Alphabetical List..."
+Write-GUI " -> [1/7] Disabling ContentDeliveryManager, Recent Files & forcing Classic Alphabetical List..."
 $cdmPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
 if (Test-Path -LiteralPath $cdmPath) {
 foreach ($cdmName in @("OemPreInstalledAppsEnabled", "PreInstalledAppsEnabled", "PreInstalledAppsEverEnabled", "SilentInstalledAppsEnabled", "ContentDeliveryAllowed", "SubscribedContentEnabled")) {
@@ -10863,15 +10800,36 @@ Set-UltixRegValue -Path $expPolPath -Name "HideRecommendedSection" -Value 1 -Typ
 Set-UltixRegValue -Path $expPolPath -Name "NoRecentDocsHistory" -Value 1 -Type DWord -Module "Z3_Registry"
 $recentDir = "$env:APPDATA\Microsoft\Windows\Recent"
 if (Test-Path -LiteralPath $recentDir) {
+try {
 [void](Invoke-UltixStep -Command "Remove-Item -Path '$recentDir\*','$recentDir\AutomaticDestinations\*' -Force" -Action {
-Get-ChildItem -LiteralPath $recentDir -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
-if (Test-Path -LiteralPath "$recentDir\AutomaticDestinations") {
-Get-ChildItem -LiteralPath "$recentDir\AutomaticDestinations" -File -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+$deletedCount = 0
+$lockedCount  = 0
+$firstErr     = ""
+foreach ($dirPath in @($recentDir, (Join-Path -Path $recentDir -ChildPath "AutomaticDestinations"))) {
+if (-not (Test-Path -LiteralPath $dirPath)) { continue }
+foreach ($fileItem in @(Get-ChildItem -LiteralPath $dirPath -File -Force -ErrorAction SilentlyContinue)) {
+try {
+Remove-Item -LiteralPath $fileItem.FullName -Force -ErrorAction Stop
+$deletedCount++
+} catch {
+$lockedCount++
+if ([string]::IsNullOrEmpty($firstErr)) {
+$firstErr = "$($fileItem.Name): $($_.Exception.Message)"
 }
-} -SuccessOutput "Cleared Recent items & JumpList destinations" -Module "Z3_Registry")
+}
+}
+}
+if ($lockedCount -gt 0) {
+throw "Cleared $deletedCount file(s); $lockedCount locked/failed ($firstErr)"
+}
+"Cleared $deletedCount Recent/JumpList file(s)"
+} -Module "Z3_Registry")
+} catch {
+Write-GUI "    [!] Recent/JumpList cleanup incomplete: $($_.Exception.Message)"
+}
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 30 }
-& $logLine " -> [2/7] Injecting temporary MDM PolicyManager provider context..."
+Write-GUI " -> [2/7] Injecting temporary MDM PolicyManager provider context..."
 $hadEnrollmentBefore = (Test-Path -LiteralPath $enrollmentPath)
 [void](Invoke-UltixStep -Command "New-Item -Path '$enrollmentPath','$providerPath' -Force" -Action {
 if (-not (Test-Path -LiteralPath $enrollmentPath)) {
@@ -10892,19 +10850,45 @@ Set-UltixRegValue -Path $policyDevicePath -Name "ConfigureStartPins" -Value $cle
 Set-UltixRegValue -Path $policyDevicePath -Name "ConfigureStartPins_ProviderSet" -Value 1 -Type DWord -Module "Z3_Registry"
 Set-UltixRegValue -Path $policyDevicePath -Name "ConfigureStartPins_WinningProvider" -Value $provGuid -Type String -Module "Z3_Registry"
 if ($null -ne $UltixSync) { $UltixSync.Progress = 45 }
-& $logLine " -> [3/7] Purging CloudStore tile grid and enforcing AllAppsViewMode=2 (List View)..."
+Write-GUI " -> [3/7] Purging CloudStore tile grid and enforcing AllAppsViewMode=2 (List View)..."
 $cloudStoreRoot = "HKCU:\Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current"
 if (Test-Path -LiteralPath $cloudStoreRoot) {
+try {
 [void](Invoke-UltixStep -Command "Get-ChildItem '$cloudStoreRoot' | Where-Object { `$_.PSChildName -match 'start\.tilegrid|unifiedtile|start\.allapps|start\.properties' } | Remove-Item -Recurse -Force" -Action {
-foreach ($csKey in @(Get-ChildItem -LiteralPath $cloudStoreRoot -ErrorAction SilentlyContinue)) {
-$csPath  = $csKey.PSPath
-$csChild = $csKey.PSChildName
-if ($csKey -is [System.IDisposable]) { $csKey.Dispose() }
+$relCsPath   = $cloudStoreRoot -replace '^HKCU:\\', ''
+$csParent    = $null
+$csSubNames  = @()
+try {
+$csParent = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($relCsPath, $false)
+if ($null -ne $csParent) { $csSubNames = @($csParent.GetSubKeyNames()) }
+} finally {
+if ($null -ne $csParent) { $csParent.Dispose() }
+}
+$deletedKeys = 0
+$failedKeys  = 0
+$firstErr    = ""
+foreach ($csChild in $csSubNames) {
 if ($csChild -match "start\.tilegrid|unifiedtile|start\.allapps|start\.properties") {
-Remove-Item -LiteralPath $csPath -Recurse -Force -ErrorAction SilentlyContinue
+$csPath = Join-Path -Path $cloudStoreRoot -ChildPath $csChild
+try {
+Remove-Item -LiteralPath $csPath -Recurse -Force -ErrorAction Stop
+$deletedKeys++
+} catch {
+$failedKeys++
+if ([string]::IsNullOrEmpty($firstErr)) {
+$firstErr = "$($csChild): $($_.Exception.Message)"
 }
 }
-} -SuccessOutput "Purged CloudStore Start tile grid caches" -Module "Z3_Registry")
+}
+}
+if ($failedKeys -gt 0) {
+throw "Purged $deletedKeys CloudStore key(s); $failedKeys locked/failed ($firstErr)"
+}
+"Purged $deletedKeys CloudStore Start cache key(s)"
+} -Module "Z3_Registry")
+} catch {
+Write-GUI "    [!] CloudStore cache purge incomplete: $($_.Exception.Message)"
+}
 }
 $startRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Start"
 Remove-UltixRegItem -Path $startRegPath -IgnoreMissing -Module "Z3_Registry"
@@ -10923,16 +10907,19 @@ if (-not (Test-Path -LiteralPath $bakDir)) { New-Item -Path $bakDir -ItemType Di
 Copy-Item -LiteralPath $origBin -Destination $bakBin -Force -ErrorAction Stop
 } -SuccessOutput "Backed up original start2.bin" -Module "Z3_Registry")
 } catch {
-& $logLine "    [!] Failed to archive original start2_backup.bin: $($_.Exception.Message)"
+Write-GUI "    [!] Failed to archive original start2_backup.bin: $($_.Exception.Message)"
 }
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 60 }
-& $logLine " -> [4/7] Recycling Explorer & wiping locked start2.bin database..."
-[void](Stop-UltixProcess -Name @("StartMenuExperienceHost", "ShellExperienceHost", "explorer") -Module "Z3_Registry")
+Write-GUI " -> [4/7] Recycling Explorer & wiping locked start2.bin database..."
+[void](Stop-UltixProcess -Name @("StartMenuExperienceHost", "ShellExperienceHost") -Module "Z3_Registry")
+$expKill = Stop-UltixProcess -Name @("explorer") -Module "Z3_Registry" -PassThru
+if ($expKill.Killed -gt 0 -or $expKill.Exited -gt 0) { $shellState.ExplorerKilled = $true }
 Start-Sleep -Milliseconds 300
+[void](Stop-UltixProcess -Name @("StartMenuExperienceHost") -Module "Z3_Registry")
 [void](Invoke-UltixStep -Command "Remove-Item -Path '$startStatePath\start*.bin*' -Force" -Action {
+$evacuatedCount = 0
 for ($attempt = 1; $attempt -le 6; $attempt++) {
-[void](Stop-UltixProcess -Name @("StartMenuExperienceHost"))
 Get-ChildItem -Path $startStatePath -Filter "start*.bin*" -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
 $binFull = $_.FullName
 try {
@@ -10940,7 +10927,11 @@ $_.Attributes = 'Normal'
 Remove-Item -LiteralPath $binFull -Force -ErrorAction Stop
 } catch {
 $trashBin = Join-Path -Path $env:TEMP -ChildPath "WinUltix_StartBin_$([guid]::NewGuid().ToString('N')).tmp"
-Move-Item -LiteralPath $binFull -Destination $trashBin -Force -ErrorAction SilentlyContinue
+try {
+Move-Item -LiteralPath $binFull -Destination $trashBin -Force -ErrorAction Stop
+$evacuatedCount++
+} catch {
+}
 }
 }
 if (-not (Test-Path -LiteralPath (Join-Path $startStatePath "start2.bin"))) { break }
@@ -10949,11 +10940,38 @@ Start-Sleep -Milliseconds 60
 if (Test-Path -LiteralPath (Join-Path $startStatePath "start2.bin")) {
 throw "Unable to remove locked start2.bin after 6 attempts"
 }
+if ($evacuatedCount -gt 0) {
+"Wiped start2.bin database (evacuated $evacuatedCount locked file(s) to %TEMP%)"
+} else {
 "Wiped locked start2.bin database"
+}
 } -Module "Z3_Registry")
-& $ensureExplorerRunning 800
+$evacTempFiles = @(Get-ChildItem -LiteralPath $env:TEMP -Filter "WinUltix_StartBin_*.tmp" -File -Force -ErrorAction SilentlyContinue)
+if ($evacTempFiles.Count -gt 0) {
+$tmpDeleted = 0
+$tmpLocked  = 0
+foreach ($tmpFile in $evacTempFiles) {
+try {
+Remove-Item -LiteralPath $tmpFile.FullName -Force -ErrorAction Stop
+$tmpDeleted++
+} catch {
+$tmpLocked++
+}
+}
+if ($tmpLocked -gt 0) {
+Write-GUI "    [!] Temp start*.bin cleanup in %TEMP%: removed $tmpDeleted, $tmpLocked still locked (will clear on next run)."
+} elseif ($tmpDeleted -gt 0) {
+Write-GUI "    [OK] Cleaned $tmpDeleted temporary evacuated start*.bin file(s) from %TEMP%."
+}
+}
+Restart-UltixExplorerSafe -Module "Z3_Registry"
+if ($shellState.ExplorerKilled) {
+$shellState.ExplorerRestarted = $true
+if ($null -ne $UltixSync) { $UltixSync.ExplorerRestarted = $true }
+}
+Start-Sleep -Milliseconds 800
 if ($null -ne $UltixSync) { $UltixSync.Progress = 75 }
-& $logLine " -> [5/7] Invoking COM IApplicationActivationManager to compile clean start2.bin..."
+Write-GUI " -> [5/7] Invoking COM IApplicationActivationManager to compile clean start2.bin..."
 try {
 [void](Invoke-UltixStep -Command "(New-Object WinUltix.AppActivator).ActivateApplication('Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy!App', `$null, 0, [ref]`$activatedPid)" -Action {
 $appActivator = $null
@@ -10969,7 +10987,7 @@ if ($null -ne $appActivator -and [System.Runtime.InteropServices.Marshal]::IsCom
 }
 } -Module "Z3_Registry")
 } catch {
-& $logLine "    [!] COM AppActivator failed (StartMenuExperienceHost activation): $($_.Exception.Message)"
+Write-GUI "    [!] COM AppActivator failed (StartMenuExperienceHost activation): $($_.Exception.Message)"
 }
 $compiledBinPath = Join-Path $startStatePath "start2.bin"
 $elapsed = 0
@@ -10991,18 +11009,18 @@ if ($null -ne $finalBinInfo) { $newBinSize = [int]$finalBinInfo.Length }
 }
 if ($newBinSize -gt 1024) {
 Set-UltixRegValue -Path "HKCU:\Software\WinUltix" -Name "StartMenuClearedSize" -Value $newBinSize -Type DWord -Module "Z3_Registry"
-& $logLine "    [OK] Native start2.bin compiled ($newBinSize B - 3-Icon + Classic Alphabetical List + No Recent Files)."
+Write-GUI "    [OK] Native start2.bin compiled ($newBinSize B - 3-Icon + Classic Alphabetical List + No Recent Files)."
 } else {
 $errorCount++
 $sizeDiag = if (Test-Path -LiteralPath $compiledBinPath) { "$newBinSize B (expected > 1024 B)" } else { "file not generated within 4500 ms" }
-& $logLine "    [ERROR] Native start2.bin compilation validation failed: $sizeDiag."
+Write-GUI "    [ERROR] Native start2.bin compilation validation failed: $sizeDiag."
 }
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Start Menu native compilation failed: $($_.Exception.Message)"
+Write-GUI "    [ERROR] Start Menu native compilation failed: $($_.Exception.Message)"
 } finally {
 if ($null -ne $UltixSync) { $UltixSync.Progress = 90 }
-& $logLine " -> [6/7] Stripping temporary MDM PolicyManager locks..."
+Write-GUI " -> [6/7] Stripping temporary MDM PolicyManager locks..."
 foreach ($polPath in @($policyDevicePath, $policyLegacyPath, $policyUserPath, "HKCU:\Software\Microsoft\PolicyManager\current\user\Start")) {
 if (Test-Path -LiteralPath $polPath) {
 foreach ($polProp in @("ConfigureStartPins", "ConfigureStartPins_ProviderSet", "ConfigureStartPins_WinningProvider")) {
@@ -11010,7 +11028,7 @@ try {
 Remove-UltixRegItem -Path $polPath -Name $polProp -IgnoreMissing -Module "Z3_Registry"
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Failed to remove MDM lock ($polPath\$polProp): $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to remove MDM lock ($polPath\$polProp): $($_.Exception.Message)"
 }
 }
 }
@@ -11021,7 +11039,7 @@ try {
 Remove-UltixRegItem -Path $providerRootKey -IgnoreMissing -Module "Z3_Registry"
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Failed to remove MDM provider key ($providerRootKey): $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to remove MDM provider key ($providerRootKey): $($_.Exception.Message)"
 }
 }
 if (-not $hadEnrollmentBefore -and (Test-Path -LiteralPath $enrollmentPath)) {
@@ -11029,23 +11047,22 @@ try {
 Remove-UltixRegItem -Path $enrollmentPath -IgnoreMissing -Module "Z3_Registry"
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Failed to remove temporary MDM enrollment key ($enrollmentPath): $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to remove temporary MDM enrollment key ($enrollmentPath): $($_.Exception.Message)"
 }
 }
 try {
 [void](Stop-UltixProcess -Name @("StartMenuExperienceHost") -Module "Z3_Registry")
 } catch {
-& $logLine "    [!] Failed to recycle StartMenuExperienceHost: $($_.Exception.Message)"
+Write-GUI "    [!] Failed to recycle StartMenuExperienceHost: $($_.Exception.Message)"
 }
-try {
-& $ensureExplorerRunning 0
-} catch {
-$errorCount++
-& $logLine "    [ERROR] Failed to restart explorer.exe: $($_.Exception.Message)"
+Restart-UltixExplorerSafe -Module "Z3_Registry"
+if ($shellState.ExplorerKilled) {
+$shellState.ExplorerRestarted = $true
+if ($null -ne $UltixSync) { $UltixSync.ExplorerRestarted = $true }
 }
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 95 }
-& $logLine " -> [7/7] Provisioning Default User profile LayoutModification.json..."
+Write-GUI " -> [7/7] Provisioning Default User profile LayoutModification.json..."
 $defaultShellPath = "$env:SystemDrive\Users\Default\AppData\Local\Microsoft\Windows\Shell"
 $defaultJsonPath  = Join-Path -Path $defaultShellPath -ChildPath "LayoutModification.json"
 try {
@@ -11067,21 +11084,22 @@ Remove-Item -LiteralPath $defBin.FullName -Force -ErrorAction Stop
 }
 "Provisioned Default User LayoutModification.json"
 } -Module "Z3_Registry")
-& $logLine "    [OK] Default User LayoutModification.json provisioned."
+Write-GUI "    [OK] Default User LayoutModification.json provisioned."
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Default User LayoutModification.json provisioning failed: $($_.Exception.Message)"
+Write-GUI "    [ERROR] Default User LayoutModification.json provisioning failed: $($_.Exception.Message)"
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
 return [PSCustomObject]@{
 UltixStartMenuResult = $true
 ErrorCount           = $errorCount
 Operation            = "Apply"
+ExplorerRestarted    = $shellState.ExplorerRestarted
 }
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$res      = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixStartMenuResult").Count -gt 0 }) | Select-Object -Last 1
+$res      = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixStartMenuResult"
 $errCount = if ($null -ne $res) { [int]$res.ErrorCount } else { 0 }
 if ($errCount -gt 0) {
 Write-GUI " -> [!] Start Menu reset finished with $errCount error(s)."
@@ -11160,10 +11178,6 @@ $total      = $Items.Count
 $current    = 0
 $errorCount = 0
 $verb       = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
-$logLine = {
-param([string]$Msg)
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-}
 foreach ($item in $Items) {
 $current++
 if ($null -ne $UltixSync) {
@@ -11180,7 +11194,7 @@ $hiberArg = if ($Op -eq 'Apply') { "off" } else { "on" }
 $ecHiber  = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/hibernate", $hiberArg) -Module "Z3_Registry"
 if ($ecHiber -ne 0) {
 $errorCount++
-& $logLine "    [ERROR] powercfg /hibernate $hiberArg failed (ExitCode: $ecHiber)."
+Write-GUI "    [ERROR] powercfg /hibernate $hiberArg failed (ExitCode: $ecHiber)."
 }
 } elseif ($d.Type -eq "PowerCfg") {
 $acVal = if ($Op -eq 'Apply') { $d.OptAC } else { $d.DefAC }
@@ -11189,7 +11203,7 @@ $ecAc  = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex
 $ecDc  = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$dcVal") -Module "Z3_Registry"
 if ($ecAc -ne 0 -or $ecDc -ne 0) {
 $errorCount++
-& $logLine "    [ERROR] powercfg update failed for $($item.UIDisplayName) (AC ExitCode: $ecAc, DC ExitCode: $ecDc; GUID may be unsupported on S0/firmware)."
+Write-GUI "    [ERROR] powercfg update failed for $($item.UIDisplayName) (AC ExitCode: $ecAc, DC ExitCode: $ecDc; GUID may be unsupported on S0/firmware)."
 }
 } elseif ($d.Type -eq "CABC") {
 $gfxKey      = "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers"
@@ -11200,7 +11214,7 @@ $ecAc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex"
 $ecDc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.OptDC)") -Module "Z3_Registry"
 if ($ecAc -ne 0 -or $ecDc -ne 0) {
 $errorCount++
-& $logLine "    [ERROR] powercfg CABC update failed (AC ExitCode: $ecAc, DC ExitCode: $ecDc)."
+Write-GUI "    [ERROR] powercfg CABC update failed (AC ExitCode: $ecAc, DC ExitCode: $ecDc)."
 }
 }
 Set-UltixRegValue -Path $gfxKey -Name "DisableCABC" -Value 1 -Type DWord -Module "Z3_Registry"
@@ -11210,7 +11224,7 @@ $ecAc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setacvalueindex"
 $ecDc = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setdcvalueindex", "SCHEME_CURRENT", $d.Sub, $d.Guid, "$($d.DefDC)") -Module "Z3_Registry"
 if ($ecAc -ne 0 -or $ecDc -ne 0) {
 $errorCount++
-& $logLine "    [ERROR] powercfg CABC revert failed (AC ExitCode: $ecAc, DC ExitCode: $ecDc)."
+Write-GUI "    [ERROR] powercfg CABC revert failed (AC ExitCode: $ecAc, DC ExitCode: $ecDc)."
 }
 }
 Remove-UltixRegItem -Path $gfxKey -Name "DisableCABC" -IgnoreMissing -Module "Z3_Registry"
@@ -11218,18 +11232,18 @@ Remove-UltixRegItem -Path $gfxKey -Name "DisableCABC" -IgnoreMissing -Module "Z3
 }
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Failed on $($item.UIDisplayName): $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed on $($item.UIDisplayName): $($_.Exception.Message)"
 }
 }
 try {
 $ecActive = Invoke-UltixExe -FilePath "powercfg.exe" -Arguments @("/setactive", "SCHEME_CURRENT") -Module "Z3_Registry"
 if ($ecActive -ne 0) {
 $errorCount++
-& $logLine "    [ERROR] powercfg /setactive SCHEME_CURRENT failed (ExitCode: $ecActive)."
+Write-GUI "    [ERROR] powercfg /setactive SCHEME_CURRENT failed (ExitCode: $ecActive)."
 }
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Failed to activate power scheme (SCHEME_CURRENT): $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to activate power scheme (SCHEME_CURRENT): $($_.Exception.Message)"
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
 return [PSCustomObject]@{
@@ -11240,12 +11254,15 @@ Operation        = $Op
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$resObj   = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixPowerResult").Count -gt 0 }) | Select-Object -Last 1
+$resObj   = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixPowerResult"
 $errCount = if ($null -ne $resObj) { [int]$resObj.ErrorCount } else { 0 }
 if ($errCount -gt 0) {
-Write-GUI " -> [!] Power & Display subsystem configuration finished with $errCount error(s) ($Operation).`n"
+Write-GUI " -> [!] Power & Display subsystem configuration finished with $errCount error(s) ($Operation)."
 } else {
-Write-GUI " -> Power & Display subsystem configuration completed ($Operation).`n"
+Write-GUI " -> Power & Display subsystem configuration completed ($Operation)."
+}
+if ($null -eq $UltixSync) {
+Write-GUI ""
 }
 }.GetNewClosure())
 }
@@ -11417,7 +11434,9 @@ if (-not $adminWritable) { return $false }
 $treeKey.Dispose()
 }
 }
-} catch { }
+} catch {
+return $false
+}
 return $true
 }
 function Get-TelemetryTasksState {
@@ -11593,7 +11612,7 @@ $okCount++
 } catch {
 $failCount++
 if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Failed on ${fullTaskId}: $($_.Exception.Message)")
+$UltixSync.Logs.Enqueue("    [ERROR] Failed on ${fullTaskId}: $($_.Exception.Message)")
 }
 }
 }
@@ -11609,7 +11628,7 @@ $UltixSync.Logs.Enqueue("    [!] Updated $okCount task(s), failed $failCount tas
 } elseif ($failCount -gt 0) {
 $UltixSync.Logs.Enqueue("    [!] Failed $failCount task(s) in $($taskRule.TaskPath)$tiNote")
 } elseif ($tiSkippedCount -gt 0) {
-$UltixSync.Logs.Enqueue("    [*] Skipped $tiSkippedCount OS-protected task(s) in $($taskRule.TaskPath)")
+$UltixSync.Logs.Enqueue("    [SKIPPED] $tiSkippedCount OS-protected task(s) in $($taskRule.TaskPath)")
 }
 }
 }
@@ -11622,18 +11641,105 @@ TiSkip  = $totalTiSkip
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixApplyTasksSummary").Count -gt 0 }) | Select-Object -Last 1
+$trail = if ($null -eq $UltixSync) { "`n" } else { "" }
+$sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixApplyTasksSummary"
 if ($null -ne $sum) {
 $skipPart = if ($sum.TiSkip -gt 0) { ", $($sum.TiSkip) TI-skipped" } else { "" }
 if ($sum.Failed -gt 0) {
-Write-GUI " -> [!] Telemetry tasks lockdown finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart.`n"
+Write-GUI " -> [!] Telemetry tasks lockdown finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart.$trail"
+} elseif ($sum.Ok -eq 0 -and $sum.TiSkip -gt 0) {
+Write-GUI " -> [SKIPPED] Telemetry tasks lockdown finished ($Operation): 0 updated$skipPart.$trail"
 } else {
-Write-GUI " -> [OK] Telemetry tasks lockdown completed ($Operation): $($sum.Ok) updated$skipPart.`n"
+Write-GUI " -> [OK] Telemetry tasks lockdown completed ($Operation): $($sum.Ok) updated$skipPart.$trail"
 }
 } else {
-Write-GUI " -> Telemetry tasks lockdown completed ($Operation).`n"
+Write-GUI " -> Telemetry tasks lockdown completed ($Operation).$trail"
 }
 }.GetNewClosure())
+}
+function Set-UltixServiceStartConfig {
+param(
+[Parameter(Mandatory=$true)][string]$ServiceName,
+[Parameter(Mandatory=$true)][int]$TargetStart,
+[switch]$StartService,
+[switch]$StopService,
+[switch]$ClearDelayedAutostart,
+[string]$Module = "Z4_Services"
+)
+$baseSvcName = if ($ServiceName -match '^(.+)_[0-9a-fA-F]{2,}$') { $matches[1] } else { $ServiceName }
+$baseRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$baseSvcName"
+$hasBaseKey  = Test-Path -LiteralPath $baseRegPath
+$svcType     = if ($hasBaseKey) {
+(Get-ItemProperty -LiteralPath $baseRegPath -Name "Type" -ErrorAction SilentlyContinue).Type
+} else {
+$null
+}
+$isPerUserTemplate = ($null -ne $svcType -and (([int]$svcType -band 0x40) -ne 0))
+$isTemplateTarget  = ($isPerUserTemplate -and $baseSvcName -eq $ServiceName)
+$isPplService      = ($baseSvcName -match '^(?i)(WaaSMedicSvc|DoSvc)$')
+$hadSubError       = $false
+$stopped           = $true
+$rebootFlagged     = $false
+if ($isPerUserTemplate -and $TargetStart -ne 4 -and $hasBaseKey) {
+try {
+Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value 3 -Type DWord -Module $Module
+} catch {
+$hadSubError = $true
+Write-GUI "    [ERROR] Failed to restore UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)"
+}
+}
+if ($baseSvcName -ne $ServiceName -and $hasBaseKey) {
+Set-ProtectedServiceStart -ServiceName $baseSvcName -StartValue $TargetStart -Module $Module
+}
+$shouldStartTarget = ($StartService.IsPresent -and $TargetStart -ne 4 -and -not $isTemplateTarget)
+Set-ProtectedServiceStart -ServiceName $ServiceName -StartValue $TargetStart -StartService:$shouldStartTarget -Module $Module
+if ($isPerUserTemplate -and $TargetStart -eq 4 -and $hasBaseKey) {
+try {
+Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value 0 -Type DWord -Module $Module
+} catch {
+$hadSubError = $true
+Write-GUI "    [ERROR] Failed to clear UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)"
+}
+}
+if ($ClearDelayedAutostart.IsPresent -and $TargetStart -in @(3, 4) -and $hasBaseKey) {
+try {
+Remove-UltixRegItem -Path $baseRegPath -Name "DelayedAutostart" -IgnoreMissing -Module $Module
+} catch {
+$hadSubError = $true
+Write-GUI "    [ERROR] Failed to remove DelayedAutostart on ${baseSvcName}: $($_.Exception.Message)"
+}
+}
+if ($isPerUserTemplate) {
+$subSvcs = @(Get-Service -Name "${baseSvcName}_*" -ErrorAction SilentlyContinue)
+try {
+foreach ($sub in $subSvcs) {
+if ($sub.Name -ne $ServiceName) {
+Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue $TargetStart -Module $Module
+}
+}
+} finally {
+foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
+}
+}
+if ($StopService.IsPresent) {
+$stopped = Stop-UltixService -ServiceName $baseSvcName -IncludePerUserInstances:($isPerUserTemplate -or $baseSvcName -ne $ServiceName) -Module $Module -PassThru
+if (-not $stopped -and $isPplService) {
+Set-UltixRebootRequired -Reason "Services (TI)"
+$rebootFlagged = $true
+}
+} elseif ($isPplService) {
+Set-UltixRebootRequired -Reason "Services (TI)"
+$rebootFlagged = $true
+}
+return [PSCustomObject]@{
+BaseServiceName   = $baseSvcName
+IsPerUserTemplate = $isPerUserTemplate
+IsTemplateTarget  = $isTemplateTarget
+IsPplService      = $isPplService
+Stopped           = $stopped
+RebootFlagged     = $rebootFlagged
+HadSubError       = $hadSubError
+}
 }
 function Invoke-ApplyServices {
 param(
@@ -11660,7 +11766,7 @@ $UltixSync.Progress = [int](($current / $total) * 100)
 $svc = $item.ActionData
 $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$($svc.Name)"
 if (-not (Test-Path -LiteralPath $svcRegPath)) {
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> Skipping absent service: $($svc.Name)") }
+if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> [SKIPPED] Absent service: $($svc.Name)") }
 $skipCount++
 continue
 }
@@ -11672,48 +11778,12 @@ $skipCount++
 continue
 }
 try {
-$svcType = (Get-ItemProperty -LiteralPath $svcRegPath -Name "Type" -ErrorAction SilentlyContinue).Type
-$isPerUserTemplate = ($null -ne $svcType -and (([int]$svcType -band 0x40) -ne 0))
-$isPplService      = ($svc.Name -match '^(?i)(WaaSMedicSvc|DoSvc)$')
-if ($isPerUserTemplate -and $Op -eq 'Revert') {
-try {
-Set-UltixRegValue -Path $svcRegPath -Name "UserServiceFlags" -Value 3 -Type DWord -Module "Z4_Services"
-} catch {
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Failed to restore UserServiceFlags on $($svc.Name): $($_.Exception.Message)")
-}
-}
-}
-$shouldAutoStart = ($Op -eq 'Revert' -and $targetValue -eq 2 -and -not $isPerUserTemplate)
-Set-ProtectedServiceStart -ServiceName $svc.Name -StartValue $targetValue -StartService:$shouldAutoStart -Module "Z4_Services"
-if ($Op -eq 'Revert' -and $isPplService) {
-Set-UltixRebootRequired -Reason "Services (TI)"
-}
-if ($isPerUserTemplate -and $Op -eq 'Apply') {
-try {
-Set-UltixRegValue -Path $svcRegPath -Name "UserServiceFlags" -Value 0 -Type DWord -Module "Z4_Services"
-} catch {
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Failed to clear UserServiceFlags on $($svc.Name): $($_.Exception.Message)")
-}
-}
-}
-if ($isPerUserTemplate) {
-$subSvcs = @(Get-Service -Name "$($svc.Name)_*" -ErrorAction SilentlyContinue)
-try {
-foreach ($sub in $subSvcs) {
-Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue $targetValue -Module "Z4_Services"
-}
-} finally {
-foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
-}
-}
-if ($Op -eq 'Apply') {
-$stopped = Stop-UltixService -ServiceName $svc.Name -IncludePerUserInstances:$isPerUserTemplate -Module "Z4_Services" -PassThru
-if (-not $stopped) {
+$wantStart = ($Op -eq 'Revert' -and $targetValue -eq 2)
+$wantStop  = ($Op -eq 'Apply')
+$cfgRes = Set-UltixServiceStartConfig -ServiceName $svc.Name -TargetStart $targetValue -StartService:$wantStart -StopService:$wantStop -Module "Z4_Services"
+if ($wantStop -and -not $cfgRes.Stopped) {
 $livePending++
-if ($isPplService) {
-Set-UltixRebootRequired -Reason "Services (TI)"
+if ($cfgRes.IsPplService) {
 if ($null -ne $UltixSync) {
 $UltixSync.Logs.Enqueue("    [!] $($svc.Name) is PPL-protected and could not be stopped live; registry Start=$targetValue saved (reboot required).")
 }
@@ -11723,12 +11793,11 @@ $UltixSync.Logs.Enqueue("    [!] $($svc.Name) could not be stopped live; registr
 }
 }
 }
-}
-$okCount++
+if ($cfgRes.HadSubError) { $failCount++ } else { $okCount++ }
 } catch {
 $failCount++
 if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue("    [!] Failed to modify service $($svc.Name): $($_.Exception.Message)")
+$UltixSync.Logs.Enqueue("    [ERROR] Failed to modify service $($svc.Name): $($_.Exception.Message)")
 }
 }
 }
@@ -11742,29 +11811,35 @@ LivePending = $livePending
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixApplyServicesSummary").Count -gt 0 }) | Select-Object -Last 1
+$trail = if ($null -eq $UltixSync) { "`n" } else { "" }
+$sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixApplyServicesSummary"
 if ($null -ne $sum) {
 $skipPart = if ($sum.Skipped -gt 0) { ", $($sum.Skipped) skipped" } else { "" }
 $pendPart = if ($sum.LivePending -gt 0) { ", $($sum.LivePending) active until reboot" } else { "" }
 if ($sum.Failed -gt 0) {
-Write-GUI " -> [!] $ProfileName services enforcement finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart$pendPart.`n"
+Write-GUI " -> [!] $ProfileName services enforcement finished with errors ($Operation): $($sum.Ok) updated, $($sum.Failed) failed$skipPart$pendPart.$trail"
+} elseif ($sum.Ok -eq 0 -and $sum.Skipped -gt 0) {
+Write-GUI " -> [SKIPPED] $ProfileName services enforcement finished ($Operation): 0 updated$skipPart$pendPart.$trail"
 } else {
-Write-GUI " -> [OK] $ProfileName services enforcement completed ($Operation): $($sum.Ok) updated$skipPart$pendPart.`n"
+Write-GUI " -> [OK] $ProfileName services enforcement completed ($Operation): $($sum.Ok) updated$skipPart$pendPart.$trail"
 }
 } else {
-Write-GUI " -> $ProfileName services enforcement completed ($Operation).`n"
+Write-GUI " -> $ProfileName services enforcement completed ($Operation).$trail"
 }
 }.GetNewClosure())
 }
 function Get-SystemServicesTable_Worker {
 $criticalServices = "^(?i)(RpcSs|DcomLaunch|RpcEptMapper|LSM|SamSs|PlugPlay|EventLog|BFE|mpssvc|nsi|ProfSvc|gpsvc|CryptSvc|TrustedInstaller|WinDefend|WdNisSvc|MpDefenderCoreService|SecurityHealthService|wscsvc|Dhcp|Dnscache|Winmgmt|Schedule|UserManager|CoreMessagingRegistrar|SystemEventsBroker|Power|BrokerInfrastructure|Appinfo|AppXSvc|StateRepository|TextInputManagementService|TimeBrokerSvc|ClipSVC|AppIDSvc|KeyIso|VaultSvc|Netlogon|LanmanWorkstation|LanmanServer|Wcmsvc|NlaSvc|AudioSrv|AudioEndpointBuilder|MMCSS|FontCache|StorSvc|vds|volmgr|partmgr|mountmgr|stornvme|storahci|Ntfs|FltMgr|Tcpip|AFD)$"
 $tiScmProtected   = "^(?i)(WaaSMedicSvc|DoSvc|UsoSvc|wuauserv|BITS|uhssvc)$"
-$svcRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services", $false)
-$rawServices = @(Get-Service -ErrorAction SilentlyContinue)
-$total = [math]::Max(1, $rawServices.Count)
-$idx = 0
-$svcs = [System.Collections.Generic.List[PSCustomObject]]::new($total)
+$svcRoot     = $null
+$rawServices = @()
+$svcs        = [System.Collections.Generic.List[PSCustomObject]]::new()
 try {
+$svcRoot     = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services", $false)
+$rawServices = @(Get-Service -ErrorAction SilentlyContinue)
+$total       = [math]::Max(1, $rawServices.Count)
+$idx         = 0
+$svcs.Capacity = $total
 foreach ($s in $rawServices) {
 $idx++
 if ($null -ne $UltixSync -and ($idx % 40 -eq 0 -or $idx -eq $total)) {
@@ -11829,16 +11904,7 @@ Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock $sb -OnCompl
 param($output)
 Update-Progress 0
 [array]$initialSvcs = @($output | Where-Object { $null -ne $_ })
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = "WinUltix - System Services Manager"
-$modal.Size = New-Object System.Drawing.Size(980, 700)
-$modal.MinimumSize = New-Object System.Drawing.Size(980, 580)
-$modal.StartPosition = "CenterParent"
-$modal.FormBorderStyle = "Sizable"
-$modal.KeyPreview = $true
-$modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-$modal.ForeColor = [System.Drawing.Color]::White
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+$modal = New-UltixModalDialog -Title "WinUltix - System Services Manager" -Width 980 -Height 700 -MinWidth 980 -MinHeight 580
 $lblDesc = New-Object System.Windows.Forms.Label
 $lblDesc.Text = "Full live control over Windows Services. 'Start' unlocks Disabled services (TI-Protected services like WaaSMedicSvc/DoSvc require a reboot after re-enabling). Critical OS services (Red) are locked."
 $lblDesc.UseMnemonic = $false
@@ -11847,16 +11913,12 @@ $lblDesc.Size = New-Object System.Drawing.Size(935, 38)
 $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
 $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
 $lblDesc.Anchor = 'Top, Left, Right'
-$localFonts   = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fntSearchLbl = New-Object System.Drawing.Font("Segoe UI", 10.0, [System.Drawing.FontStyle]::Bold)
-$fntSearchTxt = New-Object System.Drawing.Font("Segoe UI", 10.5)
-$fntCountLbl  = New-Object System.Drawing.Font("Consolas", 10.0, [System.Drawing.FontStyle]::Bold)
-$localFonts.AddRange([System.Drawing.Font[]]@($fntSearchLbl, $fntSearchTxt, $fntCountLbl))
 $lblSearch = New-Object System.Windows.Forms.Label
 $lblSearch.Text = "Filter:"
+$lblSearch.UseMnemonic = $false
 $lblSearch.Location = New-Object System.Drawing.Point(15, 55)
 $lblSearch.Size = New-Object System.Drawing.Size(52, 22)
-$lblSearch.Font = $fntSearchLbl
+$lblSearch.Font = Get-UltixFont -Role "ModalLabel"
 $lblSearch.ForeColor = [System.Drawing.Color]::LightSkyBlue
 $txtSearch = New-Object System.Windows.Forms.TextBox
 $txtSearch.Location = New-Object System.Drawing.Point(68, 52)
@@ -11864,7 +11926,7 @@ $txtSearch.Size = New-Object System.Drawing.Size(255, 26)
 $txtSearch.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
 $txtSearch.ForeColor = [System.Drawing.Color]::White
 $txtSearch.BorderStyle = "FixedSingle"
-$txtSearch.Font = $fntSearchTxt
+$txtSearch.Font = Get-UltixFont -Role "ModalInput"
 $btnSelVis = New-Object System.Windows.Forms.Button
 $btnSelVis.Text = "Select Visible"
 $btnSelVis.UseMnemonic = $false
@@ -11895,13 +11957,13 @@ $btnRefresh.Font = Get-UltixFittedFont -Control $btnRefresh -Role "ToolbarButton
 $lblCount = New-Object System.Windows.Forms.Label
 $lblCount.Location = New-Object System.Drawing.Point(710, 55)
 $lblCount.Size = New-Object System.Drawing.Size(240, 22)
-$lblCount.Font = $fntCountLbl
+$lblCount.Font = Get-UltixFont -Role "ModalMonoBold"
 $lblCount.ForeColor = [System.Drawing.Color]::LightGray
 $lblCount.TextAlign = "MiddleRight"
 $lblCount.Anchor = 'Top, Right'
 $listView = New-Object System.Windows.Forms.ListView
 $listView.Location = New-Object System.Drawing.Point(15, 88)
-$listView.Size = New-Object System.Drawing.Point(935, 500)
+$listView.Size = New-Object System.Drawing.Size(935, 500)
 $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
 $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
 $listView.BorderStyle = "FixedSingle"
@@ -12115,8 +12177,11 @@ return [string]$sc.Status
 $sc.Dispose()
 }
 }
-$total   = $Selected.Count
-$current = 0
+$total       = $Selected.Count
+$current     = 0
+$okCount     = 0
+$failCount   = 0
+$livePending = 0
 foreach ($svc in $Selected) {
 $current++
 $UltixSync.Progress = [int](($current / $total) * 100)
@@ -12126,6 +12191,7 @@ $baseSvcName = if ($sName -match '^(.+)_[0-9a-fA-F]{2,}$') { $matches[1] } else 
 $svcRegPath  = "HKLM:\SYSTEM\CurrentControlSet\Services\$sName"
 $baseRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$baseSvcName"
 $isPplSvc    = ($baseSvcName -match '^(?i)(WaaSMedicSvc|DoSvc)$')
+$hadSubError = $false
 $svcType = if (Test-Path -LiteralPath $baseRegPath) {
 (Get-ItemProperty -LiteralPath $baseRegPath -Name "Type" -ErrorAction SilentlyContinue).Type
 } else {
@@ -12139,31 +12205,10 @@ $curStart  = (Get-ItemProperty -LiteralPath $svcRegPath -Name "Start" -ErrorActi
 $baseStart = (Get-ItemProperty -LiteralPath $baseRegPath -Name "Start" -ErrorAction SilentlyContinue).Start
 if ($curStart -eq 4 -or $baseStart -eq 4) {
 $UltixSync.Logs.Enqueue(" -> Auto-unlocking Disabled service '$sName' to Manual (Start=3) & Starting...")
-if ($isPplSvc) {
-Set-UltixRebootRequired -Reason "Services (TI)"
-}
-if ($isPerUserTemplate) {
-try {
-Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value 3 -Type DWord -Module "Z4_Services"
-} catch {
-$UltixSync.Logs.Enqueue("    [!] Failed to restore UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)")
-}
-}
-if ($baseSvcName -ne $sName -and (Test-Path -LiteralPath $baseRegPath)) {
-Set-ProtectedServiceStart -ServiceName $baseSvcName -StartValue 3 -Module "Z4_Services"
-}
-Set-ProtectedServiceStart -ServiceName $sName -StartValue 3 -StartService:(-not ($isPerUserTemplate -and $baseSvcName -eq $sName)) -Module "Z4_Services"
-if ($isPerUserTemplate -and $baseSvcName -eq $sName) {
-$subSvcs = @(Get-Service -Name "${baseSvcName}_*" -ErrorAction SilentlyContinue)
-try {
-foreach ($sub in $subSvcs) {
-Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue 3 -Module "Z4_Services"
-}
-} finally {
-foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
-}
-}
+$cfgRes = Set-UltixServiceStartConfig -ServiceName $sName -TargetStart 3 -StartService -Module "Z4_Services"
+if ($cfgRes.HadSubError) { $hadSubError = $true }
 } elseif ($isPerUserTemplate -and $baseSvcName -eq $sName) {
+$failCount++
 $UltixSync.Logs.Enqueue("    [!] ${sName} is a Per-User template (0x40) and cannot be started directly; start its per-session instance instead.")
 continue
 } else {
@@ -12181,9 +12226,12 @@ $liveSt = Get-LocalServiceStatus -Name $sName
 $curStatus = Get-LocalServiceStatus -Name $sName
 if ($isPerUserTemplate -and $baseSvcName -eq $sName) {
 $UltixSync.Logs.Enqueue("    [OK] ${sName} (Per-User template) unlocked (Status: $curStatus; session instances spawn on demand).")
+if ($hadSubError) { $failCount++ } else { $okCount++ }
 } elseif ($curStatus -in @("Running", "StartPending")) {
 $UltixSync.Logs.Enqueue("    [OK] ${sName} -> Status: $curStatus.")
+if ($hadSubError) { $failCount++ } else { $okCount++ }
 } else {
+$failCount++
 $UltixSync.Logs.Enqueue("    [!] ${sName} did not reach Running state (Status: $curStatus).")
 }
 }
@@ -12192,10 +12240,13 @@ $UltixSync.Logs.Enqueue(" -> Stopping service: $sName ($($svc.DisplayName))")
 $stopped = Stop-UltixService -ServiceName $sName -IncludePerUserInstances:($isPerUserTemplate -and $baseSvcName -eq $sName) -Module "Z4_Services" -PassThru
 $afterStop = Get-LocalServiceStatus -Name $sName
 if ($stopped -and $afterStop -eq "Stopped") {
+$okCount++
 $UltixSync.Logs.Enqueue("    [OK] ${sName} -> Status: $afterStop.")
 } elseif ($isPplSvc) {
+$failCount++
 $UltixSync.Logs.Enqueue("    [!] ${sName} is PPL-protected and cannot be stopped live (Status: $afterStop). Use 'Set Disabled' and reboot to stop it.")
 } else {
+$failCount++
 $UltixSync.Logs.Enqueue("    [!] ${sName} could not be stopped live (Status: $afterStop).")
 }
 }
@@ -12205,73 +12256,54 @@ $targetStart = switch ($OpMode) {
 "Manual"   { 3 }
 "Disabled" { 4 }
 }
-$flagVal   = if ($targetStart -eq 4) { 0 } else { 3 }
 $modeLabel = if ($targetStart -eq 2) { "Automatic (2)" } elseif ($targetStart -eq 3) { "Manual (3)" } else { "Disabled (4)" }
 $UltixSync.Logs.Enqueue(" -> Setting StartType [$modeLabel]: $sName ($($svc.DisplayName))")
-if ($isPerUserTemplate -and $targetStart -ne 4 -and (Test-Path -LiteralPath $baseRegPath)) {
-try {
-Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value $flagVal -Type DWord -Module "Z4_Services"
-} catch {
-$UltixSync.Logs.Enqueue("    [!] Failed to restore UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)")
-}
-}
-Set-ProtectedServiceStart -ServiceName $sName -StartValue $targetStart -Module "Z4_Services"
-if (Test-Path -LiteralPath $baseRegPath) {
-if ($baseSvcName -ne $sName) {
-Set-ProtectedServiceStart -ServiceName $baseSvcName -StartValue $targetStart -Module "Z4_Services"
-}
-if ($isPerUserTemplate -and $targetStart -eq 4) {
-try {
-Set-UltixRegValue -Path $baseRegPath -Name "UserServiceFlags" -Value $flagVal -Type DWord -Module "Z4_Services"
-} catch {
-$UltixSync.Logs.Enqueue("    [!] Failed to clear UserServiceFlags on ${baseSvcName}: $($_.Exception.Message)")
-}
-}
-if ($targetStart -in @(3, 4)) {
-try {
-Remove-UltixRegItem -Path $baseRegPath -Name "DelayedAutostart" -IgnoreMissing -Module "Z4_Services"
-} catch {
-$UltixSync.Logs.Enqueue("    [!] Failed to remove DelayedAutostart on ${baseSvcName}: $($_.Exception.Message)")
-}
-}
-}
-if ($isPerUserTemplate) {
-$subSvcs = @(Get-Service -Name "${baseSvcName}_*" -ErrorAction SilentlyContinue)
-try {
-foreach ($sub in $subSvcs) {
-if ($sub.Name -ne $sName) {
-Set-ProtectedServiceStart -ServiceName $sub.Name -StartValue $targetStart -Module "Z4_Services"
-}
-}
-} finally {
-foreach ($sub in $subSvcs) { if ($null -ne $sub) { $sub.Dispose() } }
-}
-}
+$cfgRes = Set-UltixServiceStartConfig -ServiceName $sName -TargetStart $targetStart -StopService:($targetStart -eq 4) -ClearDelayedAutostart -Module "Z4_Services"
+if ($cfgRes.HadSubError) { $hadSubError = $true }
 if ($targetStart -eq 4) {
-$stopped = Stop-UltixService -ServiceName $baseSvcName -IncludePerUserInstances:($isPerUserTemplate -or $baseSvcName -ne $sName) -Module "Z4_Services" -PassThru
 $afterDis = Get-LocalServiceStatus -Name $sName
-if ($stopped -and ($afterDis -eq "Stopped" -or $afterDis -eq "Unknown")) {
+if ($cfgRes.Stopped -and ($afterDis -eq "Stopped" -or $afterDis -eq "Unknown")) {
 $UltixSync.Logs.Enqueue("    [OK] $sName locked to Disabled (Start=4) and stopped.")
-} elseif ($isPplSvc) {
-Set-UltixRebootRequired -Reason "Services (TI)"
+if ($hadSubError) { $failCount++ } else { $okCount++ }
+} elseif ($cfgRes.IsPplService) {
+$livePending++
+if (-not $cfgRes.RebootFlagged) { Set-UltixRebootRequired -Reason "Services (TI)" }
 $UltixSync.Logs.Enqueue("    [!] $sName locked to Disabled (Start=4), but PPL service is still active (Status: $afterDis; reboot required).")
+if ($hadSubError) { $failCount++ } else { $okCount++ }
 } else {
+$livePending++
 $UltixSync.Logs.Enqueue("    [!] $sName locked to Disabled (Start=4), but could not be stopped live (Status: $afterDis).")
+if ($hadSubError) { $failCount++ } else { $okCount++ }
 }
 } else {
-if ($isPplSvc) {
-Set-UltixRebootRequired -Reason "Services (TI)"
-}
 $UltixSync.Logs.Enqueue("    [OK] $sName StartType updated to $modeLabel in Registry & live SCM.")
+if ($hadSubError) { $failCount++ } else { $okCount++ }
 }
 }
 }
 } catch {
-$UltixSync.Logs.Enqueue("    [!] Failed on ${sName}: $($_.Exception.Message)")
+$failCount++
+$UltixSync.Logs.Enqueue("    [ERROR] Failed on ${sName}: $($_.Exception.Message)")
 }
+}
+return [PSCustomObject]@{
+UltixSvcGridSummary = $true
+Mode        = $OpMode
+Ok          = $okCount
+Failed      = $failCount
+LivePending = $livePending
 }
 } -OnComplete ({
-param($nullOut)
+param($taskOut)
+$sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixSvcGridSummary"
+if ($null -ne $sum) {
+$pendPart = if ($sum.LivePending -gt 0) { ", $($sum.LivePending) active until reboot" } else { "" }
+if ($sum.Failed -gt 0) {
+Write-GUI " -> [!] Services Manager ($($sum.Mode)) finished with errors: $($sum.Ok) succeeded, $($sum.Failed) failed$pendPart.`n"
+} else {
+Write-GUI " -> [OK] Services Manager ($($sum.Mode)) completed: $($sum.Ok) succeeded, 0 failed$pendPart.`n"
+}
+}
 if ($st.Modal.IsDisposed -or $st.ListView.IsDisposed) {
 Update-Progress 0
 return
@@ -12344,7 +12376,11 @@ foreach ($sel in $state.ListView.SelectedItems) {
 $buf.Add("$($sel.Text) | $($sel.SubItems[1].Text) | $($sel.SubItems[2].Text) | $($sel.SubItems[3].Text)")
 }
 if ($buf.Count -gt 0) {
-try { [System.Windows.Forms.Clipboard]::SetText($buf -join "`r`n") } catch { }
+try {
+[System.Windows.Forms.Clipboard]::SetText($buf -join "`r`n")
+} catch {
+Write-GUI " -> [!] Failed to copy selected service row(s) to clipboard: $($_.Exception.Message)"
+}
 }
 }.GetNewClosure())
 $svcCtxMenu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -12353,7 +12389,11 @@ $miCopySvcRow.Add_Click({ & $copySelectedServices }.GetNewClosure())
 $miCopySvcName = $svcCtxMenu.Items.Add("Copy Service Name")
 $miCopySvcName.Add_Click({
 if ($state.ListView.SelectedItems.Count -gt 0) {
-try { [System.Windows.Forms.Clipboard]::SetText([string]$state.ListView.SelectedItems[0].Text) } catch { }
+try {
+[System.Windows.Forms.Clipboard]::SetText([string]$state.ListView.SelectedItems[0].Text)
+} catch {
+Write-GUI " -> [!] Failed to copy service name to clipboard: $($_.Exception.Message)"
+}
 }
 }.GetNewClosure())
 $svcCtxMenu.Add_Opening({
@@ -12415,13 +12455,10 @@ $listView, $btnStart, $btnStop, $btnSetAuto, $btnSetManual, $btnSetDisabled, $bt
 ))
 $modal.CancelButton = $btnClose
 try {
-[void]$modal.ShowDialog($global:form)
+[void](Show-UltixModalDialog -Form $modal)
 } finally {
 $svcCtxMenu.Dispose()
 $modal.Dispose()
-foreach ($f in $localFonts) {
-if ($null -ne $f) { $f.Dispose() }
-}
 }
 }.GetNewClosure())
 }
@@ -12432,23 +12469,14 @@ function Resolve-StartupApprovedState {
 param([string]$ApprovedRegPath, [string]$EntryName)
 if ([string]::IsNullOrWhiteSpace($ApprovedRegPath)) { return "Enabled" }
 if (-not $approvedCache.ContainsKey($ApprovedRegPath)) {
-$valMap = @{}
-if (Test-Path -LiteralPath $ApprovedRegPath) {
-$key = Get-Item -LiteralPath $ApprovedRegPath -ErrorAction SilentlyContinue
-if ($null -ne $key) {
-try {
-foreach ($vName in $key.Property) {
-$valMap[$vName] = $key.GetValue($vName, $null)
+$approvedCache[$ApprovedRegPath] = try {
+Get-UltixRegValueMap -Path $ApprovedRegPath
+} catch {
+[ordered]@{}
 }
-} finally {
-$key.Dispose()
-}
-}
-}
-$approvedCache[$ApprovedRegPath] = $valMap
 }
 $cachedMap = $approvedCache[$ApprovedRegPath]
-if (-not $cachedMap.ContainsKey($EntryName)) { return "Enabled" }
+if (-not $cachedMap.Contains($EntryName)) { return "Enabled" }
 [byte[]]$bin = $cachedMap[$EntryName]
 if ($null -eq $bin -or $bin.Length -lt 1) { return "Enabled" }
 $header = [int]$bin[0]
@@ -12462,7 +12490,9 @@ if ($ft -gt 0) {
 $dt = [DateTime]::FromFileTimeUtc($ft).ToLocalTime().ToString("yyyy-MM-dd")
 return "Disabled ($dt)"
 }
-} catch { }
+} catch {
+$null = $_
+}
 }
 return "Disabled (TaskMgr)"
 }
@@ -12497,13 +12527,10 @@ $regTargets.Add(@{ Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Polic
 $folderTargets.Add(@{ Path = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup";         Approved = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"; Label = "Folder (Current User)" })
 }
 foreach ($reg in $regTargets) {
-if (Test-Path -LiteralPath $reg.Path) {
-$keyObj = Get-Item -LiteralPath $reg.Path -ErrorAction SilentlyContinue
-if ($null -ne $keyObj) {
-try {
-foreach ($valName in $keyObj.Property) {
-$lookupName = if ($valName -eq "(Default)") { "" } else { $valName }
-$valData    = [string]$keyObj.GetValue($lookupName, "")
+$valMap = try { Get-UltixRegValueMap -Path $reg.Path } catch { [ordered]@{} }
+foreach ($entry in $valMap.GetEnumerator()) {
+$valName = if ([string]::IsNullOrEmpty([string]$entry.Key)) { "(Default)" } else { [string]$entry.Key }
+$valData = if ($null -ne $entry.Value) { [string]$entry.Value } else { "" }
 $state = if ($reg.Approved -ne "") {
 Resolve-StartupApprovedState -ApprovedRegPath $reg.Approved -EntryName $valName
 } else {
@@ -12518,11 +12545,6 @@ RegPath      = $reg.Path
 ApprovedPath = $reg.Approved
 Type         = "Registry"
 })
-}
-} finally {
-$keyObj.Dispose()
-}
-}
 }
 }
 foreach ($fld in $folderTargets) {
@@ -12636,13 +12658,13 @@ Failed  = $failCount
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixStartupSummary").Count -gt 0 }) | Select-Object -Last 1
+$sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixStartupSummary"
 if ($null -ne $sum) {
 $skipNote = if ($sum.Skipped -gt 0) { ", $($sum.Skipped) unsupported/skipped" } else { "" }
 if ($sum.Failed -gt 0) {
 Write-GUI " -> [!] Startup configuration finished with errors ($($sum.Ok) succeeded, $($sum.Failed) failed$skipNote).`n"
 } elseif ($sum.Ok -eq 0 -and $sum.Skipped -gt 0) {
-Write-GUI " -> [*] Startup configuration completed with no changes ($($sum.Skipped) unsupported/skipped).`n"
+Write-GUI " -> [SKIPPED] Startup configuration finished with no changes ($($sum.Skipped) unsupported/skipped).`n"
 } else {
 Write-GUI " -> [OK] Startup configuration updated ($($sum.Ok) succeeded$skipNote).`n"
 }
@@ -12903,7 +12925,7 @@ Failed = $failCount
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$sum = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixTasksSummary").Count -gt 0 }) | Select-Object -Last 1
+$sum = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixTasksSummary"
 if ($null -ne $sum) {
 if ($sum.Failed -gt 0) {
 Write-GUI " -> [!] Scheduled Tasks operations finished with errors ($($sum.Ok) succeeded, $($sum.Failed) failed).`n"
@@ -12989,6 +13011,44 @@ $allTabButtons.AddRange($row.Controls)
 $allTabButtons.AddRange([System.Windows.Forms.Control[]]@($btnSvcGrid, $btnTasksGrid, $btnStartupGrid))
 $TabControl.Controls.Add($tabServices)
 }
+function Get-RegState_Privacy {
+$rules = @()
+$rules += @{ UIDisplayName = "Privacy: Suppress UX Experience Reporting (Telemetry)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\ExperienceReporting"; Name = "SuppressExperienceReporting"; Expected = 1; Default = 0; Type = "DWord" }
+$rules += @{ UIDisplayName = "Privacy: Block OS Telemetry & Data Collection"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"; Name = "AllowTelemetry"; Expected = 0; Default = 3; Type = "DWord" }
+$rules += @{ UIDisplayName = "Privacy: Disable App Advertising ID"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; Name = "Enabled"; Expected = 0; Default = 1; Type = "DWord" }
+$rules += @{ UIDisplayName = "Privacy: Disable Timeline & Activity History tracking"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"; Name = "PublishUserActivities"; Expected = 0; Default = 1; Type = "DWord" }
+$rules += @{ UIDisplayName = "Privacy: Disable Tailored Experiences"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy"; Name = "TailoredExperiencesWithDiagnosticDataEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+$rules += @{ UIDisplayName = "Privacy: Disable Cloud Speech Recognition"; Path = "HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy"; Name = "HasAccepted"; Expected = 0; Default = 1; Type = "DWord" }
+$rules += @{ UIDisplayName = "Privacy: Restrict Implicit Ink/Text Collection"; Path = "HKCU:\Software\Microsoft\InputPersonalization"; Name = "RestrictImplicitInkCollection"; Expected = 1; Default = 0; Type = "DWord" }
+$rules += @{ UIDisplayName = "Background Apps: Block UWP apps from running globally (Optional)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications"; Name = "GlobalUserDisabled"; Expected = 1; Default = 0; Type = "DWord"; OptIn = $true }
+$uwpBlocks = @("LetAppsRunInBackground", "LetAppsAccessSync", "LetAppsActivateWithVoice", "LetAppsAccessCallHistory", "LetAppsAccessPhone", "LetAppsAccessMessaging", "LetAppsAccessEmail", "LetAppsAccessContacts", "LetAppsAccessDocuments", "LetAppsAccessDownloads", "LetAppsAccessMusic", "LetAppsAccessPictures", "LetAppsAccessVideos", "LetAppsAccessFileSystem", "LetAppsAccessLocation", "LetAppsAccessMotion", "LetAppsAccessTrustedDevices", "LetAppsSyncWithDevices", "LetAppsAccessDiagnostics", "LetAppsAccessTasks", "LetAppsAccessCalendar")
+foreach ($app in $uwpBlocks) { $rules += @{ UIDisplayName = "UWP Permissions: Block $app"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = $app; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord" } }
+$uwpOptInBlocks = @("LetAppsAccessIdentity", "LetAppsAccessAccountInfo", "LetAppsAccessBluetooth", "LetAppsAccessRadios", "LetAppsAccessNotifications")
+foreach ($optApp in $uwpOptInBlocks) { $rules += @{ UIDisplayName = "UWP Permissions: Block $optApp (Optional - May affect Xbox/BT apps)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = $optApp; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true } }
+$rules += @{ UIDisplayName = "UWP Permissions: Block LetAppsAccessCamera (Warning: Blocks Webcams globally)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = "LetAppsAccessCamera"; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true }
+$rules += @{ UIDisplayName = "UWP Permissions: Block LetAppsAccessMicrophone (Warning: Blocks Mics globally)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = "LetAppsAccessMicrophone"; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true }
+$rules += @{ UIDisplayName = "Edge: Disable Startup Boost (Background Process)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "StartupBoostEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+$rules += @{ UIDisplayName = "Edge: Disable Background Mode"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "BackgroundModeEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+$cdm = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+$cdmKeys = @("OemPreInstalledAppsEnabled", "PreInstalledAppsEnabled", "SilentInstalledAppsEnabled", "ContentDeliveryAllowed", "FeatureManagementEnabled", "PreInstalledAppsEverEnabled", "SoftLandingEnabled", "SubscribedContentEnabled", "SystemPaneSuggestionsEnabled", "SubscribedContent-310093Enabled", "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled", "SubscribedContent-338393Enabled", "SubscribedContent-353694Enabled", "SubscribedContent-353696Enabled")
+foreach ($k in $cdmKeys) { $rules += @{ UIDisplayName = "Junk Blocker: Disable Content Delivery ($k)"; Path = $cdm; Name = $k; Expected = 0; Default = 1; Type = "DWord" } }
+return Invoke-RegistryAudit -Rules $rules
+}
+function Get-RegState_SystemBoot {
+$ramKB = [WinUltix.NativeMethods]::GetTotalPhysicalMemoryKB()
+$rules = @(
+@{ UIDisplayName = "Boot: Disable Fast Startup (Prevents kernel hibernation bugs)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"; Name = "HiberbootEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+@{ UIDisplayName = "Boot: Disable Explorer Startup Delay (Instant Desktop Load)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"; Name = "StartupDelayInMSec"; Expected = 0; Default = "DELETE_KEY"; Type = "DWord" }
+@{ UIDisplayName = "Kernel: Consolidate SvcHost Processes (Dynamic RAM Threshold)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control"; Name = "SvcHostSplitThresholdInKB"; Expected = $ramKB; Default = 3670016; ValidValues = @($ramKB, ($ramKB + 1048576)); Type = "DWord" }
+@{ UIDisplayName = "Security: Block BIOS/UEFI Software Injections (WPBT)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"; Name = "DisableWpbtExecution"; Expected = 1; Default = 0; Type = "DWord" }
+@{ UIDisplayName = "System: Block OneDrive File Sync Integration"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive"; Name = "DisableFileSyncNGSC"; Expected = 1; Default = 0; Type = "DWord" }
+@{ UIDisplayName = "System: Block OneDrive Network Traffic Pre-Sign-In"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive"; Name = "PreventNetworkTrafficPreUserSignIn"; Expected = 1; Default = 0; Type = "DWord" }
+@{ UIDisplayName = "Security: Disable Remote Desktop (RDP) access"; Path = "HKLM:\System\CurrentControlSet\Control\Terminal Server"; Name = "fDenyTSConnections"; Expected = 1; Default = 0; Type = "DWord"; OptIn = $true }
+@{ UIDisplayName = "System: Disable Insider Preview Builds"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PreviewBuilds"; Name = "AllowBuildPreview"; Expected = 0; Default = 1; Type = "DWord" }
+@{ UIDisplayName = "Boot: Enable Verbose Status Messages"; Path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"; Name = "verbosestatus"; Expected = 1; Default = 0; Type = "DWord" }
+)
+return Invoke-RegistryAudit -Rules $rules
+}
 function Get-UsbSecurityState {
 if ($null -ne $UltixSync) { $UltixSync.Progress = 20 }
 $results = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -13049,10 +13109,6 @@ $wpdGuids   = @(
 $storPolKey = "HKLM:\SYSTEM\CurrentControlSet\Control\StorageDevicePolicies"
 $fveKey     = "HKLM:\SOFTWARE\Policies\Microsoft\FVE"
 $pwrKey     = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"
-$logLine = {
-param([string]$Msg)
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-}
 $verb           = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
 $total          = [math]::Max(1, $Items.Count)
 $current        = 0
@@ -13154,7 +13210,7 @@ throw "Unsupported USB security layer '$layer'."
 $succeededCount++
 } catch {
 $errorCount++
-& $logLine "    [ERROR] Failed on USB Security Layer '$layer' ($($item.UIDisplayName)): $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed on USB Security Layer '$layer' ($($item.UIDisplayName)): $($_.Exception.Message)"
 }
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
@@ -13168,12 +13224,316 @@ Operation      = $Op
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-$res      = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixUsbResult").Count -gt 0 }) | Select-Object -Last 1
+$trail    = if ($null -eq $UltixSync) { "`n" } else { "" }
+$res      = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixUsbResult"
 $errCount = if ($null -ne $res) { [int]$res.ErrorCount } else { 0 }
 if ($errCount -gt 0) {
-Write-GUI " -> [!] USB Perimeter Security configuration finished with $errCount error(s) ($Operation).`n"
+Write-GUI " -> [!] USB Perimeter Security configuration finished with $errCount error(s) ($Operation).$trail"
 } else {
-Write-GUI " -> USB Perimeter Security configuration completed ($Operation).`n"
+Write-GUI " -> USB Perimeter Security configuration completed ($Operation).$trail"
+}
+}.GetNewClosure())
+}
+function Get-DeterministicSrpGuid {
+param([Parameter(Mandatory=$true)][string]$InputString)
+$md5 = [System.Security.Cryptography.MD5]::Create()
+try {
+$hashBytes = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($InputString.ToLowerInvariant()))
+return "{" + ([guid]::new($hashBytes)).ToString().ToUpper() + "}"
+} finally {
+if ($null -ne $md5) { $md5.Dispose() }
+}
+}
+function Get-RegState_SRP {
+$targets = @(
+@{ UIDisplayName = "SRP+IFEO Lock: Windows Widgets (Widgets.exe)"; TargetPath = "$env:ProgramFiles\WindowsApps\MicrosoftWindows.Client.WebExperience*\Dashboard\Widgets.exe"; ExeName = "Widgets.exe"; IsCustom = $false }
+@{ UIDisplayName = "SRP+IFEO Lock: Compatibility Telemetry (CompatTelRunner.exe)"; TargetPath = "$env:windir\System32\CompatTelRunner.exe"; ExeName = "CompatTelRunner.exe"; IsCustom = $false }
+@{ UIDisplayName = "SRP+IFEO Lock: Hardware Telemetry (DeviceCensus.exe)"; TargetPath = "$env:windir\System32\DeviceCensus.exe"; ExeName = "DeviceCensus.exe"; IsCustom = $false }
+@{ UIDisplayName = "SRP+IFEO Lock: GameBar Telemetry (GameBarPresenceWriter.exe)"; TargetPath = "$env:windir\System32\GameBarPresenceWriter.exe"; ExeName = "GameBarPresenceWriter.exe"; IsCustom = $false }
+@{ UIDisplayName = "SRP+IFEO Lock: Edge Background Updater - Blocks WinGet Edge/WebView2 updates (MicrosoftEdgeUpdate.exe)"; TargetPath = "${env:ProgramFiles(x86)}\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe"; ExeName = "MicrosoftEdgeUpdate.exe"; IsCustom = $false; OptIn = $true }
+)
+$customKey = "HKLM:\SOFTWARE\WinUltix\SRP"
+$customMap = Get-UltixRegValueMap -Path $customKey
+foreach ($kvp in $customMap.GetEnumerator()) {
+$customPath = [string]$kvp.Value
+if (-not [string]::IsNullOrWhiteSpace($kvp.Key) -and -not [string]::IsNullOrWhiteSpace($customPath)) {
+$exeLeaf = [System.IO.Path]::GetFileName($customPath)
+$targets += @{ UIDisplayName = "SRP+IFEO Lock (Custom): $($kvp.Key)"; TargetPath = $customPath; ExeName = $exeLeaf; IsCustom = $true }
+}
+}
+$results  = [System.Collections.Generic.List[PSCustomObject]]::new()
+$srpRoot  = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
+$srpBase  = "$srpRoot\0\Paths"
+$ifeoBase = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+$srpRootProps = Get-ItemProperty -LiteralPath $srpRoot -Name "DefaultLevel", "TransparentEnabled" -ErrorAction SilentlyContinue
+$saferMasterActive = ($null -ne $srpRootProps -and $srpRootProps.DefaultLevel -eq 262144 -and $srpRootProps.TransparentEnabled -eq 1)
+foreach ($target in $targets) {
+$guid = Get-DeterministicSrpGuid -InputString $target.TargetPath
+$ruleKey = "$srpBase\$guid"
+$srpRuleProps = Get-ItemProperty -LiteralPath $ruleKey -Name "SaferFlags", "ItemData" -ErrorAction SilentlyContinue
+$srpLocked = ($saferMasterActive -and $null -ne $srpRuleProps -and $srpRuleProps.SaferFlags -eq 0)
+$ifeoKey = "$ifeoBase\$($target.ExeName)"
+$ifeoLocked = $false
+if (Test-Path -LiteralPath $ifeoKey) {
+$ifeoProps = Get-ItemProperty -LiteralPath $ifeoKey -Name "Debugger", "UseFilter" -ErrorAction SilentlyContinue
+if ($target.IsCustom -and $target.TargetPath -notmatch '[\*\?]') {
+$filterSubKey = "$ifeoKey\$guid"
+$subProps = Get-ItemProperty -LiteralPath $filterSubKey -Name "Debugger", "FilterFullPath" -ErrorAction SilentlyContinue
+$ifeoLocked = (
+($null -ne $ifeoProps -and $ifeoProps.UseFilter -eq 1 -and $null -ne $subProps -and $subProps.Debugger -match "systray\.exe" -and $subProps.FilterFullPath -eq $target.TargetPath) -or
+($null -ne $ifeoProps -and $ifeoProps.Debugger -match "systray\.exe")
+)
+} else {
+$ifeoLocked = ($null -ne $ifeoProps -and $ifeoProps.Debugger -match "systray\.exe")
+}
+}
+$isDetected = -not ($srpLocked -and $ifeoLocked)
+$results.Add([PSCustomObject]@{
+UIDisplayName = $target.UIDisplayName
+IsDetected    = $isDetected
+OptIn         = [bool]$target.OptIn
+ActionData    = $target
+})
+}
+return @($results)
+}
+function Invoke-ApplySRP {
+param(
+[Parameter(Mandatory=$true)][array]$SelectedItems,
+[ValidateSet('Apply', 'Revert')][string]$Operation = 'Apply',
+[System.Windows.Forms.Control[]]$ControlsToDisable = @(),
+[switch]$ClearCustomRosterOnSuccess
+)
+if ($SelectedItems.Count -eq 0) {
+Write-GUI " -> No execution locks selected."
+return
+}
+Update-Progress 5
+Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $Operation, $ClearCustomRosterOnSuccess.IsPresent) -ScriptBlock {
+param([array]$Items, [string]$Op, [bool]$ClearCustomRoster)
+$total               = $Items.Count
+$current             = 0
+$errorCount          = 0
+$gpUpdateFailed      = $false
+$customRosterCleared = $false
+$srpRoot  = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
+$srpPaths = "$srpRoot\0\Paths"
+$ifeoBase = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+$nullStub = "$env:SystemRoot\System32\systray.exe"
+$getHklmSubKeyNames = {
+param([string]$PsRegPath)
+$relPath   = $PsRegPath -replace '^HKLM:\\', ''
+$parentKey = $null
+try {
+$parentKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($relPath, $false)
+if ($null -eq $parentKey) { return $null }
+return ,([string[]]$parentKey.GetSubKeyNames())
+} catch {
+return $null
+} finally {
+if ($null -ne $parentKey) { $parentKey.Dispose() }
+}
+}
+if ($Op -eq 'Apply') {
+$srpSettings = [ordered]@{
+"AuthenticodeEnabled" = 0
+"DefaultLevel"        = 262144
+"TransparentEnabled"  = 1
+"PolicyScope"         = 0
+}
+foreach ($kvp in $srpSettings.GetEnumerator()) {
+Set-UltixRegValue -Path $srpRoot -Name $kvp.Key -Value $kvp.Value -Type DWord -Module "Z5_Utilities"
+}
+$exeTypes = [string[]]@("BAT","CMD","COM","EXE","HTA","LNK","MSI","OCX","PIF","REG","SCR","VBS","WSF")
+Set-UltixRegValue -Path $srpRoot -Name "ExecutableTypes" -Value $exeTypes -Type MultiString -Module "Z5_Utilities"
+foreach ($srpContainer in @("$srpRoot\0", "$srpRoot\262144", $srpPaths)) {
+if (-not (Test-Path -LiteralPath $srpContainer)) {
+[void](Invoke-UltixStep -Command "New-Item -Path '$srpContainer' -Force" -Action {
+New-Item -Path $srpContainer -Force -ErrorAction Stop | Out-Null
+"Created registry container: $srpContainer"
+} -Module "Z5_Utilities")
+}
+}
+}
+$actionVerb    = if ($Op -eq 'Apply') { "Enforcing" } else { "Removing" }
+$policyChanged = $false
+foreach ($item in $Items) {
+$current++
+if ($null -ne $UltixSync) {
+$UltixSync.Progress = [int](($current / $total) * 75)
+$UltixSync.Logs.Enqueue(" -> $($actionVerb): $($item.UIDisplayName)")
+} else {
+Update-Progress ([int](($current / $total) * 75))
+Write-GUI " -> $($actionVerb): $($item.UIDisplayName)"
+}
+$target       = $item.ActionData
+$guid         = Get-DeterministicSrpGuid -InputString $target.TargetPath
+$ruleKey      = "$srpPaths\$guid"
+$ifeoKey      = "$ifeoBase\$($target.ExeName)"
+$filterSubKey = "$ifeoKey\$guid"
+try {
+if ($Op -eq 'Apply') {
+$srpSubNames = & $getHklmSubKeyNames $srpPaths
+if ($null -ne $srpSubNames) {
+foreach ($subChild in $srpSubNames) {
+$subPath      = Join-Path -Path $srpPaths -ChildPath $subChild
+$existingData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
+if ($existingData -eq $target.TargetPath -and $subChild -ne $guid) {
+Remove-UltixRegItem -Path $subPath -IgnoreMissing -Module "Z5_Utilities"
+}
+}
+}
+Set-UltixRegValue -Path $ruleKey -Name "Description" -Value "WinUltix SRP Lockdown" -Type String -Module "Z5_Utilities"
+Set-UltixRegValue -Path $ruleKey -Name "ItemData" -Value $target.TargetPath -Type String -Module "Z5_Utilities"
+Set-UltixRegValue -Path $ruleKey -Name "SaferFlags" -Value 0 -Type DWord -Module "Z5_Utilities"
+if ($target.IsCustom -and $target.TargetPath -notmatch '[\*\?]') {
+Set-UltixRegValue -Path $ifeoKey -Name "UseFilter" -Value 1 -Type DWord -Module "Z5_Utilities"
+Set-UltixRegValue -Path $ifeoKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z5_Utilities"
+Set-UltixRegValue -Path $filterSubKey -Name "FilterFullPath" -Value $target.TargetPath -Type String -Module "Z5_Utilities"
+Set-UltixRegValue -Path $filterSubKey -Name "Debugger" -Value $nullStub -Type String -Module "Z5_Utilities"
+Set-UltixRegValue -Path $filterSubKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z5_Utilities"
+} else {
+Remove-UltixRegItem -Path $ifeoKey -Name "UseFilter" -IgnoreMissing -Module "Z5_Utilities"
+Set-UltixRegValue -Path $ifeoKey -Name "Debugger" -Value $nullStub -Type String -Module "Z5_Utilities"
+Set-UltixRegValue -Path $ifeoKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z5_Utilities"
+}
+$procName = [System.IO.Path]::GetFileNameWithoutExtension($target.ExeName)
+$killRes  = Stop-UltixProcess -Name $procName -Module "Z5_Utilities" -PassThru
+if ($killRes.Killed -gt 0) {
+Write-GUI "    [OK] Flushed active process ($procName) from memory."
+}
+if ($killRes.Failed -gt 0) {
+Write-GUI "    [!] Active process ($procName) could not be terminated ($($killRes.Failed) denied); lock will apply on next launch."
+}
+$policyChanged = $true
+} else {
+$itemRemoved = $false
+$srpSubNames = & $getHklmSubKeyNames $srpPaths
+if ($null -ne $srpSubNames) {
+foreach ($subChild in $srpSubNames) {
+$subPath  = Join-Path -Path $srpPaths -ChildPath $subChild
+$itemData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
+if ($subChild -eq $guid -or $itemData -eq $target.TargetPath) {
+Remove-UltixRegItem -Path $subPath -Module "Z5_Utilities"
+$itemRemoved   = $true
+$policyChanged = $true
+}
+}
+}
+if (Test-Path -LiteralPath $ifeoKey) {
+if (Test-Path -LiteralPath $filterSubKey) {
+Remove-UltixRegItem -Path $filterSubKey -IgnoreMissing -Module "Z5_Utilities"
+$itemRemoved   = $true
+$policyChanged = $true
+}
+$isManaged = (Get-ItemProperty -LiteralPath $ifeoKey -Name "WinUltixManaged" -ErrorAction SilentlyContinue).WinUltixManaged
+$dbgVal    = (Get-ItemProperty -LiteralPath $ifeoKey -Name "Debugger" -ErrorAction SilentlyContinue).Debugger
+if ($isManaged -eq 1 -or $dbgVal -match "systray\.exe") {
+if (-not $target.IsCustom -or $dbgVal -match "systray\.exe") {
+Remove-UltixRegItem -Path $ifeoKey -Name "Debugger" -IgnoreMissing -Module "Z5_Utilities"
+}
+$remainingSubNames = & $getHklmSubKeyNames $ifeoKey
+$remSubCount       = if ($null -ne $remainingSubNames) { $remainingSubNames.Count } else { -1 }
+if ($remSubCount -eq 0) {
+Remove-UltixRegItem -Path $ifeoKey -Name "UseFilter" -IgnoreMissing -Module "Z5_Utilities"
+Remove-UltixRegItem -Path $ifeoKey -Name "WinUltixManaged" -IgnoreMissing -Module "Z5_Utilities"
+}
+$remainingProps = Get-UltixRegValueMap -Path $ifeoKey
+if ($remSubCount -eq 0 -and $remainingProps.Count -eq 0) {
+Remove-UltixRegItem -Path $ifeoKey -IgnoreMissing -Module "Z5_Utilities"
+}
+$itemRemoved   = $true
+$policyChanged = $true
+}
+}
+if ($itemRemoved) {
+Write-GUI "    [OK] SRP & IFEO restriction rules purged from registry."
+} else {
+Write-GUI "    [SKIPPED] No active SRP/IFEO lock found for this target (already unlocked)."
+}
+}
+} catch {
+$errorCount++
+Write-GUI "    [ERROR] Failed to modify execution lock ($($item.UIDisplayName)): $($_.Exception.Message)"
+}
+}
+if ($Op -eq 'Revert' -and (Test-Path -LiteralPath $srpPaths)) {
+$remainingSrpNames = & $getHklmSubKeyNames $srpPaths
+if ($null -ne $remainingSrpNames -and $remainingSrpNames.Count -eq 0) {
+try {
+Remove-UltixRegItem -Path $srpRoot -IgnoreMissing -Module "Z5_Utilities"
+} catch {
+$errorCount++
+Write-GUI "    [ERROR] Failed to remove empty Safer root key: $($_.Exception.Message)"
+}
+}
+}
+if ($Op -eq 'Revert' -and $ClearCustomRoster) {
+if ($errorCount -eq 0) {
+$customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
+if (Test-Path -LiteralPath $customSrpKey) {
+try {
+Remove-UltixRegItem -Path $customSrpKey -IgnoreMissing -Module "Z5_Utilities"
+$customRosterCleared = $true
+} catch {
+$errorCount++
+Write-GUI "    [ERROR] Failed to purge custom SRP roster ($customSrpKey): $($_.Exception.Message)"
+}
+}
+} else {
+Write-GUI "    [!] Retained custom SRP roster (HKLM:\SOFTWARE\WinUltix\SRP) because $errorCount revert error(s) occurred."
+}
+}
+$exitCode = $null
+if ($policyChanged) {
+Write-GUI " -> Refreshing Safer API policy tokens (gpupdate.exe /force in background)..."
+if ($null -ne $UltixSync) { $UltixSync.Progress = 85 }
+try {
+$exitCode = Invoke-UltixExe -FilePath "gpupdate.exe" -Arguments @("/force") -Module "Z5_Utilities"
+if ($exitCode -ne 0) {
+$gpUpdateFailed = $true
+$errorCount++
+Write-GUI "    [ERROR] gpupdate.exe /force failed (ExitCode: $exitCode). Safer API tokens may require sign-out or reboot."
+}
+} catch {
+$gpUpdateFailed = $true
+$errorCount++
+Write-GUI "    [ERROR] Failed to execute gpupdate.exe /force: $($_.Exception.Message)"
+}
+}
+if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+return [PSCustomObject]@{
+UltixSrpResult      = $true
+PolicyChanged       = $policyChanged
+ExitCode            = $exitCode
+GpUpdateFailed      = $gpUpdateFailed
+ErrorCount          = $errorCount
+CustomRosterCleared = $customRosterCleared
+Operation           = $Op
+}
+} -OnComplete ({
+param($taskOut)
+Update-Progress 0
+$res = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixSrpResult"
+if ($null -ne $res) {
+if ($res.PolicyChanged -and -not $res.GpUpdateFailed -and $res.ExitCode -eq 0) {
+Write-GUI "    [OK] Kernel IFEO and AuthZ policy tokens updated (ExitCode: $($res.ExitCode))."
+}
+if ($res.CustomRosterCleared) {
+Write-GUI "    [OK] Custom SRP+IFEO tracking roster (HKLM:\SOFTWARE\WinUltix\SRP) purged."
+}
+if ($res.ErrorCount -gt 0) {
+Write-GUI " -> [!] Execution lock operation finished with $($res.ErrorCount) error(s) ($Operation)."
+} elseif ($res.PolicyChanged) {
+Write-GUI " -> Execution lock operation completed ($Operation)."
+} else {
+Write-GUI " -> [SKIPPED] Execution lock operation finished ($Operation - no active locks changed)."
+}
+} else {
+Write-GUI " -> Execution lock operation completed ($Operation)."
+}
+if ($null -eq $UltixSync) {
+Write-GUI ""
 }
 }.GetNewClosure())
 }
@@ -13188,10 +13548,6 @@ Write-GUI " -> Applying DNS profile '$Provider' (DoH: $EnableDoH, IPv6: $EnableI
 Update-Progress 20
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($Provider, $EnableDoH, $EnableIPv6) -ScriptBlock {
 param([string]$TargetProvider, [bool]$UseDoH, [bool]$UseIPv6)
-$logLine = {
-param([string]$Msg)
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-}
 $normIp = {
 param([string]$Addr)
 $parsed = $null
@@ -13202,7 +13558,7 @@ $dnsCatalog = Get-UltixDnsCatalog
 $isDhcp     = ($TargetProvider -eq "Default (DHCP)")
 $cfg        = if (-not $isDhcp -and $dnsCatalog.Contains($TargetProvider)) { $dnsCatalog[$TargetProvider] } else { $null }
 if (-not $isDhcp -and $null -eq $cfg) {
-& $logLine " [ERROR] Unknown DNS provider profile '$TargetProvider'. Aborting without changes."
+Write-GUI " [ERROR] Unknown DNS provider profile '$TargetProvider'. Aborting without changes."
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
 return [PSCustomObject]@{
 UltixDnsResult     = $true
@@ -13220,7 +13576,7 @@ CacheFlushed       = $false
 }
 $routedAdapters = @(Get-UltixActiveNetworkAdapters)
 if ($routedAdapters.Count -eq 0) {
-& $logLine " [ERROR] No active network adapters with a default gateway found. DNS changes aborted."
+Write-GUI " [ERROR] No active network adapters with a default gateway found. DNS changes aborted."
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
 return [PSCustomObject]@{
 UltixDnsResult     = $true
@@ -13261,7 +13617,7 @@ if (-not [string]::IsNullOrWhiteSpace($dohEntry.ServerAddress)) {
 } catch {
 $dohErrors++
 $totalErrors++
-& $logLine " [ERROR] Failed to query existing DnsClient DoH server table: $($_.Exception.Message)"
+Write-GUI " [ERROR] Failed to query existing DnsClient DoH server table: $($_.Exception.Message)"
 }
 }
 $totalNics = $routedAdapters.Count
@@ -13283,7 +13639,7 @@ Remove-UltixRegItem -Path $dohRoot -IgnoreMissing -Module "Z5_Utilities"
 } catch {
 $nicErrCount++
 $dohErrors++
-& $logLine " [ERROR] [$ifName]: Failed to clear previous DoH interface settings ($dohRoot): $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to clear previous DoH interface settings ($dohRoot): $($_.Exception.Message)"
 }
 }
 if ($isDhcp) {
@@ -13291,11 +13647,11 @@ try {
 [void](Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses" -Action {
 Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -ErrorAction Stop
 } -SuccessOutput "Reset DNS to DHCP on [$ifName]" -Module "Z5_Utilities")
-& $logLine " -> [$ifName]: Reverted IPv4/IPv6 DNS to DHCP and cleared DoH locks."
+Write-GUI " -> [$ifName]: Reverted IPv4/IPv6 DNS to DHCP and cleared DoH locks."
 } catch {
 $nicErrCount++
 $ipv4Errors++
-& $logLine " [ERROR] [$ifName]: Failed to reset DNS to DHCP: $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to reset DNS to DHCP: $($_.Exception.Message)"
 }
 if ($nicErrCount -eq 0) {
 $configuredAdapters++
@@ -13316,7 +13672,7 @@ Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -Error
 } catch {
 $nicErrCount++
 $ipv6Errors++
-& $logLine " [ERROR] [$ifName]: Failed to clear live static IPv6 DNS in NSI: $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to clear live static IPv6 DNS in NSI: $($_.Exception.Message)"
 }
 }
 try {
@@ -13327,7 +13683,7 @@ foreach ($ip4 in $v4List) { $allServers.Add($ip4) }
 } catch {
 $nicErrCount++
 $ipv4Errors++
-& $logLine " [ERROR] [$ifName]: Failed to set IPv4 DNS servers: $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to set IPv4 DNS servers: $($_.Exception.Message)"
 }
 if ($UseIPv6 -and $v6List.Count -gt 0) {
 $v6Literal = ($v6List | ForEach-Object { "'$_'" }) -join ","
@@ -13339,11 +13695,11 @@ foreach ($ip6 in $v6List) { $allServers.Add($ip6) }
 } catch {
 $nicErrCount++
 $ipv6Errors++
-& $logLine " [ERROR] [$ifName]: Failed to set IPv6 DNS servers (IPv6 stack unbound or unavailable): $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to set IPv6 DNS servers (IPv6 stack unbound or unavailable): $($_.Exception.Message)"
 }
 } else {
 if ($UseIPv6 -and $v6List.Count -eq 0) {
-& $logLine " [*] [$ifName]: '$TargetProvider' is IPv4-only (no native IPv6 DNS). Cleared static IPv6 override to prevent filter bypass."
+Write-GUI " [*] [$ifName]: '$TargetProvider' is IPv4-only (no native IPv6 DNS). Cleared static IPv6 override to prevent filter bypass."
 }
 $tcp6IfKey = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$ifGuid"
 if (Test-Path -LiteralPath $tcp6IfKey) {
@@ -13354,19 +13710,19 @@ Set-UltixRegValue -Path $tcp6IfKey -Name "NameServer" -Value "" -Type String -Mo
 } catch {
 $nicErrCount++
 $ipv6Errors++
-& $logLine " [ERROR] [$ifName]: Failed to clear Tcpip6 static NameServer registry fallback: $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to clear Tcpip6 static NameServer registry fallback: $($_.Exception.Message)"
 }
 }
 }
 }
 if ($allServers.Count -gt 0) {
-& $logLine " -> [$ifName]: Enforced servers: $($allServers -join ', ')"
+Write-GUI " -> [$ifName]: Enforced servers: $($allServers -join ', ')"
 }
 if ($UseDoH) {
 if ($allServers.Count -eq 0) {
 $nicErrCount++
 $dohErrors++
-& $logLine " [ERROR] [$ifName]: Skipped DoH activation because no DNS servers were enforced on this adapter."
+Write-GUI " [ERROR] [$ifName]: Skipped DoH activation because no DNS servers were enforced on this adapter."
 } else {
 $nicDohErrors    = 0
 $dohAppliedCount = 0
@@ -13396,7 +13752,7 @@ $ipDohFailed = $true
 $nicDohErrors++
 $nicErrCount++
 $dohErrors++
-& $logLine " [ERROR] [$ifName]: Failed to register DoH template via DnsClient cmdlet for ${ip}: $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to register DoH template via DnsClient cmdlet for ${ip}: $($_.Exception.Message)"
 }
 }
 $wkKey = "$wellKnownBase\$ip"
@@ -13407,7 +13763,7 @@ $ipDohFailed = $true
 $nicDohErrors++
 $nicErrCount++
 $dohErrors++
-& $logLine " [ERROR] [$ifName]: Failed to write DohWellKnownServers template for ${ip}: $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to write DohWellKnownServers template for ${ip}: $($_.Exception.Message)"
 }
 $isV6         = ($ip -match ":")
 $targetDohKey = if ($isV6) { "$dohV6Root\$ip" } else { "$dohV4Root\$ip" }
@@ -13418,7 +13774,7 @@ $ipDohFailed = $true
 $nicDohErrors++
 $nicErrCount++
 $dohErrors++
-& $logLine " [ERROR] [$ifName]: Failed to enforce DohFlags for ${ip}: $($_.Exception.Message)"
+Write-GUI " [ERROR] [$ifName]: Failed to enforce DohFlags for ${ip}: $($_.Exception.Message)"
 }
 if (-not $ipDohFailed) {
 $dohAppliedCount++
@@ -13426,12 +13782,12 @@ $dohAppliedCount++
 }
 if ($nicDohErrors -eq 0 -and $dohAppliedCount -eq $allServers.Count) {
 if ($hasDohCmd) {
-& $logLine "    [+] Native DoH encryption activated ($($cfg.Template))."
+Write-GUI "    [+] Native DoH encryption activated ($($cfg.Template))."
 } else {
-& $logLine "    [*] [$ifName]: Native DoH cmdlets unavailable on this Windows build (Win11+ required); wrote DoH registry policies only."
+Write-GUI "    [*] [$ifName]: Native DoH cmdlets unavailable on this Windows build (Win11+ required); wrote DoH registry policies only."
 }
 } else {
-& $logLine "    [!] Native DoH activation incomplete on [$ifName] ($dohAppliedCount/$($allServers.Count) server(s) configured; $nicDohErrors error(s))."
+Write-GUI "    [!] Native DoH activation incomplete on [$ifName] ($dohAppliedCount/$($allServers.Count) server(s) configured; $nicDohErrors error(s))."
 }
 }
 }
@@ -13449,7 +13805,7 @@ $cacheFlushed = $true
 } catch {
 $cacheErrors++
 $totalErrors++
-& $logLine " [ERROR] Failed to flush DNS resolver cache: $($_.Exception.Message)"
+Write-GUI " [ERROR] Failed to flush DNS resolver cache: $($_.Exception.Message)"
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
 return [PSCustomObject]@{
@@ -13468,14 +13824,15 @@ CacheFlushed       = $cacheFlushed
 } -OnComplete ({
 param($taskOut)
 Update-Progress 0
-Update-DNSLabel
-$res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixDnsResult").Count -gt 0 }) | Select-Object -Last 1
+if ($null -eq $UltixSync) { Update-DNSLabel }
+$trail = if ($null -eq $UltixSync) { "`n" } else { "" }
+$res = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixDnsResult"
 if ($null -eq $res) {
-Write-GUI " -> [!] DNS configuration finished with an unknown result state.`n"
+Write-GUI " -> [!] DNS configuration finished with an unknown result state.$trail"
 return
 }
 if ($res.Aborted) {
-Write-GUI " -> [!] DNS configuration aborted: $($res.AbortReason).`n"
+Write-GUI " -> [!] DNS configuration aborted: $($res.AbortReason).$trail"
 return
 }
 if ($res.ErrorCount -gt 0) {
@@ -13485,59 +13842,91 @@ if ($res.IPv6Errors -gt 0)  { $layerParts.Add("IPv6: $($res.IPv6Errors)") }
 if ($res.DoHErrors -gt 0)   { $layerParts.Add("DoH: $($res.DoHErrors)") }
 if ($res.CacheErrors -gt 0) { $layerParts.Add("Cache: $($res.CacheErrors)") }
 $breakdown = if ($layerParts.Count -gt 0) { " [$($layerParts -join ', ')]" } else { "" }
-Write-GUI " -> [!] DNS configuration finished with $($res.ErrorCount) error(s) across $($res.AdapterCount) adapter(s)$breakdown.`n"
+Write-GUI " -> [!] DNS configuration finished with $($res.ErrorCount) error(s) across $($res.AdapterCount) adapter(s)$breakdown.$trail"
 } else {
-Write-GUI " -> DNS configuration completed across $($res.ConfiguredAdapters)/$($res.AdapterCount) adapter(s) and resolver cache flushed.`n"
+Write-GUI " -> DNS configuration completed across $($res.ConfiguredAdapters)/$($res.AdapterCount) adapter(s) and resolver cache flushed.$trail"
 }
 }.GetNewClosure())
 }
 function Start-ClassicNet {
-Invoke-UltixStep -Command "Start-Process 'ncpa.cpl'" -Action {
-Start-Process "ncpa.cpl"
-} -SuccessOutput "Launched Network Connections (ncpa.cpl)" -Module "Z5_Utilities"
+try {
+[void](Invoke-UltixStep -Command "Start-Process 'ncpa.cpl'" -Action {
+Start-Process "ncpa.cpl" -ErrorAction Stop
+} -SuccessOutput "Launched Network Connections (ncpa.cpl)" -Module "Z5_Utilities")
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Network Connections (ncpa.cpl): $($_.Exception.Message)`n"
+}
 }
 function Start-ClassicApps {
-Invoke-UltixStep -Command "Start-Process 'appwiz.cpl'" -Action {
-Start-Process "appwiz.cpl"
-} -SuccessOutput "Launched Programs and Features (appwiz.cpl)" -Module "Z5_Utilities"
+try {
+[void](Invoke-UltixStep -Command "Start-Process 'appwiz.cpl'" -Action {
+Start-Process "appwiz.cpl" -ErrorAction Stop
+} -SuccessOutput "Launched Programs and Features (appwiz.cpl)" -Module "Z5_Utilities")
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Programs and Features (appwiz.cpl): $($_.Exception.Message)`n"
+}
 }
 function Start-ClassicSound {
-Invoke-UltixStep -Command "Start-Process 'mmsys.cpl'" -Action {
-Start-Process "mmsys.cpl"
-} -SuccessOutput "Launched Sound Properties (mmsys.cpl)" -Module "Z5_Utilities"
+try {
+[void](Invoke-UltixStep -Command "Start-Process 'mmsys.cpl'" -Action {
+Start-Process "mmsys.cpl" -ErrorAction Stop
+} -SuccessOutput "Launched Sound Properties (mmsys.cpl)" -Module "Z5_Utilities")
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Sound Properties (mmsys.cpl): $($_.Exception.Message)`n"
+}
 }
 function Start-ClassicPrinters {
 $shellUri = "shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{A8A91A66-3A7D-4424-8D24-04E180695C7A}"
-Invoke-UltixStep -Command "Start-Process 'explorer.exe' -ArgumentList '$shellUri'" -Action {
-Start-Process "explorer.exe" -ArgumentList $shellUri
-} -SuccessOutput "Launched Win32 Devices and Printers" -Module "Z5_Utilities"
+try {
+[void](Invoke-UltixStep -Command "Start-Process 'explorer.exe' -ArgumentList '$shellUri'" -Action {
+Start-Process "explorer.exe" -ArgumentList $shellUri -ErrorAction Stop
+} -SuccessOutput "Launched Win32 Devices and Printers" -Module "Z5_Utilities")
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Win32 Devices and Printers: $($_.Exception.Message)`n"
+}
 }
 function Start-ClassicSysProp {
-Invoke-UltixStep -Command "Start-Process 'SystemPropertiesAdvanced.exe'" -Action {
-Start-Process "SystemPropertiesAdvanced.exe"
-} -SuccessOutput "Launched Advanced System Properties" -Module "Z5_Utilities"
+try {
+[void](Invoke-UltixStep -Command "Start-Process 'SystemPropertiesAdvanced.exe'" -Action {
+Start-Process "SystemPropertiesAdvanced.exe" -ErrorAction Stop
+} -SuccessOutput "Launched Advanced System Properties" -Module "Z5_Utilities")
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Advanced System Properties: $($_.Exception.Message)`n"
+}
 }
 function Start-ClassicPower {
-Invoke-UltixStep -Command "Start-Process 'powercfg.cpl'" -Action {
-Start-Process "powercfg.cpl"
-} -SuccessOutput "Launched Power Options (powercfg.cpl)" -Module "Z5_Utilities"
+try {
+[void](Invoke-UltixStep -Command "Start-Process 'powercfg.cpl'" -Action {
+Start-Process "powercfg.cpl" -ErrorAction Stop
+} -SuccessOutput "Launched Power Options (powercfg.cpl)" -Module "Z5_Utilities")
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Power Options (powercfg.cpl): $($_.Exception.Message)`n"
+}
 }
 function Start-ClassicGpoOrReg {
+try {
 if ([System.IO.File]::Exists("$env:windir\System32\gpedit.msc")) {
 $gpoPath = "$env:windir\System32\gpedit.msc"
-Invoke-UltixStep -Command "Start-Process 'mmc.exe' -ArgumentList '`"$gpoPath`"'" -Action {
-Start-Process "mmc.exe" -ArgumentList "`"$gpoPath`""
-} -SuccessOutput "Launched Local Group Policy Editor (gpedit.msc)" -Module "Z5_Utilities"
+[void](Invoke-UltixStep -Command "Start-Process 'mmc.exe' -ArgumentList '`"$gpoPath`"'" -Action {
+Start-Process "mmc.exe" -ArgumentList "`"$gpoPath`"" -ErrorAction Stop
+} -SuccessOutput "Launched Local Group Policy Editor (gpedit.msc)" -Module "Z5_Utilities")
 } else {
-Invoke-UltixStep -Command "Start-Process 'regedit.exe'" -Action {
-Start-Process "regedit.exe"
-} -SuccessOutput "Launched Registry Editor (regedit.exe)" -Module "Z5_Utilities"
+[void](Invoke-UltixStep -Command "Start-Process 'regedit.exe'" -Action {
+Start-Process "regedit.exe" -ErrorAction Stop
+} -SuccessOutput "Launched Registry Editor (regedit.exe)" -Module "Z5_Utilities")
+}
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Group Policy / Registry Editor: $($_.Exception.Message)`n"
 }
 }
 function Start-ClassicCompMgmt {
-Invoke-UltixStep -Command "Start-Process 'compmgmt.msc'" -Action {
-Start-Process "compmgmt.msc"
-} -SuccessOutput "Launched Computer Management (compmgmt.msc)" -Module "Z5_Utilities"
+try {
+[void](Invoke-UltixStep -Command "Start-Process 'compmgmt.msc'" -Action {
+Start-Process "compmgmt.msc" -ErrorAction Stop
+} -SuccessOutput "Launched Computer Management (compmgmt.msc)" -Module "Z5_Utilities")
+} catch {
+Write-GUI " -> [ERROR] Failed to launch Computer Management (compmgmt.msc): $($_.Exception.Message)`n"
+}
 }
 function Initialize-Z5UI {
 param([System.Windows.Forms.TabControl]$TabControl)
@@ -13561,7 +13950,7 @@ Invoke-UltixAuditFlow `
 -ExecutorFunction "Invoke-ApplyRegistry" `
 -ExecutorExtraParams @{
 CategoryName = $CategoryName
-RefreshShell = $true
+Module       = "Z5_Utilities"
 } `
 -ControlsToDisable $allTabButtons.ToArray() `
 -AuditOnly:$AuditOnly.IsPresent `
@@ -13622,16 +14011,15 @@ return
 }
 $regKey   = "HKLM:\SOFTWARE\WinUltix\SRP"
 $valLabel = $exeName
-if (Test-Path -LiteralPath $regKey) {
-$existingProps = Get-ItemProperty -LiteralPath $regKey -ErrorAction SilentlyContinue
-if ($null -ne $existingProps) {
-$existingNames = @($existingProps.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$' } | Select-Object -ExpandProperty Name)
-foreach ($en in $existingNames) {
-if ([string]::Equals([string]$existingProps.$en, $fullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-Write-GUI " -> Custom SRP+IFEO target already registered: $en ($fullPath)`n"
+$existingMap = Get-UltixRegValueMap -Path $regKey
+if ($existingMap.Count -gt 0) {
+foreach ($kvp in $existingMap.GetEnumerator()) {
+if ([string]::Equals([string]$kvp.Value, $fullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+Write-GUI " -> Custom SRP+IFEO target already registered: $($kvp.Key) ($fullPath)`n"
 return
 }
 }
+$existingNames = @($existingMap.Keys)
 if ($existingNames -contains $valLabel) {
 $parentFolder = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($fullPath))
 $baseAlias    = if (-not [string]::IsNullOrWhiteSpace($parentFolder)) { "$exeName ($parentFolder)" } else { "$exeName #2" }
@@ -13640,7 +14028,6 @@ $suffixIdx    = 2
 while ($existingNames -contains $valLabel) {
 $valLabel = "$baseAlias #$suffixIdx"
 $suffixIdx++
-}
 }
 }
 }
@@ -13831,19 +14218,21 @@ Set-CustomDNS -Provider ([string]$comboDNS.SelectedItem) -EnableDoH $chkDoH.Chec
 $btnApplyDNS.Add_MouseEnter({
 Show-Description (Format-UltixDnsDescription -Provider ([string]$comboDNS.SelectedItem))
 }.GetNewClosure())
-$global:lblCurrentDNS = New-Object System.Windows.Forms.Label
-$global:lblCurrentDNS.Text = "Current DNS: Reading from active route..."
-$global:lblCurrentDNS.UseMnemonic = $false
-$global:lblCurrentDNS.Location = New-Object System.Drawing.Point(15, 305)
-$global:lblCurrentDNS.Size = New-Object System.Drawing.Size(370, 34)
-$global:lblCurrentDNS.Font = $dnsLabelFont
-$global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
-$global:lblCurrentDNS.Add_MouseEnter({
+$btnApplyDNS.Add_MouseLeave({ Restore-Log })
+$lblCurrentDNS = New-Object System.Windows.Forms.Label
+$lblCurrentDNS.Text = "Current DNS: Reading from active route..."
+$lblCurrentDNS.UseMnemonic = $false
+$lblCurrentDNS.Location = New-Object System.Drawing.Point(15, 305)
+$lblCurrentDNS.Size = New-Object System.Drawing.Size(370, 34)
+$lblCurrentDNS.Font = $dnsLabelFont
+$lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
+$lblCurrentDNS.Add_MouseEnter({
 if (-not [string]::IsNullOrWhiteSpace($this.AccessibleDescription)) {
 Show-Description $this.AccessibleDescription
 }
 })
-$global:lblCurrentDNS.Add_MouseLeave({ Restore-Log })
+$lblCurrentDNS.Add_MouseLeave({ Restore-Log })
+Register-UltixDnsLabel -Label $lblCurrentDNS
 $lblClassic = New-Object System.Windows.Forms.Label
 $lblClassic.Text = "Classic Win32 Control & Admin Applets"
 $lblClassic.AccessibleName = "SectionHeader"
@@ -13893,7 +14282,7 @@ $comboDNS, $chkDoH, $chkIPv6, $btnApplyDNS,
 $btnNetCpl, $btnSndCpl, $btnAppCpl, $btnPrnCpl, $btnSysCpl, $btnPwrCpl, $btnGpoCpl, $btnMgmtCpl
 ))
 $tabSec.Controls.AddRange(@(
-$lblDNS, $comboDNS, $chkDoH, $chkIPv6, $global:lblCurrentDNS, $lblClassic
+$lblDNS, $comboDNS, $chkDoH, $chkIPv6, $lblCurrentDNS, $lblClassic
 ))
 $TabControl.Controls.Add($tabSec)
 }
@@ -13910,17 +14299,40 @@ $ans = if ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $g
 }
 return ($ans -eq [System.Windows.Forms.DialogResult]::Yes)
 }
+function Unlock-UltixProtectedDoSvc {
+param(
+[int]$TargetStart = 2,
+[switch]$ForceTargetStart,
+[switch]$StartService,
+[string]$Module = "Z6_Integrity"
+)
+$sPath = "HKLM:\SYSTEM\CurrentControlSet\Services\dosvc"
+if (-not (Test-Path -LiteralPath $sPath)) { return $false }
+$curSt     = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
+$wasLocked = ($curSt -eq 4)
+$resolved  = if ($null -eq $curSt -or $wasLocked -or $ForceTargetStart.IsPresent) { $TargetStart } else { [int]$curSt }
+Set-ProtectedServiceStart -ServiceName "dosvc" -StartValue $resolved -StartService:$StartService -Module $Module
+if ($wasLocked) {
+Set-UltixRebootRequired -Reason "Services (TI)"
+Write-GUI "    [*] Unlocked TI-protected DoSvc from Start=4 -> $resolved (Reboot recommended to finalize SCM state)."
+}
+return $wasLocked
+}
 function Start-ExternalConsoleAsync {
 param(
 [Parameter(Mandatory=$true)][string]$Title,
 [Parameter(Mandatory=$true)][string]$CommandChain,
-[AllowEmptyCollection()][System.Windows.Forms.Control[]]$ControlsToDisable = @()
+[AllowEmptyCollection()][System.Windows.Forms.Control[]]$ControlsToDisable = @(),
+[switch]$UnlockTrustedInstaller
 )
 $validControls = @($ControlsToDisable | Where-Object { $null -ne $_ })
 Write-GUI " -> Launching external maintenance console: $Title..."
 Update-Progress 20
 Invoke-AsyncTask -ControlsToDisable $validControls -ScriptBlock {
-param($CmdTitle, $CmdChain)
+param($CmdTitle, $CmdChain, $NeedUnlockTI)
+if ($NeedUnlockTI) {
+[void](Unlock-UltixTrustedInstaller -Module "Z6_Integrity")
+}
 $cbsRebootKey      = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
 $hadRebootBefore   = Test-Path -LiteralPath $cbsRebootKey
 $safeTitle         = $CmdTitle -replace '["&|<>^]', ''
@@ -13937,18 +14349,20 @@ $proc.Dispose()
 $rebootLatched = ($exitCode -eq 3010) -or (-not $hadRebootBefore -and (Test-Path -LiteralPath $cbsRebootKey))
 Write-UltixExpertResult -OutputText "External maintenance console [$CmdTitle] closed (RebootPending=$rebootLatched)" -ExitCode $exitCode -Module "Z6_Integrity"
 return [PSCustomObject]@{
-Title          = $CmdTitle
-ExitCode       = $exitCode
-RebootRequired = $rebootLatched
+UltixExtConsoleResult = $true
+Title                 = $CmdTitle
+ExitCode              = $exitCode
+RebootRequired        = $rebootLatched
 }
-} -Arguments @($Title, $CommandChain) -OnComplete ({
-param($res)
+} -Arguments @($Title, $CommandChain, $UnlockTrustedInstaller.IsPresent) -OnComplete ({
+param($taskOut)
 Update-Progress 0
+$res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixExtConsoleResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -ne $res) {
-$code = [int]$res.ExitCode
 if ($res.RebootRequired) {
 Set-UltixRebootRequired -Reason "Servicing/DISM"
 }
+$code = [int]$res.ExitCode
 if ($code -eq 0) {
 Write-GUI " -> [$($res.Title)] completed successfully (Exit Code: 0).`n"
 } elseif ($code -eq 3010) {
@@ -13986,7 +14400,11 @@ Write-UltixExpertCommand -CommandText "dism.exe /Online /Cleanup-Image /AnalyzeC
 try {
 $proc = [System.Diagnostics.Process]::Start($psi)
 if ($null -ne $proc) {
-try { $proc.StandardInput.Close() } catch { }
+try {
+$proc.StandardInput.Close()
+} catch {
+$null = $_
+}
 $stderrTask = $proc.StandardError.ReadToEndAsync()
 $charBuf  = New-Object char[] 1024
 $readTask = $proc.StandardOutput.ReadAsync($charBuf, 0, $charBuf.Length)
@@ -14108,8 +14526,7 @@ Write-GUI " -> WinSxS ResetBase cancelled by user.`n"
 return
 }
 $cmd = "echo Aggressive WinSxS compression in progress [ResetBase]... & dism /online /cleanup-image /startcomponentcleanup /resetbase & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 set WUX_ERR=!STEP_EC!)"
-Unlock-UltixTrustedInstaller -Module "Z6_Integrity"
-Start-ExternalConsoleAsync -Title "WinUltix - WinSxS ResetBase" -CommandChain $cmd -ControlsToDisable $ControlsToDisable
+Start-ExternalConsoleAsync -Title "WinUltix - WinSxS ResetBase" -CommandChain $cmd -ControlsToDisable $ControlsToDisable -UnlockTrustedInstaller
 }
 function Invoke-SystemHealthAudit {
 param([AllowEmptyCollection()][System.Windows.Forms.Control[]]$ControlsToDisable = @())
@@ -14147,17 +14564,19 @@ $cbsReboot = Test-Path -LiteralPath "$cbsKey\RebootPending"
 $sfcPend   = Test-Path -LiteralPath "$cbsKey\PackagesPending"
 $UltixSync.Progress = 100
 return [PSCustomObject]@{
-ImageHealthy  = $isHealthy
-DismExitCode  = [int]$dismExit
-NtfsDirty     = $isDirty
-NtfsDirtyCode = [int]$dirtyCode
-DriveName     = $sysDrive
-CbsReboot     = $cbsReboot
-SfcPending    = $sfcPend
+UltixHealthAuditResult = $true
+ImageHealthy           = $isHealthy
+DismExitCode           = [int]$dismExit
+NtfsDirty              = $isDirty
+NtfsDirtyCode          = [int]$dirtyCode
+DriveName              = $sysDrive
+CbsReboot              = $cbsReboot
+SfcPending             = $sfcPend
 }
 } -OnComplete ({
-param($res)
+param($taskOut)
 Update-Progress 0
+$res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixHealthAuditResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -ne $res) {
 if ($res.ImageHealthy) {
 Write-GUI "  [OK] DISM CheckHealth: No component store corruption detected (CBS Store Clean)."
@@ -14193,8 +14612,7 @@ Write-GUI " -> System Integrity Repair cancelled by user.`n"
 return
 }
 $cmd = "echo [1/3] Running Online CheckDisk Scan... & chkdsk $sysDrive /scan & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 (echo [!] Step 1 [ChkDisk] failed with Exit Code !STEP_EC! & if !WUX_ERR! EQU 0 set WUX_ERR=!STEP_EC!)) & echo. & echo [2/3] Running DISM RestoreHealth... & dism /online /cleanup-image /restorehealth & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 (echo [!] Step 2 [DISM] failed with Exit Code !STEP_EC! & if !WUX_ERR! EQU 0 set WUX_ERR=!STEP_EC!)) & echo. & echo [3/3] Running SFC Scan... & sfc /scannow & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 (echo [!] Step 3 [SFC] failed with Exit Code !STEP_EC! & if !WUX_ERR! EQU 0 set WUX_ERR=!STEP_EC!))"
-Unlock-UltixTrustedInstaller -Module "Z6_Integrity"
-Start-ExternalConsoleAsync -Title "WinUltix - System Integrity Repair" -CommandChain $cmd -ControlsToDisable $ControlsToDisable
+Start-ExternalConsoleAsync -Title "WinUltix - System Integrity Repair" -CommandChain $cmd -ControlsToDisable $ControlsToDisable -UnlockTrustedInstaller
 }
 function Clear-NetworkStack {
 param([System.Windows.Forms.Control[]]$ControlsToDisable)
@@ -14449,34 +14867,28 @@ $stageErrors++
 $UltixSync.Logs.Enqueue(" -> [2/5] [!] BITS queue cleanup partial/failed: $($_.Exception.Message)")
 }
 $UltixSync.Progress = 55
-$catroot2  = "$env:windir\System32\catroot2"
-$dataStore = "$env:windir\SoftwareDistribution\DataStore"
-$cacheState = @{ Removed = 0; Locked = [System.Collections.Generic.List[string]]::new() }
-try {
-[void](Invoke-UltixStep -Command "Remove-Item '$catroot2\*', '$dataStore\*' -Recurse -Force" -Action {
+$catroot2    = "$env:windir\System32\catroot2"
+$dataStore   = "$env:windir\SoftwareDistribution\DataStore"
+$cacheDel    = 0
+$cacheSkip   = 0
+$cacheErrors = [System.Collections.Generic.List[string]]::new()
 foreach ($targetDir in @($catroot2, $dataStore)) {
-if (Test-Path -LiteralPath $targetDir) {
+if ([System.IO.Directory]::Exists($targetDir)) {
 $dirTag = Split-Path -Path $targetDir -Leaf
-foreach ($entry in @(Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction Stop)) {
-try {
-if (-not $entry.PSIsContainer) { $entry.Attributes = 'Normal' }
-Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop
-$cacheState.Removed++
-} catch {
-$cacheState.Locked.Add("$dirTag\$($entry.Name) ($($_.Exception.Message))")
+$rmRes  = Remove-UltixDirectoryTree -Path $targetDir -KeepRoot -Module "Z6_Integrity"
+$cacheDel  += [int]$rmRes.Deleted
+$cacheSkip += [int]$rmRes.Skipped
+if ($rmRes.Skipped -gt 0) {
+$errDetail = if (-not [string]::IsNullOrWhiteSpace($rmRes.FirstError)) { " ($($rmRes.FirstError))" } else { "" }
+$cacheErrors.Add("${dirTag}: $($rmRes.Skipped) skipped$errDetail")
 }
 }
 }
-}
-if ($cacheState.Locked.Count -gt 0) {
-throw "Removed $($cacheState.Removed) object(s), but $($cacheState.Locked.Count) locked/failed: $(($cacheState.Locked | Select-Object -First 4) -join '; ')"
-}
-return "Flushed $($cacheState.Removed) item(s) across Catroot2 and DataStore"
-} -SuccessOutput "Flushed Catroot2 catalog cache and WU DataStore" -Module "Z6_Integrity")
-$UltixSync.Logs.Enqueue(" -> [3/5] Flushed Catroot2 cryptographic catalog cache and WU DataStore ($($cacheState.Removed) object(s)).")
-} catch {
+if ($cacheSkip -eq 0) {
+$UltixSync.Logs.Enqueue(" -> [3/5] Flushed Catroot2 cryptographic catalog cache and WU DataStore ($cacheDel object(s)).")
+} else {
 $stageErrors++
-$UltixSync.Logs.Enqueue(" -> [3/5] [!] Catroot2/DataStore flush partial/failed: $($_.Exception.Message)")
+$UltixSync.Logs.Enqueue(" -> [3/5] [!] Catroot2/DataStore flush partial ($cacheDel removed, $cacheSkip locked/skipped): $($cacheErrors -join '; ').")
 }
 $UltixSync.Progress = 75
 $modernDlls = @(
@@ -14518,14 +14930,13 @@ foreach ($svc in $svcDefaults.Keys) {
 try {
 $sPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
 if (-not (Test-Path -LiteralPath $sPath)) { continue }
-$curSt     = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
-$wasLocked = ($curSt -eq 4)
-$targetSt  = if ($null -eq $curSt -or $wasLocked) { $svcDefaults[$svc] } else { [int]$curSt }
-$startNow  = ($svc -in @("cryptSvc", "bits", "wuauserv", "dosvc"))
+$startNow = ($svc -in @("cryptSvc", "bits", "wuauserv", "dosvc"))
+if ($svc -eq "dosvc") {
+[void](Unlock-UltixProtectedDoSvc -TargetStart $svcDefaults[$svc] -StartService:$startNow -Module "Z6_Integrity")
+} else {
+$curSt    = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
+$targetSt = if ($null -eq $curSt -or $curSt -eq 4) { $svcDefaults[$svc] } else { [int]$curSt }
 Set-ProtectedServiceStart -ServiceName $svc -StartValue $targetSt -StartService:$startNow -Module "Z6_Integrity"
-if ($wasLocked -and $svc -eq "dosvc") {
-Set-UltixRebootRequired -Reason "Services (TI)"
-$UltixSync.Logs.Enqueue("    [*] Unlocked TI-protected DoSvc from Start=4 -> $targetSt (Reboot recommended to finalize SCM state).")
 }
 if ($startNow) {
 $scObj = $null
@@ -14572,15 +14983,15 @@ $UltixSync.Progress = 40
 $verifyOut = ""
 $verifyOk  = $false
 try {
-$verifyOut = Invoke-UltixStep -Command "winmgmt.exe /verifyrepository" -Action {
-$outText = (& winmgmt.exe /verifyrepository 2>&1 | Out-String).Trim()
-$ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-if ($ec -ne 0) {
-throw "Exit Code ${ec}: $outText"
+$vRes = Invoke-UltixExe -FilePath "winmgmt.exe" -Arguments @("/verifyrepository") -Module "Z6_Integrity" -CaptureOutput
+if ($vRes.ExitCode -eq 0) {
+$verifyOut = if (-not [string]::IsNullOrWhiteSpace($vRes.StdOut)) { $vRes.StdOut.Trim() } else { $vRes.StdErr.Trim() }
+$verifyOk  = $true
+} else {
+$verifyErr = if (-not [string]::IsNullOrWhiteSpace($vRes.StdErr)) { $vRes.StdErr.Trim() } else { $vRes.StdOut.Trim() }
+$verifyOut = "Exit Code $($vRes.ExitCode): $verifyErr"
+$verifyOk  = $false
 }
-return $outText
-} -Module "Z6_Integrity"
-$verifyOk = $true
 } catch {
 $verifyOut = $_.Exception.Message
 $verifyOk  = $false
@@ -14598,13 +15009,15 @@ $cimHealthy = $false
 }
 $UltixSync.Progress = 100
 return [PSCustomObject]@{
-VerifyOutput  = $verifyOut
-VerifyHealthy = $verifyOk
-CimHealthy    = $cimHealthy
+UltixWmiAuditResult = $true
+VerifyOutput        = $verifyOut
+VerifyHealthy       = $verifyOk
+CimHealthy          = $cimHealthy
 }
 } -OnComplete {
-param($res)
+param($taskOut)
 Update-Progress 0
+$res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixWmiAuditResult").Count -gt 0 }) | Select-Object -Last 1
 if ($null -ne $res) {
 if ($res.VerifyHealthy) {
 Write-GUI "  [OK] winmgmt /verifyrepository: $($res.VerifyOutput)"
@@ -14638,30 +15051,29 @@ Start-Service -Name "Winmgmt" -WarningAction SilentlyContinue -ErrorAction Stop
 $UltixSync.Progress = 25
 $UltixSync.Logs.Enqueue(" -> [1/3] Running winmgmt /verifyrepository...")
 try {
-$verifyOut = Invoke-UltixStep -Command "winmgmt.exe /verifyrepository" -Action {
-$outText = (& winmgmt.exe /verifyrepository 2>&1 | Out-String).Trim()
-$ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-if ($ec -ne 0) {
-throw "Exit Code ${ec}: $outText"
-}
-return $outText
-} -Module "Z6_Integrity"
+$vRes = Invoke-UltixExe -FilePath "winmgmt.exe" -Arguments @("/verifyrepository") -Module "Z6_Integrity" -CaptureOutput
+if ($vRes.ExitCode -eq 0) {
+$verifyOut = if (-not [string]::IsNullOrWhiteSpace($vRes.StdOut)) { $vRes.StdOut.Trim() } else { $vRes.StdErr.Trim() }
 $UltixSync.Logs.Enqueue("    [*] Status: $verifyOut")
+} else {
+$verifyErr = if (-not [string]::IsNullOrWhiteSpace($vRes.StdErr)) { $vRes.StdErr.Trim() } else { $vRes.StdOut.Trim() }
+$UltixSync.Logs.Enqueue("    [!] Verification flagged repository error (proceeding to salvage): Exit Code $($vRes.ExitCode): $verifyErr")
+}
 } catch {
 $UltixSync.Logs.Enqueue("    [!] Verification flagged repository error (proceeding to salvage): $($_.Exception.Message)")
 }
 $UltixSync.Progress = 55
 $UltixSync.Logs.Enqueue(" -> [2/3] Executing non-destructive winmgmt /salvagerepository...")
 try {
-$salvageOut = Invoke-UltixStep -Command "winmgmt.exe /salvagerepository" -Action {
-$outText = (& winmgmt.exe /salvagerepository 2>&1 | Out-String).Trim()
-$ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-if ($ec -ne 0) {
-throw "Exit Code ${ec}: $outText"
-}
-return $outText
-} -Module "Z6_Integrity"
+$sRes = Invoke-UltixExe -FilePath "winmgmt.exe" -Arguments @("/salvagerepository") -Module "Z6_Integrity" -CaptureOutput
+if ($sRes.ExitCode -eq 0) {
+$salvageOut = if (-not [string]::IsNullOrWhiteSpace($sRes.StdOut)) { $sRes.StdOut.Trim() } else { $sRes.StdErr.Trim() }
 $UltixSync.Logs.Enqueue("    [*] Result: $salvageOut")
+} else {
+$salvageFailed = $true
+$salvageErr = if (-not [string]::IsNullOrWhiteSpace($sRes.StdErr)) { $sRes.StdErr.Trim() } else { $sRes.StdOut.Trim() }
+$UltixSync.Logs.Enqueue("    [!] winmgmt /salvagerepository failed: Exit Code $($sRes.ExitCode): $salvageErr")
+}
 } catch {
 $salvageFailed = $true
 $UltixSync.Logs.Enqueue("    [!] winmgmt /salvagerepository failed: $($_.Exception.Message)")
@@ -14751,14 +15163,7 @@ $UltixSync.Logs.Enqueue(" -> [2/4] [!] Icon/Thumbnail DB purge partial/failed: $
 }
 $UltixSync.Progress = 75
 $UltixSync.Logs.Enqueue(" -> [3/4] Restarting Explorer shell before triggering ie4uinit.exe rebuild...")
-$expProcs = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-if ($expProcs.Count -eq 0) {
-[void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
-Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-} -SuccessOutput "Explorer shell restarted" -Module "Z6_Integrity")
-} else {
-foreach ($ep in $expProcs) { if ($null -ne $ep) { $ep.Dispose() } }
-}
+Restart-UltixExplorerSafe -Module "Z6_Integrity"
 Start-Sleep -Milliseconds 1000
 $UltixSync.Progress = 90
 $ieExit = Invoke-UltixExe -FilePath "ie4uinit.exe" -Arguments @("-show") -Module "Z6_Integrity"
@@ -14775,18 +15180,7 @@ $UltixSync.Logs.Enqueue(" -> [4/4] [!] Icon/Thumbnail cache rebuild finished wit
 } catch {
 $UltixSync.Logs.Enqueue(" [!] Failed to rebuild Icon/Thumbnail cache: $($_.Exception.Message)")
 } finally {
-$expCheck = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-if ($expCheck.Count -eq 0) {
-try {
-[void](Invoke-UltixStep -Command "Start-Process 'explorer.exe' (Safety Net)" -Action {
-Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-} -SuccessOutput "Explorer shell restored" -Module "Z6_Integrity")
-} catch {
-$UltixSync.Logs.Enqueue(" [!] Failed to restore explorer.exe: $($_.Exception.Message)")
-}
-} else {
-foreach ($ep in $expCheck) { if ($null -ne $ep) { $ep.Dispose() } }
-}
+Restart-UltixExplorerSafe -Module "Z6_Integrity"
 }
 } -OnComplete {
 param($nullOut)
@@ -14840,15 +15234,16 @@ $UltixSync.Logs.Enqueue("    [!] w32tm /resync /rediscover failed (Exit Code: $e
 $srcOut = ""
 $srcOk  = $false
 try {
-$srcOut = Invoke-UltixStep -Command "w32tm.exe /query /source" -Action {
-$outText = (& w32tm.exe /query /source 2>&1 | Out-String).Trim()
-$ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-if ($ec -ne 0) {
-throw "Exit Code ${ec}: $outText"
+$srcRes = Invoke-UltixExe -FilePath "w32tm.exe" -Arguments @("/query", "/source") -Module "Z6_Integrity" -CaptureOutput
+if ($srcRes.ExitCode -eq 0) {
+$srcOut = if (-not [string]::IsNullOrWhiteSpace($srcRes.StdOut)) { $srcRes.StdOut.Trim() } else { $srcRes.StdErr.Trim() }
+$srcOk  = $true
+} else {
+$srcErr = if (-not [string]::IsNullOrWhiteSpace($srcRes.StdErr)) { $srcRes.StdErr.Trim() } else { $srcRes.StdOut.Trim() }
+$srcOut = "Exit Code $($srcRes.ExitCode): $srcErr"
+$stepErrors.Add("w32tm /query /source")
+$UltixSync.Logs.Enqueue("    [!] Failed to query active NTP source: $srcOut")
 }
-return $outText
-} -Module "Z6_Integrity"
-$srcOk = $true
 } catch {
 $srcOut = $_.Exception.Message
 $stepErrors.Add("w32tm /query /source")
@@ -14896,6 +15291,7 @@ return
 Write-GUI " -> Initiating UWP, Store, WinGet & Xbox Gaming Services First-Aid (Background Thread)..."
 Update-Progress 10
 Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
+param($AppVersion)
 try {
 $errCount       = 0
 $errorNotes     = [System.Collections.Generic.List[string]]::new()
@@ -14926,13 +15322,12 @@ foreach ($svc in $svcMap.Keys) {
 $sPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
 if (-not (Test-Path -LiteralPath $sPath)) { continue }
 try {
-$curSt     = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
-$wasLocked = ($curSt -eq 4)
-$targetSt  = if ($wasLocked -or $svc -eq "dosvc") { $svcMap[$svc] } else { [int]$curSt }
+if ($svc -eq "dosvc") {
+[void](Unlock-UltixProtectedDoSvc -TargetStart $svcMap[$svc] -ForceTargetStart -StartService -Module "Z6_Integrity")
+} else {
+$curSt    = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
+$targetSt = if ($null -eq $curSt -or $curSt -eq 4) { $svcMap[$svc] } else { [int]$curSt }
 Set-ProtectedServiceStart -ServiceName $svc -StartValue $targetSt -StartService -Module "Z6_Integrity"
-if ($wasLocked -and $svc -eq "dosvc") {
-Set-UltixRebootRequired -Reason "Services (TI)"
-$UltixSync.Logs.Enqueue("    [*] Unlocked TI-protected DoSvc from Start=4 -> $targetSt (Reboot recommended to finalize SCM state).")
 }
 } catch {
 $svcErrs++
@@ -14945,15 +15340,32 @@ $errorNotes.Add("Services ($svcErrs failed)")
 }
 $deprovRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned"
 if (Test-Path -LiteralPath $deprovRoot) {
-foreach ($deprovKey in @(Get-ChildItem -LiteralPath $deprovRoot -ErrorAction SilentlyContinue | Where-Object {
-$_.PSChildName -match '(?i)(Winget|DesktopAppInstaller|WindowsStore|StorePurchaseApp|Xbox|GamingServices|VCLibs|UI\.Xaml|WindowsAppRuntime)'
-})) {
+$deprovTargets = [System.Collections.Generic.List[string]]::new()
+foreach ($deprovKey in @(Get-ChildItem -LiteralPath $deprovRoot -ErrorAction SilentlyContinue)) {
 try {
-Remove-UltixRegItem -Path "$deprovRoot\$($deprovKey.PSChildName)" -IgnoreMissing -Module "Z6_Integrity"
-} catch {
-$errCount++
-$UltixSync.Logs.Enqueue("    [!] Could not remove Deprovisioned lock '$($deprovKey.PSChildName)': $($_.Exception.Message)")
+$childName = $deprovKey.PSChildName
+if ($childName -match '(?i)(Winget|DesktopAppInstaller|WindowsStore|StorePurchaseApp|Xbox|GamingServices|VCLibs|UI\.Xaml|WindowsAppRuntime)') {
+$deprovTargets.Add($childName)
 }
+} finally {
+if ($null -ne $deprovKey -and $deprovKey -is [System.IDisposable]) {
+$deprovKey.Dispose()
+}
+}
+}
+$deprovErrs = 0
+foreach ($deprovName in $deprovTargets) {
+$deprovPath = "$deprovRoot\$deprovName"
+try {
+Remove-UltixRegItem -Path $deprovPath -IgnoreMissing -EscalateAcl -Module "Z6_Integrity"
+} catch {
+$deprovErrs++
+$errCount++
+$UltixSync.Logs.Enqueue("    [!] Could not remove Deprovisioned lock '$deprovName': $($_.Exception.Message)")
+}
+}
+if ($deprovErrs -gt 0) {
+$errorNotes.Add("Deprovisioned locks ($deprovErrs failed)")
 }
 }
 $UltixSync.Progress = 35
@@ -14966,35 +15378,37 @@ $UltixSync.Logs.Enqueue("    [!] $($procRes.Failed) Store/WinGet process(es) cou
 }
 $storeCache = @(Get-ChildItem -Path "$env:LOCALAPPDATA\Packages\Microsoft.WindowsStore_*\LocalCache" -Directory -ErrorAction SilentlyContinue)
 if ($storeCache.Count -gt 0) {
-$cacheState = @{ Removed = 0; Locked = [System.Collections.Generic.List[string]]::new() }
-try {
-[void](Invoke-UltixStep -Command "Remove-Item '$env:LOCALAPPDATA\Packages\Microsoft.WindowsStore_*\LocalCache\*' -Recurse -Force" -Action {
+$storeDel    = 0
+$storeSkip   = 0
+$storeErrors = [System.Collections.Generic.List[string]]::new()
 foreach ($dir in $storeCache) {
-foreach ($entry in @(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction Stop)) {
-try {
-if (-not $entry.PSIsContainer) { $entry.Attributes = 'Normal' }
-Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop
-$cacheState.Removed++
-} catch {
-$cacheState.Locked.Add("$($entry.Name) ($($_.Exception.Message))")
+$rmRes      = Remove-UltixDirectoryTree -Path $dir.FullName -KeepRoot -Module "Z6_Integrity"
+$storeDel  += [int]$rmRes.Deleted
+$storeSkip += [int]$rmRes.Skipped
+if ($rmRes.Skipped -gt 0) {
+$errDetail = if (-not [string]::IsNullOrWhiteSpace($rmRes.FirstError)) { " ($($rmRes.FirstError))" } else { "" }
+$storeErrors.Add("$($dir.FullName): $($rmRes.Skipped) skipped$errDetail")
 }
 }
-}
-if ($cacheState.Locked.Count -gt 0) {
-throw "Removed $($cacheState.Removed) item(s), but $($cacheState.Locked.Count) locked: $(($cacheState.Locked | Select-Object -First 4) -join '; ')"
-}
-return "Purged $($cacheState.Removed) Microsoft Store LocalCache item(s)"
-} -SuccessOutput "Flushed Microsoft Store LocalCache" -Module "Z6_Integrity")
-$UltixSync.Logs.Enqueue("    [*] Purged $($cacheState.Removed) Microsoft Store LocalCache item(s).")
-} catch {
+if ($storeSkip -eq 0) {
+$UltixSync.Logs.Enqueue("    [*] Purged $storeDel Microsoft Store LocalCache item(s).")
+} else {
 $errCount++
 $errorNotes.Add("Store LocalCache")
-$UltixSync.Logs.Enqueue("    [!] Store LocalCache cleanup partial/failed: $($_.Exception.Message)")
+$UltixSync.Logs.Enqueue("    [!] Store LocalCache cleanup partial ($storeDel removed, $storeSkip locked/skipped): $($storeErrors -join '; ').")
 }
 }
 try {
 [void](Invoke-UltixStep -Command "wsreset.exe -i" -Action {
-$wsProc = Start-Process -FilePath "wsreset.exe" -ArgumentList "-i" -WindowStyle Hidden -PassThru -ErrorAction Stop
+$wsPsi = New-Object System.Diagnostics.ProcessStartInfo
+$wsPsi.FileName        = "wsreset.exe"
+$wsPsi.Arguments       = "-i"
+$wsPsi.UseShellExecute = $false
+$wsPsi.CreateNoWindow  = $true
+$wsProc = [System.Diagnostics.Process]::Start($wsPsi)
+if ($null -eq $wsProc) {
+throw [System.InvalidOperationException]::new("Failed to launch wsreset.exe -i")
+}
 try {
 $exited = $wsProc.WaitForExit(10000)
 if (-not $exited) {
@@ -15054,7 +15468,13 @@ $errCount++
 $errorNotes.Add("winhttp proxy reset (Exit $ecProxy)")
 $UltixSync.Logs.Enqueue("    [!] netsh winhttp reset proxy failed (Exit Code: $ecProxy).")
 }
+try {
 Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -Name "ProxyEnable" -Value 0 -Type DWord -Module "Z6_Integrity"
+} catch {
+$errCount++
+$errorNotes.Add("WinINet ProxyEnable reset")
+$UltixSync.Logs.Enqueue("    [!] Failed to reset WinINet ProxyEnable registry value: $($_.Exception.Message)")
+}
 $tmpMsix    = Join-Path $env:TEMP "WinUltix_WingetSource2.msix"
 $sourceUrl  = "https://cdn.winget.microsoft.com/cache/source2.msix"
 $activeNics = @(Get-UltixActiveNetworkAdapters)
@@ -15119,7 +15539,7 @@ $UltixSync.Logs.Enqueue(" -> [!] Store, WinGet & Xbox Gaming runtime repair fini
 } catch {
 $UltixSync.Logs.Enqueue(" [!] UWP & Gaming runtime repair failed: $($_.Exception.Message)")
 }
-} -OnComplete {
+} -Arguments @($Global:AppVersion) -OnComplete {
 param($nullOut)
 Update-Progress 0
 Write-GUI ""
@@ -15150,7 +15570,11 @@ $sb = (Get-Command -Name Get-WinSxSState).ScriptBlock
 Invoke-AsyncTask -ScriptBlock $sb -ControlsToDisable $allTabButtons.ToArray() -OnComplete ({
 param($output)
 Update-Progress 0
-$auditResult = $output | Select-Object -First 1
+$auditResult = @($output | Where-Object {
+$_ -is [PSCustomObject] -and
+$_.PSObject.Properties.Match("ExitCode").Count -gt 0 -and
+$_.PSObject.Properties.Match("ActionData").Count -gt 0
+}) | Select-Object -Last 1
 if ($null -ne $auditResult) {
 if ($auditResult.ExitCode -ne 0) {
 $hexCode = "0x{0:X8}" -f ([int]$auditResult.ExitCode)
@@ -15227,23 +15651,54 @@ return
 }
 $ps1Path = "$appDataFolder\PreFlight.ps1"
 $icoPath = "$appDataFolder\WinUltix.ico"
-if (-not (Test-Path -LiteralPath $icoPath)) {
-if (-not [string]::IsNullOrWhiteSpace($ScriptDir)) {
-$parentDir = Split-Path -Path $ScriptDir -Parent
-foreach ($cand in @((Join-Path $ScriptDir "assets\WinUltix.ico"), (Join-Path $parentDir "assets\WinUltix.ico"))) {
+$hasValidIco = (Test-Path -LiteralPath $icoPath) -and ((Get-Item -LiteralPath $icoPath -ErrorAction SilentlyContinue).Length -gt 0)
+if (-not $hasValidIco) {
+if (Test-Path -LiteralPath $icoPath) {
+try { Remove-Item -LiteralPath $icoPath -Force -ErrorAction Stop }
+catch { Write-GUI "    [!] Failed to remove stale 0-byte icon cache '$icoPath': $($_.Exception.Message)" }
+}
+$resolvedScriptDir = $null
+foreach ($scopeName in @('Global', 'Script')) {
+$dirVar = Get-Variable -Name 'ScriptDir' -Scope $scopeName -ErrorAction SilentlyContinue
+if ($null -ne $dirVar -and -not [string]::IsNullOrWhiteSpace([string]$dirVar.Value)) {
+$resolvedScriptDir = [string]$dirVar.Value
+break
+}
+}
+if (-not [string]::IsNullOrWhiteSpace($resolvedScriptDir)) {
+$parentDir = Split-Path -Path $resolvedScriptDir -Parent
+foreach ($cand in @((Join-Path $resolvedScriptDir "assets\WinUltix.ico"), (Join-Path $parentDir "assets\WinUltix.ico"))) {
 if (Test-Path -LiteralPath $cand) {
-Copy-Item -LiteralPath $cand -Destination $icoPath -Force -ErrorAction SilentlyContinue
+try {
+Copy-Item -LiteralPath $cand -Destination $icoPath -Force -ErrorAction Stop
+$hasValidIco = (Test-Path -LiteralPath $icoPath) -and ((Get-Item -LiteralPath $icoPath -ErrorAction SilentlyContinue).Length -gt 0)
+} catch {
+Write-GUI "    [!] Failed to copy WinUltix icon cache from '$cand': $($_.Exception.Message)"
+}
 break
 }
 }
 }
-if (-not (Test-Path -LiteralPath $icoPath)) {
+if (-not $hasValidIco) {
 Initialize-WinUltixIcon
 if ($null -ne $global:UltixAppIcon) {
+$saveOk = $false
 try {
 $fs = [System.IO.File]::Create($icoPath)
-try { $global:UltixAppIcon.Save($fs) } finally { $fs.Dispose() }
-} catch { }
+try {
+$global:UltixAppIcon.Save($fs)
+$saveOk = $true
+} finally {
+$fs.Dispose()
+}
+} catch {
+Write-GUI "    [!] Failed to persist embedded WinUltix icon cache '$icoPath': $($_.Exception.Message)"
+}
+$hasValidIco = $saveOk -and (Test-Path -LiteralPath $icoPath) -and ((Get-Item -LiteralPath $icoPath -ErrorAction SilentlyContinue).Length -gt 0)
+if (-not $hasValidIco -and (Test-Path -LiteralPath $icoPath)) {
+try { Remove-Item -LiteralPath $icoPath -Force -ErrorAction Stop }
+catch { Write-GUI "    [!] Failed to delete corrupt 0-byte icon cache '$icoPath': $($_.Exception.Message)" }
+}
 }
 }
 }
@@ -15308,6 +15763,32 @@ function Get-Pcfg (`$g) {
     return `$null
 }
 
+function Invoke-PcfgApply ([int]`$ValEpp, [int]`$ValDemote, [int]`$ValPromote) {
+    `$cmds = @(
+        @('/setacvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '36687f9e-e3a5-4dbf-b1dc-15eb381c6863', [string]`$ValEpp),
+        @('/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '36687f9e-e3a5-4dbf-b1dc-15eb381c6863', [string]`$ValEpp),
+        @('/setacvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '4b92d758-5a24-4851-a470-815d78aee119', [string]`$ValDemote),
+        @('/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '4b92d758-5a24-4851-a470-815d78aee119', [string]`$ValDemote),
+        @('/setacvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '7b224883-b3cc-4d79-819f-8374152cbe7c', [string]`$ValPromote),
+        @('/setdcvalueindex', 'SCHEME_CURRENT', 'SUB_PROCESSOR', '7b224883-b3cc-4d79-819f-8374152cbe7c', [string]`$ValPromote),
+        @('/setactive', 'SCHEME_CURRENT')
+    )
+    `$okCount = 0
+    `$failures = [System.Collections.Generic.List[string]]::new()
+    foreach (`$argArr in `$cmds) {
+        `$outText = (& powercfg.exe @argArr 2>&1 | Out-String).Trim()
+        `$ec = `$LASTEXITCODE
+        if (`$ec -eq 0) {
+            `$okCount++
+        } else {
+            `$cmdLine = `$argArr -join ' '
+            `$detail = if ([string]::IsNullOrWhiteSpace(`$outText)) { "exit code `$ec" } else { "exit code `$ec (`$outText)" }
+            `$failures.Add("powercfg `$cmdLine -> `$detail")
+        }
+    }
+    return [PSCustomObject]@{ OkCount = `$okCount; Total = `$cmds.Count; Failures = `$failures }
+}
+
 `$curEpp = Get-Pcfg '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
 `$failsafeTask = Get-ScheduledTask -TaskName 'WinUltix_CPPC_Failsafe' -ErrorAction SilentlyContinue
 `$isEngaged = ((`$null -ne `$failsafeTask) -or (`$curEpp -eq 0))
@@ -15323,17 +15804,20 @@ function Get-Pcfg (`$g) {
 `$frm.TopMost = `$true
 `$frm.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30)
 `$frm.ForeColor = [System.Drawing.Color]::White
-`$frm.Font = New-Object System.Drawing.Font("Segoe UI", 9.5)
+`$frmFont = New-Object System.Drawing.Font("Segoe UI", 9.5)
+`$frm.Font = `$frmFont
 `$icoFile = "`$env:LOCALAPPDATA\WinUltix\WinUltix.ico"
 if (Test-Path -LiteralPath `$icoFile) {
-    try { `$frm.Icon = New-Object System.Drawing.Icon(`$icoFile, 32, 32) } catch { }
+    try { `$frm.Icon = New-Object System.Drawing.Icon(`$icoFile, 32, 32) }
+    catch { Write-Warning ("Failed to load Pre-Flight window icon: " + `$_.Exception.Message) }
 }
 `$frm.Add_HandleCreated({ [WinUltix.PreFlightNative]::EnableDarkTitleBar(`$this.Handle) })
 
 `$lblStatus = New-Object System.Windows.Forms.Label
 `$lblStatus.Location = New-Object System.Drawing.Point(20, 12)
 `$lblStatus.Size = New-Object System.Drawing.Size(320, 22)
-`$lblStatus.Font = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
+`$lblStatusFont = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
+`$lblStatus.Font = `$lblStatusFont
 if (`$isEngaged) {
     `$lblStatus.Text = "STATUS: ENGAGED [EPP: `$eppDisp | ARMED]"
     `$lblStatus.ForeColor = [System.Drawing.Color]::LightGreen
@@ -15382,87 +15866,161 @@ if (`$isEngaged) {
 
 `$frm.Controls.AddRange(@(`$lblStatus, `$chkAff, `$chkCPPC, `$btnEngage, `$btnRelease, `$btnCancel))
 `$frm.CancelButton = `$btnCancel
-`$res = `$frm.ShowDialog()
-`$doAff  = `$chkAff.Checked
-`$doCppc = `$chkCPPC.Checked
-if (`$null -ne `$frm.Icon) { `$frm.Icon.Dispose() }
-`$frm.Dispose()
+`$res    = [System.Windows.Forms.DialogResult]::Cancel
+`$doAff  = `$false
+`$doCppc = `$false
+try {
+    `$res    = `$frm.ShowDialog()
+    `$doAff  = `$chkAff.Checked
+    `$doCppc = `$chkCPPC.Checked
+} finally {
+    if (`$null -ne `$frm.Icon) { `$frm.Icon.Dispose() }
+    `$frm.Dispose()
+    if (`$null -ne `$lblStatusFont) { `$lblStatusFont.Dispose() }
+    if (`$null -ne `$frmFont) { `$frmFont.Dispose() }
+}
+
+`$affErrors  = [System.Collections.Generic.List[string]]::new()
+`$cppcErrors = [System.Collections.Generic.List[string]]::new()
 
 if (`$res -eq "Yes") {
-    if (`$doAff -and (Test-Path -LiteralPath `$c)) { 
-        (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object { 
+    if (`$doAff -and (Test-Path -LiteralPath `$c)) {
+        (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object {
             `$n = `$_.Name -replace '\.exe`$',''
             foreach (`$proc in @(Get-Process -Name `$n -ErrorAction SilentlyContinue)) {
+                `$procId = `$proc.Id
                 try {
                     `$proc.ProcessorAffinity = [System.IntPtr]([int64]$maskInt64)
                     `$proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::BelowNormal
-                } catch {} finally {
+                } catch {
+                    `$errEntry = "`$n (PID `$procId): " + `$_.Exception.Message
+                    `$affErrors.Add(`$errEntry)
+                    Write-Warning "Affinity engage failed for `$errEntry"
+                } finally {
                     `$proc.Dispose()
                 }
             }
-        } 
-    }
-    
-    if (`$doCppc) {
-        if (-not (Test-Path -LiteralPath `$p)) { New-Item -Path `$p -Force | Out-Null }
-        `$e  = Get-Pcfg '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
-        `$d  = Get-Pcfg '4b92d758-5a24-4851-a470-815d78aee119'
-        `$pr = Get-Pcfg '7b224883-b3cc-4d79-819f-8374152cbe7c'
-        
-        if (`$null -ne `$e -and `$null -ne `$d -and `$null -ne `$pr -and -not (`$e -eq 0 -and `$d -eq 100 -and `$pr -eq 100) -and -not (`$e -eq 0 -and `$d -eq 0 -and `$pr -eq 0)) {
-            Set-ItemProperty -LiteralPath `$p -Name 'EPP' -Value `$e -Type DWord -Force
-            Set-ItemProperty -LiteralPath `$p -Name 'Demote' -Value `$d -Type DWord -Force
-            Set-ItemProperty -LiteralPath `$p -Name 'Promote' -Value `$pr -Type DWord -Force
         }
-        
-        `$tsCmd = "`$bp='HKLM:\SOFTWARE\WinUltix\CPPC'; if(Test-Path -LiteralPath `$bp){ `$r=Get-ItemProperty -LiteralPath `$bp; if(`$null -ne `$r.EPP){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP}; if(`$null -ne `$r.Demote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote}; if(`$null -ne `$r.Promote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote}; powercfg.exe /setactive SCHEME_CURRENT }; Unregister-ScheduledTask -TaskName 'WinUltix_CPPC_Failsafe' -Confirm:`$false -ErrorAction SilentlyContinue"
-        `$tsAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -Command `"`$tsCmd`""
-        `$tsTriggers = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogon))
-        `$tsPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-        Register-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Action `$tsAction -Trigger `$tsTriggers -Principal `$tsPrincipal -Force | Out-Null
+    }
 
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 0; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 0
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 100; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 100
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c 100; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c 100; powercfg.exe /setactive SCHEME_CURRENT
+    if (`$doCppc) {
+        `$failsafeArmed = `$false
+        try {
+            if (-not (Test-Path -LiteralPath `$p)) { New-Item -Path `$p -Force -ErrorAction Stop | Out-Null }
+            `$e  = Get-Pcfg '36687f9e-e3a5-4dbf-b1dc-15eb381c6863'
+            `$d  = Get-Pcfg '4b92d758-5a24-4851-a470-815d78aee119'
+            `$pr = Get-Pcfg '7b224883-b3cc-4d79-819f-8374152cbe7c'
+
+            if (`$null -ne `$e -and `$null -ne `$d -and `$null -ne `$pr -and -not (`$e -eq 0 -and `$d -eq 100 -and `$pr -eq 100) -and -not (`$e -eq 0 -and `$d -eq 0 -and `$pr -eq 0)) {
+                Set-ItemProperty -LiteralPath `$p -Name 'EPP' -Value `$e -Type DWord -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath `$p -Name 'Demote' -Value `$d -Type DWord -Force -ErrorAction Stop
+                Set-ItemProperty -LiteralPath `$p -Name 'Promote' -Value `$pr -Type DWord -Force -ErrorAction Stop
+            }
+
+            `$tsCmd = '`$bp=''HKLM:\SOFTWARE\WinUltix\CPPC''; if(Test-Path -LiteralPath `$bp){ `$r=Get-ItemProperty -LiteralPath `$bp; if(`$null -ne `$r.EPP){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$r.EPP}; if(`$null -ne `$r.Demote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$r.Demote}; if(`$null -ne `$r.Promote){powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$r.Promote}; powercfg.exe /setactive SCHEME_CURRENT }; Unregister-ScheduledTask -TaskName ''WinUltix_CPPC_Failsafe'' -Confirm:`$false -ErrorAction SilentlyContinue'
+            `$tsAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument ('-NoProfile -Command "' + `$tsCmd + '"') -ErrorAction Stop
+            `$tsTriggers = @((New-ScheduledTaskTrigger -AtStartup -ErrorAction Stop), (New-ScheduledTaskTrigger -AtLogon -ErrorAction Stop))
+            `$tsPrincipal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest -ErrorAction Stop
+            Register-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Action `$tsAction -Trigger `$tsTriggers -Principal `$tsPrincipal -Force -ErrorAction Stop | Out-Null
+            `$failsafeArmed = `$true
+        } catch {
+            `$cppcErrors.Add("Aborted Max CPPC engage because WinUltix_CPPC_Failsafe could not be armed: " + `$_.Exception.Message)
+        }
+
+        if (`$failsafeArmed) {
+            `$pcfgRes = Invoke-PcfgApply -ValEpp 0 -ValDemote 100 -ValPromote 100
+            if (`$pcfgRes.OkCount -lt `$pcfgRes.Total) {
+                `$okCnt = `$pcfgRes.OkCount
+                `$totCnt = `$pcfgRes.Total
+                `$cppcErrors.Add("Max CPPC engage partially failed (`$okCnt/`$totCnt powercfg calls succeeded; Failsafe remains ARMED):")
+                foreach (`$failLine in `$pcfgRes.Failures) { `$cppcErrors.Add(`$failLine) }
+            }
+        }
     }
 } elseif (`$res -eq "No") {
-    if (`$doAff) { 
+    if (`$doAff) {
         `$lpCount = [Environment]::ProcessorCount
         `$fullMaskVal = if (`$lpCount -ge 64) { -1 } else { ([int64]1 -shl `$lpCount) - 1 }
         `$sys = [System.IntPtr]`$fullMaskVal
-        if (Test-Path -LiteralPath `$c) { 
-            (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object { 
+        if (Test-Path -LiteralPath `$c) {
+            (Get-ItemProperty -LiteralPath `$c).PSObject.Properties | Where-Object { `$_.Name -match '\.exe`$' } | ForEach-Object {
                 `$n = `$_.Name -replace '\.exe`$',''
                 foreach (`$proc in @(Get-Process -Name `$n -ErrorAction SilentlyContinue)) {
+                    `$procId = `$proc.Id
                     try {
                         `$proc.ProcessorAffinity = `$sys
                         `$proc.PriorityClass = [System.Diagnostics.ProcessPriorityClass]::Normal
-                    } catch {} finally {
+                    } catch {
+                        `$errEntry = "`$n (PID `$procId): " + `$_.Exception.Message
+                        `$affErrors.Add(`$errEntry)
+                        Write-Warning "Affinity release failed for `$errEntry"
+                    } finally {
                         `$proc.Dispose()
                     }
                 }
-            } 
-        } 
+            }
+        }
     }
-    
+
     if (`$doCppc) {
         `$e = 50; `$d = 40; `$pr = 60
-        if (Test-Path -LiteralPath `$p) { 
+        if (Test-Path -LiteralPath `$p) {
             `$reg = Get-ItemProperty -LiteralPath `$p -ErrorAction SilentlyContinue
             if (`$null -ne `$reg.EPP -and `$null -ne `$reg.Demote -and `$null -ne `$reg.Promote) {
                 if (`$reg.EPP -eq 0 -and `$reg.Demote -eq 0 -and `$reg.Promote -eq 0) {
-                    Remove-ItemProperty -LiteralPath `$p -Name 'EPP', 'Demote', 'Promote' -Force -ErrorAction SilentlyContinue
+                    try {
+                        Remove-ItemProperty -LiteralPath `$p -Name 'EPP', 'Demote', 'Promote' -Force -ErrorAction Stop
+                    } catch {
+                        `$cppcErrors.Add("Failed to purge corrupt 0/0/0 CPPC backup values: " + `$_.Exception.Message)
+                    }
                 } else {
                     `$e = `$reg.EPP; `$d = `$reg.Demote; `$pr = `$reg.Promote
                 }
             }
         }
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$e; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 36687f9e-e3a5-4dbf-b1dc-15eb381c6863 `$e
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$d; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 4b92d758-5a24-4851-a470-815d78aee119 `$d
-        powercfg.exe /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$pr; powercfg.exe /setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR 7b224883-b3cc-4d79-819f-8374152cbe7c `$pr; powercfg.exe /setactive SCHEME_CURRENT
-        
-        Unregister-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Confirm:`$false -ErrorAction SilentlyContinue | Out-Null
+
+        `$pcfgRes = Invoke-PcfgApply -ValEpp `$e -ValDemote `$d -ValPromote `$pr
+        if (`$pcfgRes.OkCount -eq `$pcfgRes.Total) {
+            `$existingFailsafe = Get-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -ErrorAction SilentlyContinue
+            if (`$null -ne `$existingFailsafe) {
+                try {
+                    Unregister-ScheduledTask -TaskName "WinUltix_CPPC_Failsafe" -Confirm:`$false -ErrorAction Stop | Out-Null
+                } catch {
+                    `$cppcErrors.Add("CPPC restored (7/7), but failed to unregister WinUltix_CPPC_Failsafe: " + `$_.Exception.Message)
+                }
+            }
+        } else {
+            `$okCnt = `$pcfgRes.OkCount
+            `$totCnt = `$pcfgRes.Total
+            `$cppcErrors.Add("CPPC release incomplete (`$okCnt/`$totCnt powercfg calls succeeded) - WinUltix_CPPC_Failsafe kept ARMED:")
+            foreach (`$failLine in `$pcfgRes.Failures) { `$cppcErrors.Add(`$failLine) }
+        }
     }
+}
+
+if (`$cppcErrors.Count -gt 0 -or `$affErrors.Count -gt 0) {
+    `$reportLines = [System.Collections.Generic.List[string]]::new()
+    if (`$cppcErrors.Count -gt 0) {
+        `$reportLines.Add("CPPC / Dead Man's Switch errors:")
+        foreach (`$ce in `$cppcErrors) { `$reportLines.Add(" - `$ce") }
+    }
+    if (`$affErrors.Count -gt 0) {
+        if (`$reportLines.Count -gt 0) { `$reportLines.Add("") }
+        `$affErrCount = `$affErrors.Count
+        `$reportLines.Add("Affinity Lasso warnings (`$affErrCount process(es)):")
+        `$shown = 0
+        foreach (`$ae in `$affErrors) {
+            if (`$shown -ge 10) {
+                `$remaining = `$affErrCount - `$shown
+                `$reportLines.Add(" ... and `$remaining more.")
+                break
+            }
+            `$reportLines.Add(" - `$ae")
+            `$shown++
+        }
+    }
+    `$msgIcon = if (`$cppcErrors.Count -gt 0) { [System.Windows.Forms.MessageBoxIcon]::Error } else { [System.Windows.Forms.MessageBoxIcon]::Warning }
+    [void][System.Windows.Forms.MessageBox]::Show((`$reportLines -join [Environment]::NewLine), "WinUltix Pre-Flight Report", [System.Windows.Forms.MessageBoxButtons]::OK, `$msgIcon)
 }
 "@
 try {
@@ -15478,18 +16036,301 @@ $Shortcut = $WshShell.CreateShortcut($lnkPath)
 $Shortcut.TargetPath = "powershell.exe"
 $Shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$ps1Path`""
 $Shortcut.WindowStyle = 7
-$Shortcut.IconLocation = if (Test-Path -LiteralPath $icoPath) { "$icoPath, 0" } else { "shell32.dll, 137" }
+$Shortcut.IconLocation = if ($hasValidIco -and (Test-Path -LiteralPath $icoPath)) { "$icoPath, 0" } else { "shell32.dll, 137" }
 $Shortcut.Save()
 } finally {
 if ($null -ne $Shortcut) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($Shortcut) } catch {} }
 if ($null -ne $WshShell) { try { [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($WshShell) } catch {} }
 }
-} -SuccessOutput "Generated PreFlight.ps1 & Desktop shortcut ($($topo.Label))" -Module "Z7_Hardware")
+} -SuccessOutput "Generated PreFlight.ps1 & Desktop shortcut ($($topo.Label))" -Module "Z7A_PreFlight")
 Write-GUI " -> Generated Pre-Flight shortcut on Desktop ($($topo.Label))."
 [void][System.Windows.Forms.MessageBox]::Show("Pre-Flight Shortcut generated on Desktop.", "Success", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
 } catch {
 Write-GUI "    [!] Failed to generate Pre-Flight shortcut: $($_.Exception.Message)"
 [void][System.Windows.Forms.MessageBox]::Show("Failed to construct COM object or write file.`r`n`r`nError: $($_.Exception.Message)", "Shortcut Generation Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+}
+}
+function Get-UltixUsbPhysicalDevices {
+param(
+[Parameter(Mandatory=$true)][string]$InstanceId,
+[Microsoft.Win32.RegistryKey]$EnumRoot = $null,
+[switch]$ProbeHubSpeeds
+)
+$ownsEnumRoot = $false
+if ($null -eq $EnumRoot) {
+$EnumRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
+$ownsEnumRoot = ($null -ne $EnumRoot)
+}
+$rootHubInfo = $null
+$hubSpeedMap = @{}
+$physDevices = [System.Collections.Generic.List[PSCustomObject]]::new()
+$currentPhys = $null
+try {
+foreach ($entry in @([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
+$parts = $entry -split '\|', 2
+if ($parts.Count -lt 2) { continue }
+$depth = [int]$parts[0]
+$devId = $parts[1]
+foreach ($staleDepth in @($hubSpeedMap.Keys)) {
+if ($staleDepth -ge $depth) {
+[void]$hubSpeedMap.Remove($staleDepth)
+}
+}
+if ($devId -match '^(?i)(BTHENUM|BTHLE|SWD|MMDEVAPI)\\') { continue }
+if ([WinUltix.PnpTree]::GetDeviceConfigStatus($devId) -ne 0) { continue }
+if ($devId -match '^USB\\ROOT_HUB') {
+if ($ProbeHubSpeeds.IsPresent) {
+$rootHubInfo = [WinUltix.UsbProberV2]::ProbeHub($devId)
+$hubSpeedMap[$depth] = if ($null -ne $rootHubInfo -and $null -ne $rootHubInfo.PortSpeeds) { $rootHubInfo.PortSpeeds } else { @{} }
+} else {
+$hubSpeedMap[$depth] = $null
+}
+continue
+}
+if ($null -eq $EnumRoot) { continue }
+$dKey = $EnumRoot.OpenSubKey($devId, $false)
+if ($null -eq $dKey) { continue }
+$dRawDesc = ""
+$dFriend  = ""
+$dSvc     = ""
+$dCls     = ""
+$dLoc     = ""
+$dAddrObj = $null
+try {
+$dRawDesc = [string]$dKey.GetValue("DeviceDesc", "")
+$dFriend  = [string]$dKey.GetValue("FriendlyName", "")
+$dSvc     = [string]$dKey.GetValue("Service", "")
+$dCls     = [string]$dKey.GetValue("Class", "")
+if ($ProbeHubSpeeds.IsPresent) {
+$dLoc     = [string]$dKey.GetValue("LocationInformation", "")
+$dAddrObj = $dKey.GetValue("Address", $null)
+}
+} finally {
+$dKey.Dispose()
+}
+$rawDName = if ($dRawDesc -match '^@(usb|input|keyboard|msmouse|usbhub3|hidclass|hidserv)\.inf,') { $dRawDesc } elseif (-not [string]::IsNullOrWhiteSpace($dFriend)) { $dFriend } else { $dRawDesc }
+$dName    = Format-UltixDeviceName -RawName $rawDName
+$busDesc  = if ($devId -match '^USB\\') { [WinUltix.UsbProberV2]::GetBusReportedDesc($devId) } else { "" }
+if ($dSvc -match '^(?i)(USBHUB3|usbhub)$') {
+if ($ProbeHubSpeeds.IsPresent) {
+$subHub = [WinUltix.UsbProberV2]::ProbeHub($devId)
+$hubSpeedMap[$depth] = if ($null -ne $subHub -and $null -ne $subHub.PortSpeeds) { $subHub.PortSpeeds } else { @{} }
+} else {
+$hubSpeedMap[$depth] = $null
+}
+}
+$parentHubDepth     = $depth - 1
+$isDirectChildOfHub = $hubSpeedMap.ContainsKey($parentHubDepth)
+$isPhysicalUsbNode  = (
+$isDirectChildOfHub -and
+$devId -match '^USB\\(?!ROOT_HUB)[^\\]+\\[^\\]+$' -and
+$devId -notmatch '(?i)&MI_' -and
+(-not [string]::IsNullOrWhiteSpace($dSvc))
+)
+if ($isPhysicalUsbNode) {
+$portNum  = 0
+$negSpeed = ""
+if ($ProbeHubSpeeds.IsPresent) {
+$rawAddr = 0L
+if ($null -ne $dAddrObj -and ($dAddrObj -is [int] -or $dAddrObj -is [long] -or $dAddrObj -is [uint32] -or $dAddrObj -is [uint64])) {
+$rawAddr = [int64]$dAddrObj
+} elseif ($null -ne $dAddrObj) {
+[void][int64]::TryParse([string]$dAddrObj, [ref]$rawAddr)
+}
+$portNum = if ($rawAddr -ge 1 -and $rawAddr -le 255) {
+[int]$rawAddr
+} elseif ($dLoc -match 'Port_#0*(\d+)') {
+[int]$matches[1]
+} else { 0 }
+$parentSpeedTable = $hubSpeedMap[$parentHubDepth]
+if ($portNum -gt 0 -and $null -ne $parentSpeedTable -and $parentSpeedTable.ContainsKey($portNum)) {
+$negSpeed = [string]$parentSpeedTable[$portNum]
+}
+}
+$currentPhys = [PSCustomObject]@{
+Depth       = $depth
+DevId       = $devId
+PortNumber  = $portNum
+LinkSpeed   = $negSpeed
+BusName     = $busDesc
+BaseName    = $dName
+BaseService = $dSvc
+BaseClass   = $dCls
+Children    = [System.Collections.Generic.List[PSCustomObject]]::new()
+}
+$physDevices.Add($currentPhys)
+} elseif ($null -ne $currentPhys -and $depth -gt $currentPhys.Depth) {
+$currentPhys.Children.Add([PSCustomObject]@{
+Depth   = $depth
+DevId   = $devId
+Name    = $dName
+BusName = $busDesc
+Service = $dSvc
+Class   = $dCls
+})
+}
+}
+} finally {
+if ($ownsEnumRoot -and $null -ne $EnumRoot) { $EnumRoot.Dispose() }
+}
+return [PSCustomObject]@{
+RootHubInfo = $rootHubInfo
+Devices     = $physDevices
+}
+}
+function Resolve-UltixUsbEndpointInfo {
+param(
+[Parameter(Mandatory=$true)][PSCustomObject]$PhysDevice
+)
+$deviceNodes = @(
+[PSCustomObject]@{
+DevId   = $PhysDevice.DevId
+Name    = $PhysDevice.BaseName
+BusName = $PhysDevice.BusName
+Service = $PhysDevice.BaseService
+Class   = $PhysDevice.BaseClass
+}
+) + @($PhysDevice.Children)
+$bestName = $PhysDevice.BusName
+if ([string]::IsNullOrWhiteSpace($bestName) -or $bestName -match '^(?i)(USB Receiver|USB Composite Device|Generic|USB Input Device|HID[\s-])') {
+foreach ($n in $deviceNodes) {
+if (-not [string]::IsNullOrWhiteSpace($n.BusName) -and $n.BusName -notmatch '^(?i)(USB Receiver|USB Composite Device|Generic|USB Input Device)') {
+$bestName = $n.BusName
+break
+}
+}
+}
+if ([string]::IsNullOrWhiteSpace($bestName) -or $bestName -match '^(?i)(USB Composite Device|Generic|USB Input Device|HID[\s-])') {
+foreach ($n in $deviceNodes) {
+if (-not [string]::IsNullOrWhiteSpace($n.Name) -and $n.Name -notmatch '^(?i)(USB Composite Device|USB Input Device|HID[\s-]|Generic)') {
+$bestName = $n.Name
+break
+}
+}
+}
+if ([string]::IsNullOrWhiteSpace($bestName)) { $bestName = $PhysDevice.BaseName }
+$activeSvc    = if ($PhysDevice.BaseService) { $PhysDevice.BaseService } else { $PhysDevice.BaseClass }
+$isStorage    = $false
+$isCardReader = $false
+$isAudio      = $false
+$isVr         = $false
+$isCam        = $false
+$isBt         = $false
+$isHub        = ($PhysDevice.BaseService -match '^(?i)(USBHUB3|usbhub)$')
+$isOnboardMcu = ($bestName -match '(?i)(AURA\s*LED|Mystic\s*Light|RGB\s*Fusion|Polychrome|ITE\s*Device|Nuvoton)')
+$isWirelessRx = ($bestName -match '(?i)(Receiver|Lightspeed|HyperSpeed|Dongle|2\.4G|Unifying|Bolt)')
+$hasMou       = $false
+$hasKbd       = $false
+$mi00IsKbd    = $false
+$mi00IsMou    = $false
+if ($PhysDevice.BaseClass -eq "Bluetooth" -or $PhysDevice.BaseService -match '^(?i)(BTHUSB|BTHMINI|ibtusb|BtFilter|RtkBtFilter)$' -or $bestName -match '(?i)\b(BT|Bluetooth)\b') {
+$isBt = $true
+$activeSvc = if ($PhysDevice.BaseService) { $PhysDevice.BaseService } else { "BTHUSB" }
+}
+foreach ($n in $deviceNodes) {
+if ($isBt) { break }
+if ($n.Service -match '^(?i)(AmUStor|rtsuer)$' -or ($bestName -match '(?i)\bCard\b' -and $bestName -match '(?i)\bReader\b')) {
+$isCardReader = $true
+if ($n.Service) { $activeSvc = $n.Service }
+}
+elseif ($n.Service -match '^(?i)(USBSTOR|UASPStor)$' -or $n.Class -eq "DiskDrive") {
+$isStorage = $true
+if ($n.Service -match '^(?i)(USBSTOR|UASPStor)$') { $activeSvc = $n.Service }
+}
+elseif ($n.Class -eq "Bluetooth" -or $n.Service -match '^(?i)(BTHUSB|BTHMINI|ibtusb)$') {
+$isBt = $true
+$activeSvc = if ($PhysDevice.BaseService) { $PhysDevice.BaseService } else { "BTHUSB" }
+}
+elseif ($n.Class -eq "Media" -or $n.Service -match '^(?i)(usbaudio|usbaudio2|iFiUsbAudio)' -or $n.Name -match '(?i)(DAC|iFi|Audio|Headset|Sound)') {
+if ($n.Class -ne "AudioEndpoint" -and $n.Class -ne "SoftwareDevice") {
+$isAudio = $true
+if ($n.Service) { $activeSvc = $n.Service }
+}
+}
+elseif ($n.Name -match '(?i)(Valve Index|Steam Frame|VR|HMD|Lighthouse|Bigscreen Beyond)') {
+$isVr = $true
+if ($n.Service) { $activeSvc = $n.Service }
+}
+elseif ($n.Service -eq "usbvideo" -or $n.Class -in @("Camera", "Image")) {
+$isCam = $true
+if ($n.Service) { $activeSvc = $n.Service }
+}
+elseif ($n.Service -match '^(?i)(USBHUB3|usbhub)$') {
+$isHub = $true
+$activeSvc = $n.Service
+}
+elseif ($n.Service -eq "mouhid" -or $n.Class -eq "Mouse") {
+$hasMou = $true
+if ($n.DevId -match '(?i)&MI_00' -or $n.DevId -notmatch '(?i)&MI_0[1-9]') { $mi00IsMou = $true }
+}
+elseif ($n.Service -eq "kbdhid" -or $n.Class -eq "Keyboard") {
+$hasKbd = $true
+if ($n.DevId -match '(?i)&MI_00' -or $n.DevId -notmatch '(?i)&MI_0[1-9]') { $mi00IsKbd = $true }
+}
+}
+$linkSpeed = if ($PhysDevice.PSObject.Properties['LinkSpeed']) { [string]$PhysDevice.LinkSpeed } else { "" }
+$role               = "[USB DEVICE]"
+$shortTag           = "[HID]"
+$winHub             = $false
+$winStorage         = $false
+$winThrottledStor   = $false
+$winVr              = $false
+$winAudio           = $false
+$winCam             = $false
+$winMouse           = $false
+$winMouseHighSpeed  = $false
+$winHeavy           = $false
+if ($isHub) {
+$role = "[USB HUB]"; $shortTag = "[HUB]"; $winHub = $true
+} elseif ($isOnboardMcu) {
+$role = "[ONBOARD MCU]"; $shortTag = "[MCU]"; $activeSvc = "Internal PCB RGB - Idle"
+} elseif ($isBt) {
+$role = "[BLUETOOTH]"; $shortTag = "[BT]"
+} elseif ($isCardReader) {
+$role = "[CARD READER]"; $shortTag = "[CARD]"
+} elseif ($isStorage) {
+$role = "[STORAGE]"; $shortTag = "[STORAGE]"; $winStorage = $true; $winHeavy = $true
+if ($linkSpeed -match '(?i)(High-Speed|Full-Speed|480\s*Mbps|12\s*Mbps|USB\s*2\.0)') {
+$winThrottledStor = $true
+}
+} elseif ($isVr) {
+$role = "[VR / HMD]"; $shortTag = "[VR]"; $winVr = $true
+} elseif ($isAudio) {
+$role = "[AUDIO / DAC]"; $shortTag = "[AUDIO]"; $winAudio = $true; $winHeavy = $true
+} elseif ($isCam) {
+$role = "[VIDEO / CAM]"; $shortTag = "[CAM]"; $winCam = $true; $winHeavy = $true
+} elseif ($hasMou -and $hasKbd) {
+if ($isWirelessRx -or $mi00IsMou -or -not $mi00IsKbd) {
+$role = "[MOUSE / HID]"; $shortTag = "[MOUSE]"; $activeSvc = "mouhid"; $winMouse = $true
+} else {
+$role = "[KEYBOARD]"; $shortTag = "[KBD]"; $activeSvc = "kbdhid"
+}
+} elseif ($hasMou) {
+$role = "[MOUSE / HID]"; $shortTag = "[MOUSE]"; $activeSvc = "mouhid"; $winMouse = $true
+} elseif ($isWirelessRx -and -not $hasKbd) {
+$role = "[MOUSE / HID]"; $shortTag = "[MOUSE]"; $activeSvc = "2.4GHz Wireless Rx"; $winMouse = $true
+} elseif ($hasKbd) {
+$role = "[KEYBOARD]"; $shortTag = "[KBD]"; $activeSvc = "kbdhid"
+} elseif ($PhysDevice.Children | Where-Object { $_.Class -eq "HIDClass" -or $_.Service -eq "HidUsb" }) {
+$role = "[HID / INPUT]"; $shortTag = "[HID]"; $activeSvc = "HidUsb"
+}
+if ($winMouse -and $linkSpeed -match '(?i)(480\s*Mbps|High-Speed|SuperSpeed|Gbps)') {
+$winMouseHighSpeed = $true
+}
+return [PSCustomObject]@{
+BestName           = $bestName
+Role               = $role
+ShortTag           = $shortTag
+ActiveService      = $activeSvc
+IsHub              = $winHub
+IsStorage          = $winStorage
+IsThrottledStorage = $winThrottledStor
+IsVr               = $winVr
+IsAudio            = $winAudio
+IsCam              = $winCam
+IsMouse            = $winMouse
+MouseIsHighSpeed   = $winMouseHighSpeed
+IsHeavy            = $winHeavy
 }
 }
 function Get-KernelInterruptSnapshot {
@@ -15513,9 +16354,10 @@ $bootPeakThread       = 0
 $deltaPeakThread      = 0
 $hasValidDelta = ($null -ne $PreviousCounts -and $PreviousCounts.Count -eq $currentCounts.Count)
 for ($i = 0; $i -lt $currentCounts.Count; $i++) {
-$threadBit = ([int64]1 -shl $i)
-$isCore0Thread = (($core0Mask -band $threadBit) -ne 0)
-$curVal = [uint64]$currentCounts[$i]
+$inGroup0      = ($i -lt 64)
+$threadBit     = if ($inGroup0) { ([int64]1 -shl $i) } else { [int64]0 }
+$isCore0Thread = ($inGroup0 -and (($core0Mask -band $threadBit) -ne 0))
+$curVal        = [uint64]$currentCounts[$i]
 $bootTotal += $curVal
 if ($isCore0Thread) { $bootCore0 += $curVal }
 if ($curVal -gt $bootPeakVal) {
@@ -15525,7 +16367,11 @@ $bootPeakThread = $i
 [uint64]$diff = 0
 if ($hasValidDelta) {
 $prevVal = [uint64]$PreviousCounts[$i]
-$diff = if ($curVal -ge $prevVal) { $curVal - $prevVal } else { 0 }
+$diff = if ($curVal -ge $prevVal) {
+$curVal - $prevVal
+} else {
+([uint64]0x100000000 - $prevVal) + $curVal
+}
 $deltaTotal += $diff
 if ($isCore0Thread) { $deltaCore0 += $diff }
 if ($diff -gt $deltaPeakVal) {
@@ -15533,11 +16379,13 @@ $deltaPeakVal    = $diff
 $deltaPeakThread = $i
 }
 }
+if ($inGroup0) {
 for ($c = 0; $c -lt $coreCount; $c++) {
 if (($coreMasks[$c] -band $threadBit) -ne 0) {
 $bootByCore[$c] += $curVal
 if ($hasValidDelta) { $deltaByCore[$c] += $diff }
 break
+}
 }
 }
 }
@@ -15632,48 +16480,62 @@ $TargetLabel.ForeColor = [System.Drawing.Color]::LightGreen
 }
 function Write-UltixDpcReport {
 param([PSCustomObject]$Snapshot = $null)
-if ($null -eq $Snapshot -or -not $Snapshot.HasLiveDelta) {
-Write-GUI " -> Sampling kernel interrupt counters over a 1000ms window..."
-$s1 = Get-KernelInterruptSnapshot
-Start-Sleep -Milliseconds 1000
-$Snapshot = Get-KernelInterruptSnapshot -PreviousCounts $s1.RawCounts
-}
-if ($null -eq $Snapshot) { return }
+$emitReport = {
+param([PSCustomObject]$Snap)
+if ($null -eq $Snap) { return }
 [int64[]]$masks = Get-UltixPhysicalCoreMasks
 Write-GUI "=== KERNEL DPC & INTERRUPT DISTRIBUTION REPORT ==="
-Write-GUI " -> Global DPC Rate (1s) : $($Snapshot.DpcRatePerSec) DPC/s (Boot: $($Snapshot.BootTotalDpc.ToString('N0')))"
-Write-GUI " -> Physical Core 0 Load : $($Snapshot.Core0SharePct)% Live | $($Snapshot.BootCore0Pct)% Boot Avg"
-Write-GUI " -> Hottest Thread       : LP#$($Snapshot.HotThread) ($($Snapshot.HotThreadPct)% Live | Boot Peak: LP#$($Snapshot.BootPeakThread))"
+Write-GUI " -> Global DPC Rate (1s) : $($Snap.DpcRatePerSec) DPC/s (Boot: $($Snap.BootTotalDpc.ToString('N0')))"
+Write-GUI " -> Physical Core 0 Load : $($Snap.Core0SharePct)% Live | $($Snap.BootCore0Pct)% Boot Avg"
+Write-GUI " -> Hottest Thread       : LP#$($Snap.HotThread) ($($Snap.HotThreadPct)% Live | Boot Peak: LP#$($Snap.BootPeakThread))"
 Write-GUI " -> Per-Core Map (C# = Physical Core | LP# = Logical Threads):"
-for ($c = 0; $c -lt $Snapshot.CoreCount; $c++) {
-$m = $masks[$c]
+for ($c = 0; $c -lt $Snap.CoreCount; $c++) {
+$m = if ($c -lt $masks.Count) { $masks[$c] } else { [int64]0 }
 $lpNums = [System.Collections.Generic.List[string]]::new()
 for ($b = 0; $b -lt 64; $b++) {
 if (($m -band ([int64]1 -shl $b)) -ne 0) { $lpNums.Add(("{0:D2}" -f $b)) }
 }
 $lpStr = "LP#" + ($lpNums -join ",")
 $roleTag = if ($c -eq 0) { "[OS Timer / Default IRQ]" } elseif ($c -eq 1) { "[Core 0 Offload Target]" } else { "[Prime Gaming Core]" }
-Write-GUI ("  * C{0} ({1,-8}) | 1s:{2,5:0.0}% | Boot:{3,5:0.0}% {4}" -f $c, $lpStr, $Snapshot.LiveCorePcts[$c], $Snapshot.BootCorePcts[$c], $roleTag)
+Write-GUI ("  * C{0} ({1,-8}) | 1s:{2,5:0.0}% | Boot:{3,5:0.0}% {4}" -f $c, $lpStr, $Snap.LiveCorePcts[$c], $Snap.BootCorePcts[$c], $roleTag)
 }
 Write-GUI " -> [LEGEND]: Green (<30% C0) = Optimal | Yellow (30-54%) = Moderate"
 Write-GUI "    Red (>=55% C0) = Bottleneck (Offload $([char]0x2605) GPU/NIC to C1 in MSI Modal)`n"
 }
+if ($null -eq $Snapshot -or -not $Snapshot.HasLiveDelta) {
+Write-GUI " -> Sampling kernel interrupt counters over a 1000ms window..."
+$sampleTask = {
+$s1 = Get-KernelInterruptSnapshot
+if ($null -eq $s1 -or $null -eq $s1.RawCounts) {
+return $null
+}
+Start-Sleep -Milliseconds 1000
+return (Get-KernelInterruptSnapshot -PreviousCounts $s1.RawCounts)
+}
+$onSampleComplete = ({
+param($output)
+Update-Progress 0
+$liveSnap = @($output | Where-Object { $null -ne $_ }) | Select-Object -First 1
+if ($null -eq $liveSnap) {
+Write-GUI "    [!] Kernel interrupt telemetry unavailable (GetProcessorDpcCounts returned no data).`n"
+return
+}
+& $emitReport $liveSnap
+}.GetNewClosure())
+$onSampleError = ({
+param([string]$ErrMsg)
+Update-Progress 0
+Write-GUI "    [!] Failed to sample kernel interrupt counters: $ErrMsg`n"
+}.GetNewClosure())
+Invoke-AsyncTask -ScriptBlock $sampleTask -OnComplete $onSampleComplete -OnError $onSampleError
+return
+}
+& $emitReport $Snapshot
+}
 function Get-HardwareState_WHEA {
 if ($null -ne $UltixSync) { $UltixSync.Progress = 10 }
 $results = [System.Collections.Generic.List[PSCustomObject]]::new()
-$nativeCores = @([WinUltix.CpuTopology]::GetProcessorCores())
-[int64[]]$coreMasks = if ($nativeCores.Count -gt 0) {
-@($nativeCores | ForEach-Object { [int64]$_.Mask })
-} else {
-$lpTotal = [Environment]::ProcessorCount
-$fbList = [System.Collections.Generic.List[int64]]::new()
-for ($i = 0; $i -lt $lpTotal; $i += 2) {
-$m = ([int64]1 -shl $i)
-if (($i + 1) -lt $lpTotal) { $m = $m -bor ([int64]1 -shl ($i + 1)) }
-$fbList.Add($m)
-}
-@($fbList)
-}
+[int64[]]$coreMasks = @(Get-UltixPhysicalCoreMasks)
 $coreCount = $coreMasks.Count
 $apicToLp = @{}
 $cpuRegRoot = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("HARDWARE\DESCRIPTION\System\CentralProcessor", $false)
@@ -15699,11 +16561,26 @@ $lpSub.Dispose()
 $cpuRegRoot.Dispose()
 }
 }
+$events = @()
 try {
 if ($null -ne $UltixSync) { $UltixSync.Progress = 25 }
 $events = @(Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-WHEA-Logger'} -MaxEvents 500 -ErrorAction Stop)
-$totalEvents = $events.Count
-$idx = 0
+} catch {
+$errId = [string]$_.FullyQualifiedErrorId
+$isNoEvents = (
+$errId -like 'NoMatchingEventsFound,*' -or
+($null -ne $_.Exception -and $_.Exception.Message -match 'No events were found')
+)
+if (-not $isNoEvents) {
+if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+throw
+}
+$events = @()
+}
+$totalEvents     = $events.Count
+$idx             = 0
+$xmlParseFailCnt = 0
+$lastXmlParseErr = ""
 foreach ($evt in $events) {
 $idx++
 if ($null -ne $UltixSync -and $totalEvents -gt 0 -and ($idx % 10 -eq 0 -or $idx -eq $totalEvents)) {
@@ -15718,7 +16595,10 @@ $xml = [xml]$evt.ToXml()
 $xmlApic = ($xml.Event.EventData.Data | Where-Object { $_.Name -match '^(APICId|ProcessorId)$' } | Select-Object -First 1).'#text'
 if ($xmlApic -match '^\d+$') { $apicId = $xmlApic }
 elseif ($xmlApic -match '^0x([0-9a-fA-F]+)$') { $apicId = [convert]::ToInt32($matches[1], 16).ToString() }
-} catch {}
+} catch {
+$xmlParseFailCnt++
+$lastXmlParseErr = $_.Exception.Message
+}
 if ($apicId -eq "N/A" -and $msg -match "APIC ID:\s*(\d+)") {
 $apicId = $matches[1]
 }
@@ -15764,14 +16644,16 @@ ErrorType     = $humanReadable
 RawMessage    = $msg
 })
 }
-} catch {}
+if ($xmlParseFailCnt -gt 0 -and (Get-Command -Name Write-GUI -ErrorAction SilentlyContinue)) {
+Write-GUI "    [!] WHEA XML decode failed on $xmlParseFailCnt event(s); used message regex fallback (last error: $lastXmlParseErr)."
+}
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
 return $results
 }
 function Clear-WHEALogs {
 Write-GUI " -> Clearing System Event Log (WHEA Records)..."
 try {
-$ec = Invoke-UltixExe -FilePath "wevtutil.exe" -Arguments @("cl", "System") -Module "Z7_Hardware"
+$ec = Invoke-UltixExe -FilePath "wevtutil.exe" -Arguments @("cl", "System") -Module "Z7B_Diag"
 if ($ec -ne 0) { throw "wevtutil exited with code $ec" }
 Write-GUI "    [OK] System log successfully wiped."
 return $true
@@ -15782,16 +16664,16 @@ return $false
 }
 function Show-WHEAModal {
 param ([string]$Title, [string]$Description)
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(900, 640); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.KeyPreview = $true; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-$modal.MinimumSize = New-Object System.Drawing.Size(860, 560)
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-$fList      = New-Object System.Drawing.Font("Consolas", 10); [void]$localFonts.Add($fList)
-$fRawHdr    = New-Object System.Drawing.Font("Segoe UI", 9.0, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fRawHdr)
-$fRawBox    = New-Object System.Drawing.Font("Consolas", 9.0); [void]$localFonts.Add($fRawBox)
-$lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(725, 40); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
+$wheaEngNote = "WHEA ID 18 = Core/Cache Vcore or Curve Optimizer | ID 19 = FCLK/VSOC/VDDG interconnect | ID 47 = RAM/IMC timings | ID 1/17 = PCIe link/ASPM. APIC IDs are mapped to physical cores via kernel HAL registry."
+$modal = New-UltixModalDialog -Title $Title -Width 900 -Height 714 -MinWidth 860 -MinHeight 630 -EngineeringNote $wheaEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
+$lblDesc = New-Object System.Windows.Forms.Label
+$lblDesc.Text = $Description
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+$lblDesc.Size = New-Object System.Drawing.Size(725, 42)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Anchor = 'Top, Left, Right'
 $btnRefresh = New-UltixButton -Parent $modal -Text "Scan Now" -X 755 -Y 15 -Width 115 -Height 35 -RGB @(60, 100, 150)
 $btnRefresh.Anchor = 'Top, Right'
 $listView = New-Object System.Windows.Forms.ListView
@@ -15800,7 +16682,7 @@ $listView.Size = New-Object System.Drawing.Size(855, 290)
 $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
 $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
 $listView.BorderStyle = "FixedSingle"
-$listView.Font = $fList
+$listView.Font = Get-UltixFont -Role "GridMono"
 $listView.Anchor = 'Top, Bottom, Left, Right'
 $listView.View = [System.Windows.Forms.View]::Details
 $listView.FullRowSelect = $true
@@ -15813,9 +16695,10 @@ $listView.Columns.Add("APIC ID", 155) | Out-Null
 $listView.Columns.Add("Error Source / Details", 425) | Out-Null
 $lblRawHdr = New-Object System.Windows.Forms.Label
 $lblRawHdr.Text = "Raw WHEA Event Details (MCA Bank / Transaction Type / Error Source):"
+$lblRawHdr.UseMnemonic = $false
 $lblRawHdr.Location = New-Object System.Drawing.Point(15, 358)
 $lblRawHdr.Size = New-Object System.Drawing.Size(855, 20)
-$lblRawHdr.Font = $fRawHdr
+$lblRawHdr.Font = Get-UltixFont -Role "ModalLabel"
 $lblRawHdr.ForeColor = [System.Drawing.Color]::LightSkyBlue
 $lblRawHdr.Anchor = 'Bottom, Left, Right'
 $txtRawWhea = New-Object System.Windows.Forms.TextBox
@@ -15828,7 +16711,7 @@ $txtRawWhea.Multiline = $true
 $txtRawWhea.ReadOnly = $true
 $txtRawWhea.WordWrap = $true
 $txtRawWhea.ScrollBars = "Vertical"
-$txtRawWhea.Font = $fRawBox
+$txtRawWhea.Font = Get-UltixFont -Role "ModalMono"
 $txtRawWhea.Text = "Click any WHEA record above to inspect full raw Event Viewer payload (Ctrl+C to copy)."
 $txtRawWhea.Anchor = 'Bottom, Left, Right'
 $listView.Add_SelectedIndexChanged({
@@ -15844,7 +16727,12 @@ $btnCopyRaw = New-UltixButton -Parent $modal -Text "Copy Raw Log" -X 280 -Y 550 
 $btnCopyRaw.Anchor = 'Bottom, Left'
 $btnCopyRaw.Add_Click({
 if (-not [string]::IsNullOrWhiteSpace($txtRawWhea.Text)) {
-try { [System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text) } catch { }
+try {
+[System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text)
+} catch {
+Write-GUI "    [!] Failed to copy WHEA raw log to clipboard: $($_.Exception.Message)"
+[void][System.Windows.Forms.MessageBox]::Show("Failed to copy WHEA raw log to clipboard (it may be locked by another process).`r`n`r`nError: $($_.Exception.Message)", "Clipboard Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+}
 }
 }.GetNewClosure())
 $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 750 -Y 550 -Width 120 -Height 38 -RGB @(60, 60, 60)
@@ -15854,7 +16742,12 @@ $modal.CancelButton = $btnClose
 $modal.Add_KeyDown({
 param($src, $e)
 if ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::C -and $listView.Focused -and -not [string]::IsNullOrWhiteSpace($txtRawWhea.Text)) {
-try { [System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text) } catch { }
+try {
+[System.Windows.Forms.Clipboard]::SetText($txtRawWhea.Text)
+} catch {
+Write-GUI "    [!] Failed to copy WHEA raw log to clipboard (Ctrl+C): $($_.Exception.Message)"
+[void][System.Windows.Forms.MessageBox]::Show("Failed to copy WHEA raw log to clipboard (it may be locked by another process).`r`n`r`nError: $($_.Exception.Message)", "Clipboard Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+}
 $e.SuppressKeyPress = $true
 }
 }.GetNewClosure())
@@ -15877,6 +16770,7 @@ $uiRawBox.Text = "Scanning System Event Log for WHEA-Logger records..."
 $sb = (Get-Command -Name Get-HardwareState_WHEA).ScriptBlock
 $onScanError = ({
 param([string]$ErrMsg)
+Update-Progress 0
 if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
 $uiListView.Items.Clear()
 $errItem = New-Object System.Windows.Forms.ListViewItem("ERROR")
@@ -15888,7 +16782,7 @@ $errItem.ForeColor = [System.Drawing.Color]::OrangeRed
 [void]$uiListView.Items.Add($errItem)
 $uiRawBox.Text = "[ERROR] WHEA scan failed:`r`n$ErrMsg"
 }.GetNewClosure())
-Invoke-AsyncTask -ScriptBlock $sb -ControlsToDisable @($btnRefresh, $btnClear) -OnError $onScanError -OnComplete ({
+Invoke-AsyncTask -ScriptBlock $sb -ControlsToDisable @($btnRefresh, $btnClear, $btnCopyRaw) -OnError $onScanError -OnComplete ({
 param($output)
 Update-Progress 0
 if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
@@ -15935,27 +16829,57 @@ $uiRawBox.Text = "Zero Microsoft-Windows-WHEA-Logger records found in the System
 &$refreshData
 $btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
 $btnClear.Add_Click({
-if (Clear-WHEALogs) {
-&$refreshData
-[void][System.Windows.Forms.MessageBox]::Show("System Event Log wiped. Ready for next stability test.", "Logs Cleared", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
-} else {
-[void][System.Windows.Forms.MessageBox]::Show("Failed to clear the System Event Log (wevtutil returned an error).`r`n`r`nCheck the Main Log or Expert Console for details.", "Clear Logs Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+$confirmMsg = "This will permanently clear the ENTIRE Windows System Event Log (wevtutil cl System), including non-WHEA driver, service, and kernel records.`r`n`r`nProceed with wiping the System Event Log?"
+$confirmRes = [System.Windows.Forms.MessageBox]::Show($modal, $confirmMsg, "Confirm System Event Log Wipe", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+if ($confirmRes -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+$uiModal   = $modal
+$uiRawBox  = $txtRawWhea
+$uiRefresh = $refreshData
+if ($null -ne $uiRawBox -and -not $uiRawBox.IsDisposed) {
+$uiRawBox.Text = "Clearing Windows System Event Log (wevtutil.exe cl System) in background Runspace..."
 }
+Update-Progress 20
+$sbClear = (Get-Command -Name Clear-WHEALogs).ScriptBlock
+$onClearComplete = ({
+param($output)
+Update-Progress 0
+$cleared = (@($output | Where-Object { $_ -is [bool] }) | Select-Object -Last 1) -eq $true
+if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+if ($cleared) {
+& $uiRefresh
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "System Event Log wiped. Ready for next stability test.", "Logs Cleared", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+} else {
+if ($null -ne $uiRawBox -and -not $uiRawBox.IsDisposed) {
+$uiRawBox.Text = "[ERROR] Failed to clear the System Event Log (wevtutil returned an error). Check the Main Log or Expert Console for details."
+}
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "Failed to clear the System Event Log (wevtutil returned an error).`r`n`r`nCheck the Main Log or Expert Console for details.", "Clear Logs Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+}
+}.GetNewClosure())
+$onClearError = ({
+param([string]$ErrMsg)
+Update-Progress 0
+Write-GUI "    [ERROR] Failed to clear System Event Log: $ErrMsg"
+if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+if ($null -ne $uiRawBox -and -not $uiRawBox.IsDisposed) {
+$uiRawBox.Text = "[ERROR] Failed to clear System Event Log:`r`n$ErrMsg"
+}
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "Failed to clear the System Event Log.`r`n`r`nError: $ErrMsg", "Clear Logs Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+}.GetNewClosure())
+Invoke-AsyncTask -ScriptBlock $sbClear -ControlsToDisable @($btnRefresh, $btnClear, $btnCopyRaw) -OnComplete $onClearComplete -OnError $onClearError
 }.GetNewClosure())
 $modal.Controls.AddRange(@($lblDesc, $listView, $lblRawHdr, $txtRawWhea))
 try {
-[void]$modal.ShowDialog($global:form)
+[void](Show-UltixModalDialog -Form $modal)
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
 }
 }
 function Get-UsbTopologyMap {
 param([bool]$IncludeRawHubs = $false)
 $controllers = [System.Collections.Generic.List[PSCustomObject]]::new()
-$nativeCores = @([WinUltix.CpuTopology]::GetProcessorCores())
-[uint64[]]$coreMasksU64 = if ($nativeCores.Count -gt 0) {
-@($nativeCores | ForEach-Object { [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$_.Mask), 0) })
+[int64[]]$rawCoreMasks = @(Get-UltixPhysicalCoreMasks)
+[uint64[]]$coreMasksU64 = if ($rawCoreMasks.Count -gt 0) {
+@($rawCoreMasks | ForEach-Object { ConvertTo-UltixCoreMaskUInt64 -Mask $_ })
 } else {
 @([uint64]3, [uint64]12)
 }
@@ -15985,7 +16909,7 @@ $rawCtrlName = if ($rawDescAttr -match '^@usbxhci\.inf,') { $rawDescAttr } elsei
 $ctrlName    = Format-UltixDeviceName -RawName $rawCtrlName
 $locInfo = [string]$instKey.GetValue("LocationInformation", "")
 $bdfTag  = ""
-if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$' -or $locInfo -match '(\d+)\D+(\d+)\D+(\d+)\s*$') {
+if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$' -or $locInfo -match '(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\s*$') {
 $bdfTag = ("B{0:X2}:{1:X2}.{2}" -f [int]$matches[1], [int]$matches[2], [int]$matches[3])
 }
 $parents = @([WinUltix.PnpTree]::GetParentChain($instanceId))
@@ -16021,14 +16945,7 @@ $rawMaskObj = $affKey.GetValue("AssignmentSetOverride", $null)
 if ($devPol -eq 5) {
 $irqTag = "Spread (All Cores)"
 } elseif ($devPol -eq 4 -and $null -ne $rawMaskObj) {
-[uint64]$mVal = 0
-if ($rawMaskObj -is [byte[]]) {
-for ($b = 0; $b -lt [math]::Min(8, $rawMaskObj.Length); $b++) {
-$mVal = $mVal -bor ([uint64]$rawMaskObj[$b] -shl ($b * 8))
-}
-} elseif ($rawMaskObj -is [int] -or $rawMaskObj -is [long] -or $rawMaskObj -is [uint32] -or $rawMaskObj -is [uint64]) {
-$mVal = [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$rawMaskObj), 0)
-}
+[uint64]$mVal = Get-UltixAffinityOverrideMask -RawValue $rawMaskObj
 if ($mVal -gt 0) {
 $cHint = ""
 for ($cIdx = 0; $cIdx -lt $coreMasksU64.Count; $cIdx++) {
@@ -16055,9 +16972,8 @@ $irqTag = "0x$($mVal.ToString('X'))$cHint"
 $affKey.Dispose()
 }
 }
-$descendants  = @([WinUltix.PnpTree]::GetDescendants($instanceId))
-$endpoints    = [System.Collections.Generic.List[PSCustomObject]]::new()
-$hubNames     = [System.Collections.Generic.List[string]]::new()
+$endpoints           = [System.Collections.Generic.List[PSCustomObject]]::new()
+$hubNames            = [System.Collections.Generic.List[string]]::new()
 $hasMouse            = $false
 $hasAudio            = $false
 $hasCam              = $false
@@ -16071,99 +16987,9 @@ $audioLabel          = ""
 $storageLabel        = ""
 $conflictList        = [System.Collections.Generic.List[string]]::new()
 $seenEpKeys          = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$rootHubInfo  = $null
-$hubSpeedMap  = @{}
-$physDevices  = [System.Collections.Generic.List[PSCustomObject]]::new()
-$currentPhys  = $null
-foreach ($entry in $descendants) {
-$parts = $entry -split '\|', 2
-if ($parts.Count -lt 2) { continue }
-$depth = [int]$parts[0]
-$devId = $parts[1]
-foreach ($staleDepth in @($hubSpeedMap.Keys)) {
-if ($staleDepth -ge $depth) {
-[void]$hubSpeedMap.Remove($staleDepth)
-}
-}
-if ($devId -match '^(?i)(BTHENUM|BTHLE|SWD|MMDEVAPI)\\') { continue }
-if ([WinUltix.PnpTree]::GetDeviceConfigStatus($devId) -ne 0) { continue }
-if ($devId -match '^USB\\ROOT_HUB') {
-$rootHubInfo = [WinUltix.UsbProberV2]::ProbeHub($devId)
-$hubSpeedMap[$depth] = if ($null -ne $rootHubInfo -and $null -ne $rootHubInfo.PortSpeeds) { $rootHubInfo.PortSpeeds } else { @{} }
-continue
-}
-if ($null -eq $enumRoot) { continue }
-$dKey = $enumRoot.OpenSubKey($devId, $false)
-if ($null -eq $dKey) { continue }
-$dRawDesc = ""
-$dFriend  = ""
-$dSvc     = ""
-$dCls     = ""
-$dLoc     = ""
-$dAddrObj = $null
-try {
-$dRawDesc = [string]$dKey.GetValue("DeviceDesc", "")
-$dFriend  = [string]$dKey.GetValue("FriendlyName", "")
-$dSvc     = [string]$dKey.GetValue("Service", "")
-$dCls     = [string]$dKey.GetValue("Class", "")
-$dLoc     = [string]$dKey.GetValue("LocationInformation", "")
-$dAddrObj = $dKey.GetValue("Address", $null)
-} finally {
-$dKey.Dispose()
-}
-$rawDName = if ($dRawDesc -match '^@(usb|input|keyboard|msmouse|usbhub3|hidclass|hidserv)\.inf,') { $dRawDesc } elseif (-not [string]::IsNullOrWhiteSpace($dFriend)) { $dFriend } else { $dRawDesc }
-$dName    = Format-UltixDeviceName -RawName $rawDName
-$busDesc  = if ($devId -match '^USB\\') { [WinUltix.UsbProberV2]::GetBusReportedDesc($devId) } else { "" }
-if ($dSvc -match '^(?i)(USBHUB3|usbhub)$') {
-$subHub = [WinUltix.UsbProberV2]::ProbeHub($devId)
-$hubSpeedMap[$depth] = if ($null -ne $subHub -and $null -ne $subHub.PortSpeeds) { $subHub.PortSpeeds } else { @{} }
-}
-$parentHubDepth = $depth - 1
-$isDirectChildOfHub = $hubSpeedMap.ContainsKey($parentHubDepth)
-$isPhysicalUsbNode  = (
-$isDirectChildOfHub -and
-$devId -match '^USB\\(?!ROOT_HUB)[^\\]+\\[^\\]+$' -and
-$devId -notmatch '(?i)&MI_' -and
-(-not [string]::IsNullOrWhiteSpace($dSvc))
-)
-if ($isPhysicalUsbNode) {
-$rawAddr = 0L
-if ($null -ne $dAddrObj) {
-try { $rawAddr = [int64]$dAddrObj } catch { $rawAddr = 0L }
-}
-$portNum = if ($rawAddr -ge 1 -and $rawAddr -le 255) {
-[int]$rawAddr
-} elseif ($dLoc -match 'Port_#0*(\d+)') {
-[int]$matches[1]
-} else { 0 }
-$negSpeed = ""
-$parentSpeedTable = $hubSpeedMap[$parentHubDepth]
-if ($portNum -gt 0 -and $null -ne $parentSpeedTable -and $parentSpeedTable.ContainsKey($portNum)) {
-$negSpeed = [string]$parentSpeedTable[$portNum]
-}
-$currentPhys = [PSCustomObject]@{
-Depth       = $depth
-DevId       = $devId
-PortNumber  = $portNum
-LinkSpeed   = $negSpeed
-BusName     = $busDesc
-BaseName    = $dName
-BaseService = $dSvc
-BaseClass   = $dCls
-Children    = [System.Collections.Generic.List[PSCustomObject]]::new()
-}
-$physDevices.Add($currentPhys)
-} elseif ($null -ne $currentPhys -and $depth -gt $currentPhys.Depth) {
-$currentPhys.Children.Add([PSCustomObject]@{
-Depth   = $depth
-DevId   = $devId
-Name    = $dName
-BusName = $busDesc
-Service = $dSvc
-Class   = $dCls
-})
-}
-}
+$usbTree     = Get-UltixUsbPhysicalDevices -InstanceId $instanceId -EnumRoot $enumRoot -ProbeHubSpeeds
+$rootHubInfo = $usbTree.RootHubInfo
+$physDevices = $usbTree.Devices
 foreach ($phys in $physDevices) {
 $epInfo    = Resolve-UltixUsbEndpointInfo -PhysDevice $phys
 $bestName  = $epInfo.BestName
@@ -16327,39 +17153,32 @@ $c.Advice = "[*] Shared Bus (2-Ctrl Board): Audio DAC ($($c.AudioLabel)) + Stora
 return @($controllers | Sort-Object RouteRank, PciHops, BdfTag, ControllerName)
 }
 function Show-UsbTopologyModal {
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = "WinUltix - USB XHCI Root-Hub Topology & Contention Mapper"
-$modal.Size = New-Object System.Drawing.Size(940, 680)
-$modal.MinimumSize = New-Object System.Drawing.Size(940, 580)
-$modal.StartPosition = "CenterParent"
-$modal.FormBorderStyle = "Sizable"
-$modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30)
-$modal.ForeColor = [System.Drawing.Color]::White
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fUi        = New-Object System.Drawing.Font("Segoe UI", 9.5); [void]$localFonts.Add($fUi)
-$fMap       = New-Object System.Drawing.Font("Consolas", 9.8); [void]$localFonts.Add($fMap)
+$usbEngNote = "Read-only PnP/IOCTL topology probe (zero OS or registry modifications). Keep 4K/8KHz mice and VR headsets on [CPU DIRECT SoC] controllers and isolate them from USB Audio DACs or external SSDs."
+$modal = New-UltixModalDialog -Title "WinUltix - USB XHCI Root-Hub Topology & Contention Mapper" -Width 940 -Height 752 -MinWidth 940 -MinHeight 650 -EngineeringNote $usbEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
 $lblDesc = New-Object System.Windows.Forms.Label
 $lblDesc.Text = "Maps every physical USB XHCI controller back to the PCIe Root Complex. Keep 4K/8KHz mice and VR headsets on [CPU DIRECT SoC LANES] and isolate them from USB Audio DACs or external SSDs."
-$lblDesc.Location = New-Object System.Drawing.Point(15, 12)
-$lblDesc.Size = New-Object System.Drawing.Size(895, 36)
-$lblDesc.Font = $fUi
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 10)
+$lblDesc.Size = New-Object System.Drawing.Size(895, 40)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
 $lblDesc.Anchor = 'Top, Left, Right'
 $rtbMap = New-Object System.Windows.Forms.RichTextBox
-$rtbMap.Location = New-Object System.Drawing.Point(15, 52)
-$rtbMap.Size = New-Object System.Drawing.Size(895, 525)
+$rtbMap.Location = New-Object System.Drawing.Point(15, 54)
+$rtbMap.Size = New-Object System.Drawing.Size(895, 523)
 $rtbMap.BackColor = [System.Drawing.Color]::FromArgb(255, 18, 18, 18)
 $rtbMap.ForeColor = [System.Drawing.Color]::LightGray
 $rtbMap.BorderStyle = "FixedSingle"
 $rtbMap.ReadOnly = $true
-$rtbMap.Font = $fMap
+$rtbMap.Font = Get-UltixFont -Role "ModalMono"
 $rtbMap.Anchor = 'Top, Bottom, Left, Right'
 $chkShowHubs = New-Object System.Windows.Forms.CheckBox
 $chkShowHubs.Text = "Show Raw USB Hub Nodes"
+$chkShowHubs.UseMnemonic = $false
 $chkShowHubs.Location = New-Object System.Drawing.Point(440, 595)
-$chkShowHubs.Size = New-Object System.Drawing.Size(210, 24)
+$chkShowHubs.Size = New-Object System.Drawing.Size(220, 24)
 $chkShowHubs.ForeColor = [System.Drawing.Color]::LightGray
-$chkShowHubs.Font = $fUi
+$chkShowHubs.Font = Get-UltixFont -Role "ModalInput"
 $chkShowHubs.Anchor = 'Bottom, Left'
 $chkShowHubs.Checked = $false
 $appendColored = ({
@@ -16468,16 +17287,68 @@ $btnRefresh.Add_Click({ &$renderTopologyAsync }.GetNewClosure())
 $modal.Controls.AddRange(@($lblDesc, $rtbMap, $chkShowHubs))
 &$renderTopologyAsync
 try {
-[void]$modal.ShowDialog($global:form)
+[void](Show-UltixModalDialog -Form $modal)
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
 }
+}
+function Get-UltixStorageControllerDrives {
+param(
+[Parameter(Mandatory=$true)][string]$InstanceId,
+[Parameter(Mandatory=$true)][Microsoft.Win32.RegistryKey]$EnumRoot
+)
+$models  = [System.Collections.Generic.List[string]]::new()
+$seenIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($descEntry in ([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
+$childId = ($descEntry -split '\|', 2)[1]
+if ([string]::IsNullOrWhiteSpace($childId) -or -not $seenIds.Add($childId)) { continue }
+if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
+$childKey = $EnumRoot.OpenSubKey($childId, $false)
+if ($null -eq $childKey) { continue }
+try {
+$cClass = [string]$childKey.GetValue("Class", "")
+$cGuid  = [string]$childKey.GetValue("ClassGUID", "")
+$cSvc   = [string]$childKey.GetValue("Service", "")
+$isDiskNode = (
+$cClass  -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or
+$cGuid   -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or
+$cSvc    -match '^(?i)(disk|nvmedisk)$' -or
+$childId -match '^(?i)(SCSI|IDE|NVME)\\DISK'
+)
+if (-not $isDiskNode) { continue }
+$cName = [string]$childKey.GetValue("FriendlyName", "")
+if ([string]::IsNullOrWhiteSpace($cName)) {
+$cName = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId)
+}
+if ([string]::IsNullOrWhiteSpace($cName)) {
+$cRawDesc = [string]$childKey.GetValue("DeviceDesc", "")
+if ($cRawDesc -notmatch '^(?i)@(disk|nvmedisk)\.inf,') {
+$cName = Format-UltixDeviceName -RawName $cRawDesc
+}
+}
+if ([string]::IsNullOrWhiteSpace($cName) -and $childId -match '(?i)(?:VEN_([^&\\]+)&)?PROD_([^&\\]+)') {
+$vPart = if ($matches[1]) { ($matches[1] -replace '_', ' ').Trim() } else { "" }
+$pPart = ($matches[2] -replace '_', ' ').Trim()
+if (-not [string]::IsNullOrWhiteSpace($vPart) -and $vPart -notmatch '^(?i)(NVME|ATA|SCSI)$' -and $pPart -notmatch [regex]::Escape($vPart)) {
+$cName = "$vPart $pPart"
+} else {
+$cName = $pPart
+}
+}
+if (-not [string]::IsNullOrWhiteSpace($cName)) {
+$models.Add($cName.Trim())
+}
+} finally {
+$childKey.Dispose()
+}
+}
+return @($models)
 }
 function Get-HardwareState_IRQ {
 $results = [System.Collections.Generic.List[PSCustomObject]]::new()
-[int64[]]$coreMasks = Get-UltixPhysicalCoreMasks
-[uint64]$core0Mask  = if ($coreMasks.Count -ge 1) { [uint64]$coreMasks[0] } else { 3 }
+[int64[]]$coreMasks     = @(Get-UltixPhysicalCoreMasks)
+[uint64[]]$coreMasksU64 = @($coreMasks | ForEach-Object { ConvertTo-UltixCoreMaskUInt64 -Mask $_ })
+[uint64]$core0Mask      = if ($coreMasksU64.Count -ge 1) { $coreMasksU64[0] } else { [uint64]3 }
 $pciRoot   = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum\PCI", $false)
 $enumRoot  = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Enum", $false)
 $svcRoot   = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services", $false)
@@ -16518,7 +17389,7 @@ $clsGuid  = [string]$instKey.GetValue("ClassGUID", "")
 $locInfo  = [string]$instKey.GetValue("LocationInformation", "")
 $isMsiEnabled = ($msiVal -eq 1)
 $bdfTag = ""
-if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$') {
+if ($locInfo -match '\((\d+)\s*,\s*(\d+)\s*,\s*(\d+)\)\s*$' -or $locInfo -match '(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\D+(?<![%\d])(\d+)\s*$') {
 $bdfTag = ("B{0:X2}:{1:X2}.{2}" -f [int]$matches[1], [int]$matches[2], [int]$matches[3])
 }
 $etwModuleKey = ""
@@ -16548,13 +17419,13 @@ $drvTag       = "$etwModuleKey.sys"
 }
 $prioVal   = $null
 $policyVal = $null
-[byte[]]$maskBytes = $null
+$rawMask   = $null
 $affKey = $instKey.OpenSubKey("Device Parameters\Interrupt Management\Affinity Policy", $false)
 if ($null -ne $affKey) {
 try {
 $prioVal   = $affKey.GetValue("InterruptPriority", $null)
 $policyVal = $affKey.GetValue("DevicePolicy", $null)
-$maskBytes = $affKey.GetValue("AssignmentSetOverride", $null)
+$rawMask   = $affKey.GetValue("AssignmentSetOverride", $null)
 } finally {
 $affKey.Dispose()
 }
@@ -16567,14 +17438,14 @@ default { "Default" }
 }
 $affLabel = "Default"
 [uint64]$maskInt = 0
-if ($policyVal -eq 4 -and $null -ne $maskBytes -and $maskBytes.Length -ge 1) {
-for ($b = 0; $b -lt [math]::Min(8, $maskBytes.Length); $b++) {
-$maskInt = $maskInt -bor ([uint64]$maskBytes[$b] -shl ($b * 8))
+if ($policyVal -eq 4 -and $null -ne $rawMask) {
+$maskInt = Get-UltixAffinityOverrideMask -RawValue $rawMask
 }
+if ($policyVal -eq 4 -and $maskInt -gt 0) {
 $coreHint = ""
-for ($cIdx = 0; $cIdx -lt $coreMasks.Count; $cIdx++) {
-$cm = [uint64]$coreMasks[$cIdx]
-if ($maskInt -ne 0 -and (($maskInt -band $cm) -eq $maskInt)) {
+for ($cIdx = 0; $cIdx -lt $coreMasksU64.Count; $cIdx++) {
+[uint64]$cm = $coreMasksU64[$cIdx]
+if (($maskInt -band $cm) -eq $maskInt) {
 $coreHint = " (C$cIdx)"
 break
 }
@@ -16586,60 +17457,19 @@ $affLabel = "0x$($maskInt.ToString('X'))$coreHint"
 } elseif ($policyVal -eq 5) {
 $affLabel = "Spread"
 }
-$isOnCore0 = ($policyVal -ne 5) -and (($policyVal -ne 4) -or (($maskInt -band $core0Mask) -ne 0))
+$isOnCore0 = ($policyVal -ne 5) -and (($policyVal -ne 4) -or ($maskInt -eq 0) -or (($maskInt -band $core0Mask) -ne 0))
 $isGpu     = ($devClass -match '^(?i)Display$' -or $clsGuid -match '(?i)4d36e968-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(nvlddmkm|amdkmdag|amdwddmg|igfx|igfxn)$' -or $devName -match '(?i)(GeForce|Radeon|Arc |HD Graphics|UHD Graphics|Iris)')
 $isNic     = ($devClass -match '^(?i)Net$' -or $clsGuid -match '(?i)4d36e972-e325-11ce-bfc1-08002be10318' -or $devName -match '(?i)(Ethernet|GbE|Network|Wi-Fi|WiFi|Wireless|802\.11|I219|I225|I226|Killer|Realtek PCI|AQtion|ConnectX)')
 $isUsb     = ($devClass -match '^(?i)USB$' -or $clsGuid -match '(?i)36fc9e60-c465-11cf-8056-444553540000' -or $svcName -match '^(?i)(USBXHCI|USB4|usbuhci|usbehci)$' -or $devName -match '(?i)(eXtensible Host|Enhanced Host|USB4)')
-$isStorage = ($policyVal -eq 5 -or $clsGuid -match '(?i)(4d36e96a|4d36e97b)-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(stornvme|secnvme|storahci|iaStor)' -or $devName -match '(?i)(NVM Express|SATA AHCI)')
+$isStorage = ($clsGuid -match '(?i)(4d36e96a|4d36e97b)-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(stornvme|secnvme|storahci|iaStor)' -or $devName -match '(?i)(NVM Express|SATA AHCI)')
 $isAudio   = ($devClass -match '^(?i)(MEDIA|Sound)$' -or $clsGuid -match '(?i)4d36e96c-e325-11ce-bfc1-08002be10318' -or $svcName -match '^(?i)(HDAudBus|IntcAzAudAddService|IntcOED)$' -or $devName -match '(?i)High Definition Audio')
-if ($isStorage -and $null -ne $enumRoot) {
+if ($isStorage -and -not ($isGpu -or $isNic -or $isUsb -or $isAudio) -and $null -ne $enumRoot) {
 $diskNames = [System.Collections.Generic.List[string]]::new()
-foreach ($descEntry in ([WinUltix.PnpTree]::GetDescendants($instanceId))) {
-$childId = ($descEntry -split '\|', 2)[1]
-if ([string]::IsNullOrWhiteSpace($childId)) { continue }
-if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
-$childKey = $enumRoot.OpenSubKey($childId, $false)
-if ($null -ne $childKey) {
-try {
-$cClass = [string]$childKey.GetValue("Class", "")
-$cGuid  = [string]$childKey.GetValue("ClassGUID", "")
-$cSvc   = [string]$childKey.GetValue("Service", "")
-$isDiskNode = (
-$cClass  -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or
-$cGuid   -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or
-$cSvc    -match '^(?i)(disk|nvmedisk)$' -or
-$childId -match '^(?i)(SCSI|IDE|NVME)\\DISK'
-)
-if (-not $isDiskNode) { continue }
-$cName = [string]$childKey.GetValue("FriendlyName", "")
-if ([string]::IsNullOrWhiteSpace($cName)) {
-$cName = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId)
-}
-if ([string]::IsNullOrWhiteSpace($cName)) {
-$cRawDesc = [string]$childKey.GetValue("DeviceDesc", "")
-if ($cRawDesc -notmatch '^(?i)@(disk|nvmedisk)\.inf,') {
-$cName = Format-UltixDeviceName -RawName $cRawDesc
-}
-}
-if ([string]::IsNullOrWhiteSpace($cName) -and $childId -match '(?i)(?:VEN_([^&\\]+)&)?PROD_([^&\\]+)') {
-$vPart = if ($matches[1]) { ($matches[1] -replace '_', ' ').Trim() } else { "" }
-$pPart = ($matches[2] -replace '_', ' ').Trim()
-if (-not [string]::IsNullOrWhiteSpace($vPart) -and $vPart -notmatch '^(?i)(NVME|ATA|SCSI)$' -and $pPart -notmatch [regex]::Escape($vPart)) {
-$cName = "$vPart $pPart"
-} else {
-$cName = $pPart
-}
-}
-if (-not [string]::IsNullOrWhiteSpace($cName)) {
+foreach ($cName in @(Get-UltixStorageControllerDrives -InstanceId $instanceId -EnumRoot $enumRoot)) {
 $shortDisk = ($cName -replace '(?i)\s*(SCSI Disk Device|NVMe Disk Device|ATA Device|Disk Device)\s*$', '' -replace '\s+', ' ').Trim()
 if ($shortDisk.Length -gt 22) { $shortDisk = $shortDisk.Substring(0, 22).Trim() }
 if (-not [string]::IsNullOrWhiteSpace($shortDisk) -and -not $diskNames.Contains($shortDisk)) {
 $diskNames.Add($shortDisk)
-}
-}
-} finally {
-$childKey.Dispose()
-}
 }
 }
 $shortCtrl = if ($svcName -match '^(?i)(stornvme|secnvme)$' -or $rawDescAttr -match '^(?i)@stornvme\.inf,') {
@@ -16865,69 +17695,8 @@ return [PSCustomObject]@{ Text = "ATTACHED : Enum registry unavailable."; IsAler
 }
 try {
 if ($DeviceRole -eq "USB") {
-$descendants = @([WinUltix.PnpTree]::GetDescendants($InstanceId))
-$hubDepths   = [System.Collections.Generic.HashSet[int]]::new()
-$physDevices = [System.Collections.Generic.List[PSCustomObject]]::new()
-$currentPhys = $null
-foreach ($entry in $descendants) {
-$parts = $entry -split '\|', 2
-if ($parts.Count -lt 2) { continue }
-$depth = [int]$parts[0]
-$devId = $parts[1]
-foreach ($stale in @($hubDepths)) {
-if ($stale -ge $depth) { [void]$hubDepths.Remove($stale) }
-}
-if ($devId -match '^(?i)(BTHENUM|BTHLE|SWD|MMDEVAPI)\\') { continue }
-if ([WinUltix.PnpTree]::GetDeviceConfigStatus($devId) -ne 0) { continue }
-if ($devId -match '^USB\\ROOT_HUB') {
-[void]$hubDepths.Add($depth)
-continue
-}
-$dKey = $enumRoot.OpenSubKey($devId, $false)
-if ($null -eq $dKey) { continue }
-$dRawDesc = ""; $dFriend = ""; $dSvc = ""; $dCls = ""
-try {
-$dRawDesc = [string]$dKey.GetValue("DeviceDesc", "")
-$dFriend  = [string]$dKey.GetValue("FriendlyName", "")
-$dSvc     = [string]$dKey.GetValue("Service", "")
-$dCls     = [string]$dKey.GetValue("Class", "")
-} finally {
-$dKey.Dispose()
-}
-$rawDName = if ($dRawDesc -match '^@(usb|input|keyboard|msmouse|usbhub3|hidclass|hidserv)\.inf,') { $dRawDesc } elseif (-not [string]::IsNullOrWhiteSpace($dFriend)) { $dFriend } else { $dRawDesc }
-$dName    = Format-UltixDeviceName -RawName $rawDName
-$busDesc  = if ($devId -match '^USB\\') { [WinUltix.UsbProberV2]::GetBusReportedDesc($devId) } else { "" }
-if ($dSvc -match '^(?i)(USBHUB3|usbhub)$') {
-[void]$hubDepths.Add($depth)
-}
-$isDirectChild = $hubDepths.Contains($depth - 1)
-$isPhysNode    = (
-$isDirectChild -and
-$devId -match '^USB\\(?!ROOT_HUB)[^\\]+\\[^\\]+$' -and
-$devId -notmatch '(?i)&MI_' -and
-(-not [string]::IsNullOrWhiteSpace($dSvc))
-)
-if ($isPhysNode) {
-$currentPhys = [PSCustomObject]@{
-Depth       = $depth
-DevId       = $devId
-BusName     = $busDesc
-BaseName    = $dName
-BaseService = $dSvc
-BaseClass   = $dCls
-Children    = [System.Collections.Generic.List[PSCustomObject]]::new()
-}
-$physDevices.Add($currentPhys)
-} elseif ($null -ne $currentPhys -and $depth -gt $currentPhys.Depth) {
-$currentPhys.Children.Add([PSCustomObject]@{
-DevId   = $devId
-Name    = $dName
-BusName = $busDesc
-Service = $dSvc
-Class   = $dCls
-})
-}
-}
+$usbTree     = Get-UltixUsbPhysicalDevices -InstanceId $InstanceId -EnumRoot $enumRoot
+$physDevices = $usbTree.Devices
 $labels      = [System.Collections.Generic.List[string]]::new()
 $seen        = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $hubCount    = 0
@@ -16957,28 +17726,8 @@ return [PSCustomObject]@{ Text = "ATTACHED : Idle Root Hub - no active external 
 }
 if ($DeviceRole -eq "Storage") {
 $driveCounts = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::OrdinalIgnoreCase)
-$seenIds     = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($entry in ([WinUltix.PnpTree]::GetDescendants($InstanceId))) {
-$childId = ($entry -split '\|', 2)[1]
-if ([string]::IsNullOrWhiteSpace($childId) -or -not $seenIds.Add($childId)) { continue }
-if ([WinUltix.PnpTree]::GetDeviceConfigStatus($childId) -ne 0) { continue }
-$cKey = $enumRoot.OpenSubKey($childId, $false)
-if ($null -eq $cKey) { continue }
-try {
-$cClass = [string]$cKey.GetValue("Class", "")
-$cGuid  = [string]$cKey.GetValue("ClassGUID", "")
-$cSvc   = [string]$cKey.GetValue("Service", "")
-$isDisk = ($cClass -match '^(?i)(DiskDrive|StorageDisks|NvmeDisk)$' -or $cGuid -match '(?i)(4d36e967-e325-11ce-bfc1-08002be10318|75416e63-5912-4dfa-ae8f-3efaccaffb14)' -or $cSvc -match '^(?i)(disk|nvmedisk)$' -or $childId -match '^(?i)(SCSI|IDE|NVME)\\DISK')
-if (-not $isDisk) { continue }
-$name = [string]$cKey.GetValue("FriendlyName", "")
-if ([string]::IsNullOrWhiteSpace($name)) { $name = [WinUltix.UsbProberV2]::GetBusReportedDesc($childId) }
-if ([string]::IsNullOrWhiteSpace($name) -and $childId -match '(?i)PROD_([^&\\]+)') { $name = ($matches[1] -replace '_', ' ').Trim() }
-if (-not [string]::IsNullOrWhiteSpace($name)) {
+foreach ($name in @(Get-UltixStorageControllerDrives -InstanceId $InstanceId -EnumRoot $enumRoot)) {
 $driveCounts[$name] = if ($driveCounts.Contains($name)) { $driveCounts[$name] + 1 } else { 1 }
-}
-} finally {
-$cKey.Dispose()
-}
 }
 $driveLabels = [System.Collections.Generic.List[string]]::new()
 foreach ($k in $driveCounts.Keys) {
@@ -17015,25 +17764,31 @@ $enumRoot.Dispose()
 }
 function Show-MsiModal {
 param ([string]$Title, [string]$Description)
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(1280, 800); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-$modal.MinimumSize = New-Object System.Drawing.Size(1280, 700)
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts    = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fntDesc       = New-Object System.Drawing.Font("Segoe UI", 10.5)
-$fntUiBold95   = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-$fntUiReg95    = New-Object System.Drawing.Font("Segoe UI", 9.5)
-$fntMonoBold90 = New-Object System.Drawing.Font("Consolas", 9.0, [System.Drawing.FontStyle]::Bold)
-$fntMonoReg90  = New-Object System.Drawing.Font("Consolas", 9.0)
-$localFonts.AddRange([System.Drawing.Font[]]@($fntDesc, $fntUiBold95, $fntUiReg95, $fntMonoBold90, $fntMonoReg90))
-$lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 10); $lblDesc.Size = New-Object System.Drawing.Size(1235, 24); $lblDesc.Font = $fntDesc; $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232); $lblDesc.Anchor = 'Top, Left, Right'
-$lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] System reboot is strictly required to apply new MSI vectors, Interrupt Priority, and Core Affinity."; $lblWarning.Location = New-Object System.Drawing.Point(15, 35); $lblWarning.Size = New-Object System.Drawing.Size(1235, 20); $lblWarning.Font = $fntUiBold95; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
+$msiEngNote = "Original MSI, InterruptPriority, and Affinity Policy keys are backed up to HKLM:\SOFTWARE\WinUltix\MSI_Backup before modification. Multi-queue NVMe/SATA controllers preserve Spread (DevicePolicy=5); reboot required to activate new IRQ vectors."
+$modal = New-UltixModalDialog -Title $Title -Width 1280 -Height 816 -MinWidth 1280 -MinHeight 716 -EngineeringNote $msiEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
+$lblDesc = New-Object System.Windows.Forms.Label
+$lblDesc.Text = $Description
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 10)
+$lblDesc.Size = New-Object System.Drawing.Size(1235, 24)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Anchor = 'Top, Left, Right'
+$lblWarning = New-Object System.Windows.Forms.Label
+$lblWarning.Text = "[!] System reboot is strictly required to apply new MSI vectors, Interrupt Priority, and Core Affinity."
+$lblWarning.UseMnemonic = $false
+$lblWarning.Location = New-Object System.Drawing.Point(15, 35)
+$lblWarning.Size = New-Object System.Drawing.Size(1235, 20)
+$lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+$lblWarning.ForeColor = [System.Drawing.Color]::Orange
+$lblWarning.Anchor = 'Top, Left, Right'
 $lblDpcMonitor = New-Object System.Windows.Forms.Label
+$lblDpcMonitor.UseMnemonic = $false
 $lblDpcMonitor.Location = New-Object System.Drawing.Point(15, 58)
-$lblDpcMonitor.Size = New-Object System.Drawing.Size(1235, 84)
+$lblDpcMonitor.Size = New-Object System.Drawing.Size(1235, 86)
 $lblDpcMonitor.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 20, 20)
 $lblDpcMonitor.ForeColor = [System.Drawing.Color]::LightSkyBlue
-$lblDpcMonitor.Font = $fntMonoBold90
+$lblDpcMonitor.Font = Get-UltixFont -Role "ModalMonoBold"
 $lblDpcMonitor.TextAlign = "TopLeft"
 $lblDpcMonitor.Padding = New-Object System.Windows.Forms.Padding(6, 5, 6, 4)
 $lblDpcMonitor.BorderStyle = "FixedSingle"
@@ -17041,37 +17796,39 @@ $lblDpcMonitor.Anchor = 'Top, Left, Right'
 $lblDpcLegend = New-Object System.Windows.Forms.Label
 $lblDpcLegend.UseMnemonic = $false
 $lblDpcLegend.Text = "METRICS: Avg Load = Session average ($([char]0x00B5)s/s) | Max = Worst single-call spike ($([char]0x00B5)s) | 1s = Last second load ($([char]0x00B5)s/s) | Alerts: Orange (>=350 $([char]0x00B5)s) | Red (>=1000 $([char]0x00B5)s)"
-$lblDpcLegend.Location = New-Object System.Drawing.Point(15, 145)
+$lblDpcLegend.Location = New-Object System.Drawing.Point(15, 146)
 $lblDpcLegend.Size = New-Object System.Drawing.Size(1235, 19)
-$lblDpcLegend.Font = $fntMonoBold90
+$lblDpcLegend.Font = Get-UltixFont -Role "ModalMono"
 $lblDpcLegend.ForeColor = [System.Drawing.Color]::FromArgb(255, 210, 220, 232)
 $lblDpcLegend.Anchor = 'Top, Left, Right'
 $lblPrio = New-Object System.Windows.Forms.Label
 $lblPrio.Text = "Priority:"
-$lblPrio.Location = New-Object System.Drawing.Point(15, 169)
-$lblPrio.Size = New-Object System.Drawing.Size(52, 22)
-$lblPrio.Font = $fntUiBold95
+$lblPrio.UseMnemonic = $false
+$lblPrio.Location = New-Object System.Drawing.Point(15, 171)
+$lblPrio.Size = New-Object System.Drawing.Size(56, 22)
+$lblPrio.Font = Get-UltixFont -Role "ModalLabel"
 $lblPrio.ForeColor = [System.Drawing.Color]::LightSkyBlue
 $comboPrio = New-Object System.Windows.Forms.ComboBox
-$comboPrio.Location = New-Object System.Drawing.Point(69, 166)
+$comboPrio.Location = New-Object System.Drawing.Point(72, 168)
 $comboPrio.Size = New-Object System.Drawing.Size(132, 25)
 $comboPrio.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
 $comboPrio.ForeColor = [System.Drawing.Color]::White
 $comboPrio.DropDownStyle = "DropDownList"
-$comboPrio.Font = $fntUiReg95
+$comboPrio.Font = Get-UltixFont -Role "ModalInput"
 [void]$comboPrio.Items.AddRange(@("Keep Current", "High (3)", "Normal (2)", "Low (1)", "Undefined (Default)"))
 $comboPrio.SelectedIndex = 0
 $lblTargetCore = New-Object System.Windows.Forms.Label
 $lblTargetCore.Text = "IRQ Core:"
-$lblTargetCore.Location = New-Object System.Drawing.Point(209, 169)
-$lblTargetCore.Size = New-Object System.Drawing.Size(66, 22)
-$lblTargetCore.Font = $fntUiBold95
+$lblTargetCore.UseMnemonic = $false
+$lblTargetCore.Location = New-Object System.Drawing.Point(210, 171)
+$lblTargetCore.Size = New-Object System.Drawing.Size(68, 22)
+$lblTargetCore.Font = Get-UltixFont -Role "ModalLabel"
 $lblTargetCore.ForeColor = [System.Drawing.Color]::LightSkyBlue
 $targetCoreChoices = [System.Collections.Generic.List[PSCustomObject]]::new()
 $targetCoreChoices.Add([PSCustomObject]@{ Label = "Keep Current"; Mode = "Keep"; CoreIndex = -1; Mask = [uint64]0 })
 [int64[]]$physCoreMasks = Get-UltixPhysicalCoreMasks
 for ($cIdx = 1; $cIdx -lt $physCoreMasks.Count; $cIdx++) {
-[uint64]$cMaskU64 = [BitConverter]::ToUInt64([BitConverter]::GetBytes([int64]$physCoreMasks[$cIdx]), 0)
+[uint64]$cMaskU64 = ConvertTo-UltixCoreMaskUInt64 -Mask $physCoreMasks[$cIdx]
 $targetCoreChoices.Add([PSCustomObject]@{
 Label     = "Offload -> C$cIdx (0x$($cMaskU64.ToString('X')))"
 Mode      = "Pin"
@@ -17081,36 +17838,38 @@ Mask      = $cMaskU64
 }
 $targetCoreChoices.Add([PSCustomObject]@{ Label = "Default (Core 0 / Auto)"; Mode = "Default"; CoreIndex = 0; Mask = [uint64]0 })
 $comboTargetCore = New-Object System.Windows.Forms.ComboBox
-$comboTargetCore.Location = New-Object System.Drawing.Point(277, 166)
+$comboTargetCore.Location = New-Object System.Drawing.Point(280, 168)
 $comboTargetCore.Size = New-Object System.Drawing.Size(178, 25)
 $comboTargetCore.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
 $comboTargetCore.ForeColor = [System.Drawing.Color]::White
 $comboTargetCore.DropDownStyle = "DropDownList"
-$comboTargetCore.Font = $fntUiReg95
+$comboTargetCore.Font = Get-UltixFont -Role "ModalInput"
 foreach ($choice in $targetCoreChoices) {
 [void]$comboTargetCore.Items.Add($choice.Label)
 }
 $comboTargetCore.SelectedIndex = 0
 $chkShowKernel = New-Object System.Windows.Forms.CheckBox
 $chkShowKernel.Text = "Show OS Kernel .sys"
-$chkShowKernel.Location = New-Object System.Drawing.Point(464, 168)
-$chkShowKernel.Size = New-Object System.Drawing.Size(148, 24)
-$chkShowKernel.Font = $fntUiReg95
+$chkShowKernel.UseMnemonic = $false
+$chkShowKernel.Location = New-Object System.Drawing.Point(464, 170)
+$chkShowKernel.Size = New-Object System.Drawing.Size(152, 24)
+$chkShowKernel.Font = Get-UltixFont -Role "ModalInput"
 $chkShowKernel.ForeColor = [System.Drawing.Color]::Cyan
 $chkShowKernel.Checked = $true
 $lblSort = New-Object System.Windows.Forms.Label
 $lblSort.Text = "Sort By:"
-$lblSort.Location = New-Object System.Drawing.Point(618, 169)
+$lblSort.UseMnemonic = $false
+$lblSort.Location = New-Object System.Drawing.Point(620, 171)
 $lblSort.Size = New-Object System.Drawing.Size(54, 22)
-$lblSort.Font = $fntUiBold95
+$lblSort.Font = Get-UltixFont -Role "ModalLabel"
 $lblSort.ForeColor = [System.Drawing.Color]::LightSkyBlue
 $comboSort = New-Object System.Windows.Forms.ComboBox
-$comboSort.Location = New-Object System.Drawing.Point(674, 166)
-$comboSort.Size = New-Object System.Drawing.Size(236, 25)
+$comboSort.Location = New-Object System.Drawing.Point(676, 168)
+$comboSort.Size = New-Object System.Drawing.Size(238, 25)
 $comboSort.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 45)
 $comboSort.ForeColor = [System.Drawing.Color]::White
 $comboSort.DropDownStyle = "DropDownList"
-$comboSort.Font = $fntUiReg95
+$comboSort.Font = Get-UltixFont -Role "ModalInput"
 [void]$comboSort.Items.AddRange(@(
 "Default (Offload Advice $([char]0x2605))",
 "Avg Driver Load ($([char]0x00B5)s/s) [Reliable]",
@@ -17120,17 +17879,17 @@ $comboSort.Font = $fntUiReg95
 "Driver Name (.sys)"
 ))
 $comboSort.SelectedIndex = 0
-$btnResetStats = New-UltixButton -Parent $modal -Text "Reset Stats" -X 925 -Y 164 -Width 120 -Height 29 -RGB @(65, 70, 78)
+$btnResetStats = New-UltixButton -Parent $modal -Text "Reset Stats" -X 925 -Y 166 -Width 120 -Height 29 -RGB @(65, 70, 78)
 $btnResetStats.Anchor = 'Top, Right'
-$btnSelRec = New-UltixButton -Parent $modal -Text "Select $([char]0x2605) GPU/NIC" -X 1055 -Y 164 -Width 195 -Height 29 -RGB @(50, 85, 120)
+$btnSelRec = New-UltixButton -Parent $modal -Text "Select $([char]0x2605) GPU/NIC" -X 1055 -Y 166 -Width 195 -Height 29 -RGB @(50, 85, 120)
 $btnSelRec.Anchor = 'Top, Right'
 $listView = New-Object System.Windows.Forms.ListView
-$listView.Location = New-Object System.Drawing.Point(15, 200)
-$listView.Size = New-Object System.Drawing.Size(1235, 452)
+$listView.Location = New-Object System.Drawing.Point(15, 202)
+$listView.Size = New-Object System.Drawing.Size(1235, 396)
 $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
 $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 230, 236, 242)
 $listView.BorderStyle = "FixedSingle"
-$listView.Font = $fntMonoReg90
+$listView.Font = Get-UltixFont -Role "ModalMono"
 $listView.View = [System.Windows.Forms.View]::Details
 $listView.CheckBoxes = $true
 $listView.FullRowSelect = $true
@@ -17139,15 +17898,17 @@ $listView.Anchor = 'Top, Bottom, Left, Right'
 Enable-UltixDoubleBuffer -Control $listView
 $lblDeviceDetails = New-Object System.Windows.Forms.Label
 $lblDeviceDetails.UseMnemonic = $false
-$lblDeviceDetails.Location = New-Object System.Drawing.Point(15, 658)
-$lblDeviceDetails.Size = New-Object System.Drawing.Size(1235, 42)
+$lblDeviceDetails.Location = New-Object System.Drawing.Point(15, 604)
+$lblDeviceDetails.Size = New-Object System.Drawing.Size(1235, 44)
 $lblDeviceDetails.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 26)
 $lblDeviceDetails.ForeColor = [System.Drawing.Color]::FromArgb(255, 185, 215, 238)
-$lblDeviceDetails.Font = $fntMonoBold90
+$lblDeviceDetails.Font = Get-UltixFont -Role "ModalMonoBold"
 $lblDeviceDetails.BorderStyle = "FixedSingle"
 $lblDeviceDetails.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 2)
 $lblDeviceDetails.Anchor = 'Bottom, Left, Right'
 $lblDeviceDetails.Text = "SELECTED : Click any PCI device or USB xHCI controller above to inspect connected hardware.`r`nATTACHED : Shows active USB endpoints (Mouse/DAC/KBD/Storage), attached NVMe/SATA drives, and PCI ID."
+$scanState = @{ IsBusy = $false }
+$msiActionControls = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
 $endpointDetailCache = @{}
 $listView.Add_SelectedIndexChanged({
 if ($listView.SelectedItems.Count -eq 0) { return }
@@ -17244,10 +18005,10 @@ if ($it.BackColor -ne $newBg) { $it.BackColor = $newBg }
 $listView.Add_ItemCheck({
 param($src, $e)
 $lvItem = $src.Items[$e.Index]
-if ($null -ne $lvItem -and $null -ne $lvItem.Tag -and $lvItem.Tag.IsKernelOnly -eq $true) {
+if ($scanState.IsBusy -or $null -eq $lvItem -or $null -eq $lvItem.Tag -or $lvItem.Tag.IsKernelOnly -eq $true) {
 $e.NewValue = [System.Windows.Forms.CheckState]::Unchecked
 }
-})
+}.GetNewClosure())
 $sortSyncGuard = @{ SuppressCombo = $false }
 $sortByLive1sLoad = ({
 $listView.ListViewItemSorter = $null
@@ -17295,16 +18056,18 @@ $listView.ListViewItemSorter = $sorter
 $listView.EndUpdate()
 }.GetNewClosure())
 $comboSort.Add_SelectedIndexChanged({
-if ($sortSyncGuard.SuppressCombo) { return }
+if ($sortSyncGuard.SuppressCombo -or $scanState.IsBusy) { return }
 if ($comboSort.SelectedIndex -ge 0) {
 & $applySortMode
 }
 }.GetNewClosure())
 $chkShowKernel.Add_CheckedChanged({
+if ($scanState.IsBusy) { return }
 if (-not $chkShowKernel.Checked) {
 $listView.BeginUpdate()
 for ($i = $listView.Items.Count - 1; $i -ge 0; $i--) {
-if ($listView.Items[$i].Tag.IsKernelOnly -eq $true) {
+$rowTag = $listView.Items[$i].Tag
+if ($null -ne $rowTag -and $rowTag.IsKernelOnly -eq $true) {
 $listView.Items.RemoveAt($i)
 }
 }
@@ -17316,6 +18079,7 @@ $listView.EndUpdate()
 }.GetNewClosure())
 $listView.Add_ColumnClick({
 param($src, $e)
+if ($scanState.IsBusy) { return }
 $listView.BeginUpdate()
 if ($e.Column -eq $sorter.ColumnToSort) {
 if ($sorter.OrderOfSort -eq [System.Windows.Forms.SortOrder]::Descending) {
@@ -17339,8 +18103,14 @@ $comboSort.SelectedIndex = -1
 $sortSyncGuard.SuppressCombo = $false
 }.GetNewClosure())
 $etwStarted = $false
-try { $etwStarted = [WinUltix.DpcDriverProfiler]::Start() } catch { $etwStarted = $false }
+try {
+$etwStarted = [WinUltix.DpcDriverProfiler]::Start()
+} catch {
+$etwStarted = $false
+Write-GUI " -> [!] Kernel ETW DPC profiler could not start (session busy or restricted): $($_.Exception.Message)"
+}
 $btnResetStats.Add_Click({
+if ($scanState.IsBusy) { return }
 if ($etwStarted) {
 [WinUltix.DpcDriverProfiler]::ResetStats()
 $listView.BeginUpdate()
@@ -17392,8 +18162,22 @@ $kernelRoleCatalog = @{
 "kbdclass"  = @{ Name = "[OS] Keyboard Class Driver";          Role = "USB";     Advice = "Follows USB XHCI / HID Core" }
 }
 $refreshData = ({
+$uiModal      = $modal
+$uiListView   = $listView
+$uiDetails    = $lblDeviceDetails
+$uiScanState  = $scanState
+$uiPciKeys    = $pciServiceKeys
+$uiEpCache    = $endpointDetailCache
+$uiRoleMasks  = $roleMaskMap
+$uiEtwStarted = $etwStarted
+$uiStyleRow   = $styleMsiRow
+$uiSorter     = $sorter
+$uiApplySort  = $applySortMode
+$uiBgSpike    = $bgSpike
+$uiFgSpike    = $fgSpike
+if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
 $previouslyChecked = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($chkIt in $listView.CheckedItems) {
+foreach ($chkIt in $uiListView.CheckedItems) {
 if ($null -ne $chkIt.Tag -and $null -ne $chkIt.Tag.ActionData -and $chkIt.Tag.ActionData.DevicePath) {
 [void]$previouslyChecked.Add([string]$chkIt.Tag.ActionData.DevicePath)
 }
@@ -17403,43 +18187,98 @@ $sortSyncGuard.SuppressCombo = $true
 $comboSort.SelectedIndex = 0
 $sortSyncGuard.SuppressCombo = $false
 }
-$listView.BeginUpdate()
-$listView.ListViewItemSorter = $null
-$listView.Items.Clear()
+$scanState.IsBusy = $true
+$uiListView.BeginUpdate()
+$uiListView.ListViewItemSorter = $null
+$uiListView.Items.Clear()
 $pciServiceKeys.Clear()
 $endpointDetailCache.Clear()
-$auditData = Get-HardwareState_IRQ
+$loadItem = New-Object System.Windows.Forms.ListViewItem("...")
+[void]$loadItem.SubItems.Add("Scanning PCI bus, MSI capabilities & IRQ affinity policies in background...")
+[void]$loadItem.SubItems.Add("---")
+[void]$loadItem.SubItems.Add("---")
+[void]$loadItem.SubItems.Add("---")
+[void]$loadItem.SubItems.Add("---")
+[void]$loadItem.SubItems.Add("---")
+[void]$loadItem.SubItems.Add("Background Runspace")
+$loadItem.BackColor = $bgEven
+$loadItem.ForeColor = [System.Drawing.Color]::LightSkyBlue
+[void]$uiListView.Items.Add($loadItem)
+$uiListView.EndUpdate()
+if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+$uiDetails.ForeColor = [System.Drawing.Color]::LightSkyBlue
+$uiDetails.Text = "SCANNING : Enumerating active PCI devices, MSI vectors, and IRQ affinity policies in background...`r`nATTACHED : Live 1Hz CPU/ETW telemetry remains active while PCI inventory loads."
+}
+Update-Progress 10
+$sbIrq = (Get-Command -Name Get-HardwareState_IRQ).ScriptBlock
+$ctrlArr = [System.Windows.Forms.Control[]]$msiActionControls.ToArray()
+$onIrqError = ({
+param([string]$ErrMsg)
+Update-Progress 0
+$uiScanState.IsBusy = $false
+Write-GUI " -> [ERROR] PCI MSI/IRQ scan failed: $ErrMsg"
+if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+$uiListView.BeginUpdate()
+$uiListView.Items.Clear()
+$errItem = New-Object System.Windows.Forms.ListViewItem("ERR")
+[void]$errItem.SubItems.Add("PCI MSI/IRQ hardware scan failed: $ErrMsg")
+[void]$errItem.SubItems.Add("---")
+[void]$errItem.SubItems.Add("---")
+[void]$errItem.SubItems.Add("---")
+[void]$errItem.SubItems.Add("---")
+[void]$errItem.SubItems.Add("---")
+[void]$errItem.SubItems.Add("Error")
+$errItem.BackColor = $uiBgSpike
+$errItem.ForeColor = $uiFgSpike
+[void]$uiListView.Items.Add($errItem)
+$uiListView.EndUpdate()
+if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+$uiDetails.ForeColor = $uiFgSpike
+$uiDetails.Text = "ERROR    : PCI MSI/IRQ scan failed: $ErrMsg`r`nATTACHED : Check Main Log / Expert Console for diagnostic details."
+}
+}.GetNewClosure())
+$onIrqComplete = ({
+param($output)
+Update-Progress 0
+$uiScanState.IsBusy = $false
+if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+[array]$auditData = @($output | Where-Object { $null -ne $_ })
+$uiListView.BeginUpdate()
+$uiListView.ListViewItemSorter = $null
+$uiListView.Items.Clear()
+$uiPciKeys.Clear()
+$uiEpCache.Clear()
 foreach ($rName in @("GPU", "NIC", "USB", "Storage", "Audio")) {
 $rItems = @($auditData | Where-Object { $_.DeviceRole -eq $rName })
 if ($rItems.Count -eq 0) {
-$roleMaskMap[$rName] = if ($rName -eq "Storage") { "-> Spread" } else { "-> Default" }
+$uiRoleMasks[$rName] = if ($rName -eq "Storage") { "-> Spread" } else { "-> Default" }
 continue
 }
 $uMasks = @($rItems | Select-Object -ExpandProperty AffinityLabel -Unique)
 if ($uMasks.Count -eq 1) {
-$roleMaskMap[$rName] = "-> $($uMasks[0])"
+$uiRoleMasks[$rName] = "-> $($uMasks[0])"
 } else {
 $customMasks = @($uMasks | Where-Object { $_ -ne "Default" -and $_ -ne "Spread" })
 if ($customMasks.Count -gt 0) {
-$roleMaskMap[$rName] = "-> $($customMasks[0])*"
+$uiRoleMasks[$rName] = "-> $($customMasks[0])*"
 } elseif ($uMasks -contains "Spread") {
-$roleMaskMap[$rName] = "-> Spread"
+$uiRoleMasks[$rName] = "-> Spread"
 } else {
-$roleMaskMap[$rName] = "-> Default"
+$uiRoleMasks[$rName] = "-> Default"
 }
 }
 }
 $rIdx = 0
 foreach ($item in $auditData) {
 if (-not [string]::IsNullOrWhiteSpace($item.ServiceName)) {
-[void]$pciServiceKeys.Add($item.ServiceName.ToLowerInvariant())
+[void]$uiPciKeys.Add($item.ServiceName.ToLowerInvariant())
 }
 $item | Add-Member -NotePropertyName IsKernelOnly -NotePropertyValue $false -Force
 $lvItem = New-Object System.Windows.Forms.ListViewItem($item.MsiStatus)
 [void]$lvItem.SubItems.Add($item.RawDeviceName)
 [void]$lvItem.SubItems.Add($item.DriverTag)
-$initAvg  = if ($etwStarted) { "   0.0 $([char]0x00B5)s/s" } else { "N/A (ETW Busy)" }
-$initPeak = if ($etwStarted) { "Max:    0 $([char]0x00B5)s (1s: 0.0)" } else { "N/A" }
+$initAvg  = if ($uiEtwStarted) { "   0.0 $([char]0x00B5)s/s" } else { "N/A (ETW Busy)" }
+$initPeak = if ($uiEtwStarted) { "Max:    0 $([char]0x00B5)s (1s: 0.0)" } else { "N/A" }
 [void]$lvItem.SubItems.Add($initAvg)
 [void]$lvItem.SubItems.Add($initPeak)
 [void]$lvItem.SubItems.Add($item.PrioLabel)
@@ -17447,15 +18286,20 @@ $initPeak = if ($etwStarted) { "Max:    0 $([char]0x00B5)s (1s: 0.0)" } else { "
 [void]$lvItem.SubItems.Add($item.AdviceText)
 $lvItem.Tag = $item
 $lvItem.Checked = $previouslyChecked.Contains([string]$item.ActionData.DevicePath)
-& $styleMsiRow $lvItem $rIdx $null
-[void]$listView.Items.Add($lvItem)
+& $uiStyleRow $lvItem $rIdx $null
+[void]$uiListView.Items.Add($lvItem)
 $rIdx++
 }
-$listView.ListViewItemSorter = $sorter
-$listView.EndUpdate()
-& $applySortMode
+$uiListView.ListViewItemSorter = $uiSorter
+$uiListView.EndUpdate()
+& $uiApplySort
+if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+$uiDetails.ForeColor = [System.Drawing.Color]::FromArgb(255, 185, 215, 238)
+$uiDetails.Text = "SELECTED : Click any PCI device or USB xHCI controller above to inspect connected hardware.`r`nATTACHED : Shows active USB endpoints (Mouse/DAC/KBD/Storage), attached NVMe/SATA drives, and PCI ID."
+}
 }.GetNewClosure())
-&$refreshData
+Invoke-AsyncTask -ScriptBlock $sbIrq -ControlsToDisable $ctrlArr -OnComplete $onIrqComplete -OnError $onIrqError
+}.GetNewClosure())
 $dpcState = @{ PrevCounts = $null; IsRunning = $true; LastSnap = $null }
 Update-UltixDpcMonitorUI -TargetLabel $lblDpcMonitor -State $dpcState
 if ($etwStarted) {
@@ -17477,6 +18321,7 @@ PciKeys        = $pciServiceKeys
 KernelCatalog  = $kernelRoleCatalog
 RoleMasks      = $roleMaskMap
 State          = $dpcState
+ScanState      = $scanState
 EtwEnabled     = $etwStarted
 StyleRow       = $styleMsiRow
 }
@@ -17515,7 +18360,7 @@ $ctx.Label.Text += "`r`n$hdrTag | Idle (<0.1 $([char]0x00B5)s/s kernel driver IS
 $lv = $ctx.ListView
 $st = $ctx.Sorter
 $cbSort = $ctx.ComboSort
-if ($null -ne $lv -and -not $lv.IsDisposed) {
+if (-not $ctx.ScanState.IsBusy -and $null -ne $lv -and -not $lv.IsDisposed) {
 $existingKernelRows = @{}
 $addedKernelRow     = $false
 for ($r = 0; $r -lt $lv.Items.Count; $r++) {
@@ -17623,7 +18468,6 @@ $lv.EndUpdate()
 }
 }
 })
-$dpcTimer.Start()
 $btnSelRec.Tag = @{
 ListView        = $listView
 ComboTargetCore = $comboTargetCore
@@ -17665,99 +18509,130 @@ $relPciPath = $FullMsiPath -replace '^(?i).*?\\Enum\\', '' -replace '(?i)\\Devic
 $b64Safe = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($relPciPath)).Replace('/', '_')
 if ($b64Safe.Length -gt 240) {
 $md5 = [System.Security.Cryptography.MD5]::Create()
+try {
 $hash = [System.BitConverter]::ToString($md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($FullMsiPath))).Replace('-', '')
+} finally {
 $md5.Dispose()
+}
 return "PCI_$hash"
 }
 return $b64Safe
 }.GetNewClosure())
-$btnForceMSI = New-UltixButton -Parent $modal -Text "Apply MSI & Policy" -X 15 -Y 706 -Width 185 -Height 40 -RGB @(150, 60, 60)
+$btnForceMSI = New-UltixButton -Parent $modal -Text "Apply MSI & Policy" -X 15 -Y 654 -Width 185 -Height 40 -RGB @(150, 60, 60)
 $btnForceMSI.Anchor = 'Bottom, Left'
 $btnForceMSI.Add_Click({
-if ($listView.CheckedItems.Count -eq 0) {
-[System.Windows.Forms.MessageBox]::Show("No PCI devices selected. Check the devices you want to configure (or click 'Select $([char]0x2605) GPU/NIC').", "WinUltix - MSI & IRQ Enforcer") | Out-Null
-return
-}
-$changed = 0
-$bRoot = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
-$prioSelection = [string]$comboPrio.SelectedItem
-$affIdx = $comboTargetCore.SelectedIndex
-$affChoice = if ($affIdx -ge 0 -and $affIdx -lt $targetCoreChoices.Count) { $targetCoreChoices[$affIdx] } else { $targetCoreChoices[0] }
-[byte[]]$offloadBytes = if ($affChoice.Mode -eq "Pin" -and $affChoice.Mask -gt 0) { &$getCoreMaskBytes $affChoice.Mask } else { $null }
+if ($scanState.IsBusy) { return }
+$selectedTargets = [System.Collections.Generic.List[PSCustomObject]]::new()
 foreach ($lvItem in $listView.CheckedItems) {
 $dev = $lvItem.Tag
 if ($null -eq $dev -or $dev.IsKernelOnly -eq $true) { continue }
-$irqRoot = $dev.ActionData.IrqMgmtPath
-$msiPath = $dev.ActionData.Path
-$affPath = $dev.ActionData.AffinityPath
-$safeKey = &$getSafeBackupKeyName $msiPath
-$devBackupKey = "$bRoot\$safeKey"
+$msiPath = [string]$dev.ActionData.Path
+$selectedTargets.Add([PSCustomObject]@{
+RawDeviceName = [string]$dev.RawDeviceName
+DeviceRole    = [string]$dev.DeviceRole
+DevicePolicy  = $dev.DevicePolicy
+MsiPath       = $msiPath
+AffinityPath  = [string]$dev.ActionData.AffinityPath
+SafeKey       = (& $getSafeBackupKeyName $msiPath)
+})
+}
+if ($selectedTargets.Count -eq 0) {
+[void][System.Windows.Forms.MessageBox]::Show($modal, "No PCI devices selected. Check the devices you want to configure (or click 'Select $([char]0x2605) GPU/NIC').", "WinUltix - MSI & IRQ Enforcer")
+return
+}
+$prioSelection = [string]$comboPrio.SelectedItem
+$affIdx = $comboTargetCore.SelectedIndex
+$affChoice = if ($affIdx -ge 0 -and $affIdx -lt $targetCoreChoices.Count) { $targetCoreChoices[$affIdx] } else { $targetCoreChoices[0] }
+$affMode = [string]$affChoice.Mode
+[byte[]]$offloadBytes = if ($affMode -eq "Pin" -and $affChoice.Mask -gt 0) { &$getCoreMaskBytes $affChoice.Mask } else { $null }
+$uiModal     = $modal
+$uiListView  = $listView
+$uiDetails   = $lblDeviceDetails
+$uiScanState = $scanState
+$uiRefresh   = $refreshData
+$uiFgSpike   = $fgSpike
+$uiScanState.IsBusy = $true
+if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+$uiDetails.ForeColor = [System.Drawing.Color]::LightSkyBlue
+$uiDetails.Text = "APPLYING : Writing MSI & IRQ Affinity policy for $($selectedTargets.Count) PCI device(s) in background...`r`nATTACHED : Backing up original keys to HKLM:\SOFTWARE\WinUltix\MSI_Backup."
+}
+Update-Progress 5
+$ctrlArr = [System.Windows.Forms.Control[]]$msiActionControls.ToArray()
+$applyWorker = {
+param(
+[array]$Targets,
+[string]$PrioSelection,
+[string]$AffMode,
+[AllowNull()][byte[]]$OffloadBytes
+)
+$changed = 0
+$failed  = 0
+$total   = [math]::Max(1, $Targets.Count)
+$idx     = 0
+$bRoot   = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
+foreach ($dev in $Targets) {
+$idx++
+if ($null -ne $UltixSync) {
+$UltixSync.Progress = [int](($idx / $total) * 100)
+}
+$msiPath = $dev.MsiPath
+$affPath = $dev.AffinityPath
+$devBackupKey = "$bRoot\$($dev.SafeKey)"
 $createdNewBackup = $false
-$isStorageSpread = ($dev.DeviceRole -eq "Storage" -or $dev.DevicePolicy -eq 5)
-$applyBlock = {
-Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -Module "Z7_Hardware"
-if ($prioSelection -ne "Keep Current") {
-switch ($prioSelection) {
-"High (3)"            { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 3 -Type DWord -Module "Z7_Hardware" }
-"Normal (2)"          { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 2 -Type DWord -Module "Z7_Hardware" }
-"Low (1)"             { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 1 -Type DWord -Module "Z7_Hardware" }
-"Undefined (Default)" { Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware" }
+$isStorageSpread = ($dev.DeviceRole -eq "Storage")
+try {
+if (-not (Test-Path -LiteralPath $devBackupKey)) {
+$createdNewBackup = $true
+Set-UltixRegValue -Path $devBackupKey -Name "DeviceName" -Value ([string]$dev.RawDeviceName) -Type String -Module "Z7C_BusNet"
+$oldMsi = (Get-ItemProperty -LiteralPath $msiPath -Name "MSISupported" -ErrorAction SilentlyContinue).MSISupported
+if ($null -eq $oldMsi) { $oldMsi = 255 }
+Set-UltixRegValue -Path $devBackupKey -Name "MSISupported" -Value $oldMsi -Type DWord -Module "Z7C_BusNet"
+if (Test-Path -LiteralPath $affPath) {
+Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 1 -Type DWord -Module "Z7C_BusNet"
+$affProps = Get-ItemProperty -LiteralPath $affPath -ErrorAction SilentlyContinue
+$oldPrio  = if ($null -ne $affProps.InterruptPriority) { $affProps.InterruptPriority } else { 255 }
+$oldPol   = if ($null -ne $affProps.DevicePolicy) { $affProps.DevicePolicy } else { 255 }
+Set-UltixRegValue -Path $devBackupKey -Name "InterruptPriority" -Value $oldPrio -Type DWord -Module "Z7C_BusNet"
+Set-UltixRegValue -Path $devBackupKey -Name "DevicePolicy" -Value $oldPol -Type DWord -Module "Z7C_BusNet"
+if ($null -ne $affProps.AssignmentSetOverride) {
+Set-UltixRegValue -Path $devBackupKey -Name "AssignmentSetOverride" -Value ([byte[]]$affProps.AssignmentSetOverride) -Type Binary -Module "Z7C_BusNet"
+}
+} else {
+Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 0 -Type DWord -Module "Z7C_BusNet"
+}
+}
+Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+if ($PrioSelection -ne "Keep Current") {
+switch ($PrioSelection) {
+"High (3)"            { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 3 -Type DWord -EscalateAcl -Module "Z7C_BusNet" }
+"Normal (2)"          { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 2 -Type DWord -EscalateAcl -Module "Z7C_BusNet" }
+"Low (1)"             { Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value 1 -Type DWord -EscalateAcl -Module "Z7C_BusNet" }
+"Undefined (Default)" { Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet" }
 }
 }
 if ($isStorageSpread) {
 if ($dev.DevicePolicy -ne 5) {
-Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
 }
-Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-if ($affChoice.Mode -eq "Pin") {
+Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+if ($AffMode -eq "Pin") {
 Write-GUI "    [*] Enforced/preserved Multi-Queue 'Spread' (DevicePolicy=5) on storage controller: $($dev.RawDeviceName)"
 }
-} elseif ($affChoice.Mode -eq "Pin" -and $null -ne $offloadBytes) {
-Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 4 -Type DWord -Module "Z7_Hardware"
-Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value $offloadBytes -Type Binary -Module "Z7_Hardware"
-} elseif ($affChoice.Mode -eq "Default") {
-Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -Module "Z7_Hardware"
-Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
-}
-}
-try {
-if (-not (Test-Path -LiteralPath $devBackupKey)) {
-$createdNewBackup = $true
-Set-UltixRegValue -Path $devBackupKey -Name "DeviceName" -Value ([string]$dev.RawDeviceName) -Type String -Module "Z7_Hardware"
-$oldMsi = (Get-ItemProperty -LiteralPath $msiPath -Name "MSISupported" -ErrorAction SilentlyContinue).MSISupported
-if ($null -eq $oldMsi) { $oldMsi = 255 }
-Set-UltixRegValue -Path $devBackupKey -Name "MSISupported" -Value $oldMsi -Type DWord -Module "Z7_Hardware"
-if (Test-Path -LiteralPath $affPath) {
-Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 1 -Type DWord -Module "Z7_Hardware"
-$affProps = Get-ItemProperty -LiteralPath $affPath -ErrorAction SilentlyContinue
-$oldPrio  = if ($null -ne $affProps.InterruptPriority) { $affProps.InterruptPriority } else { 255 }
-$oldPol   = if ($null -ne $affProps.DevicePolicy) { $affProps.DevicePolicy } else { 255 }
-Set-UltixRegValue -Path $devBackupKey -Name "InterruptPriority" -Value $oldPrio -Type DWord -Module "Z7_Hardware"
-Set-UltixRegValue -Path $devBackupKey -Name "DevicePolicy" -Value $oldPol -Type DWord -Module "Z7_Hardware"
-if ($null -ne $affProps.AssignmentSetOverride) {
-Set-UltixRegValue -Path $devBackupKey -Name "AssignmentSetOverride" -Value ([byte[]]$affProps.AssignmentSetOverride) -Type Binary -Module "Z7_Hardware"
-}
-} else {
-Set-UltixRegValue -Path $devBackupKey -Name "AffinityKeyExisted" -Value 0 -Type DWord -Module "Z7_Hardware"
-}
-}
-try {
-& $applyBlock
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-[void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$irqRoot'" -Action {
-Grant-UltixRegistryKeyAccess -RegistryPath $irqRoot
-Grant-UltixRegistryKeyAccess -RegistryPath $msiPath
-if (Test-Path -LiteralPath $affPath) { Grant-UltixRegistryKeyAccess -RegistryPath $affPath }
-} -SuccessOutput "Escalated TrustedInstaller ACL on PCI Interrupt Management" -Module "Z7_Hardware")
-& $applyBlock
+} elseif ($AffMode -eq "Pin" -and $null -ne $OffloadBytes) {
+Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 4 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value $OffloadBytes -Type Binary -EscalateAcl -Module "Z7C_BusNet"
+} elseif ($AffMode -eq "Default") {
+Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 }
 Write-GUI " -> Configured IRQ/MSI policy: $($dev.RawDeviceName)"
 $changed++
 } catch {
+$failed++
 $applyErr = $_.Exception.Message
 if ($createdNewBackup -and (Test-Path -LiteralPath $devBackupKey)) {
 try {
-Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7C_BusNet"
 } catch {
 Write-GUI "    [!] Failed to roll back orphaned MSI_Backup entry for $($dev.RawDeviceName): $($_.Exception.Message)"
 }
@@ -17765,118 +18640,208 @@ Write-GUI "    [!] Failed to roll back orphaned MSI_Backup entry for $($dev.RawD
 Write-GUI " -> [!] Failed to modify IRQ/MSI policy for $($dev.RawDeviceName): $applyErr"
 }
 }
-&$refreshData
 if ($changed -gt 0) {
 Set-UltixRebootRequired -Reason "MSI/IRQ"
-[System.Windows.Forms.MessageBox]::Show("Successfully configured MSI & IRQ policy for $changed device(s).`nOriginal states backed up.`nPlease reboot your PC.", "Reboot Required") | Out-Null
+}
+return [PSCustomObject]@{ Changed = $changed; Failed = $failed }
+}
+$onApplyComplete = ({
+param($output)
+Update-Progress 0
+$uiScanState.IsBusy = $false
+$res = @($output | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("Changed").Count -gt 0 }) | Select-Object -Last 1
+$changedCnt = if ($null -ne $res) { [int]$res.Changed } else { 0 }
+$failedCnt  = if ($null -ne $res) { [int]$res.Failed  } else { 0 }
+if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+& $uiRefresh
+if ($changedCnt -gt 0 -and $failedCnt -eq 0) {
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "Successfully configured MSI & IRQ policy for $changedCnt device(s).`r`nOriginal states backed up.`r`nPlease reboot your PC.", "Reboot Required", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+} elseif ($changedCnt -gt 0 -and $failedCnt -gt 0) {
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "Configured MSI & IRQ policy for $changedCnt device(s), with $failedCnt failure(s).`r`nCheck Main Log / Expert Console for details. Please reboot your PC.", "Completed With Warnings", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+} elseif ($failedCnt -gt 0) {
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "Failed to modify MSI & IRQ policy for $failedCnt device(s).`r`nCheck Main Log / Expert Console for details.", "MSI Apply Failed", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
 }
 }.GetNewClosure())
-$btnRevertMSI = New-UltixButton -Parent $modal -Text "Restore Original State" -X 208 -Y 706 -Width 205 -Height 40 -RGB @(100, 100, 100)
+$onApplyError = ({
+param([string]$ErrMsg)
+Update-Progress 0
+$uiScanState.IsBusy = $false
+Write-GUI " -> [ERROR] MSI/IRQ apply worker failed: $ErrMsg"
+if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+$uiDetails.ForeColor = $uiFgSpike
+$uiDetails.Text = "ERROR    : MSI/IRQ apply worker failed: $ErrMsg`r`nATTACHED : Reloading current PCI registry state..."
+}
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "MSI & IRQ apply worker failed.`r`n`r`nError: $ErrMsg", "MSI Apply Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+if (-not $uiModal.IsDisposed) { & $uiRefresh }
+}.GetNewClosure())
+Invoke-AsyncTask -ScriptBlock $applyWorker -Arguments @([object[]]$selectedTargets.ToArray(), $prioSelection, $affMode, $offloadBytes) -ControlsToDisable $ctrlArr -OnComplete $onApplyComplete -OnError $onApplyError
+}.GetNewClosure())
+$btnRevertMSI = New-UltixButton -Parent $modal -Text "Restore Original State" -X 208 -Y 654 -Width 205 -Height 40 -RGB @(100, 100, 100)
 $btnRevertMSI.Anchor = 'Bottom, Left'
 $btnRevertMSI.Add_Click({
-if ($listView.CheckedItems.Count -eq 0) {
-[System.Windows.Forms.MessageBox]::Show("Check the PCI device(s) you want to restore to factory defaults.", "WinUltix - Restore MSI State") | Out-Null
-return
-}
-$bRoot       = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
-$legacyBRoot = "HKCU:\Software\WinUltix\MSI_Backup"
+if ($scanState.IsBusy) { return }
+$selectedTargets = [System.Collections.Generic.List[PSCustomObject]]::new()
 foreach ($lvItem in $listView.CheckedItems) {
 $dev = $lvItem.Tag
 if ($null -eq $dev -or $dev.IsKernelOnly -eq $true) { continue }
-$irqRoot = $dev.ActionData.IrqMgmtPath
-$msiPath = $dev.ActionData.Path
-$affPath = $dev.ActionData.AffinityPath
-$safeKey = &$getSafeBackupKeyName $msiPath
+$msiPath = [string]$dev.ActionData.Path
+$selectedTargets.Add([PSCustomObject]@{
+RawDeviceName = [string]$dev.RawDeviceName
+DeviceRole    = [string]$dev.DeviceRole
+MsiPath       = $msiPath
+AffinityPath  = [string]$dev.ActionData.AffinityPath
+SafeKey       = (& $getSafeBackupKeyName $msiPath)
+})
+}
+if ($selectedTargets.Count -eq 0) {
+[void][System.Windows.Forms.MessageBox]::Show($modal, "Check the PCI device(s) you want to restore to factory defaults.", "WinUltix - Restore MSI State")
+return
+}
+$uiModal     = $modal
+$uiListView  = $listView
+$uiDetails   = $lblDeviceDetails
+$uiScanState = $scanState
+$uiRefresh   = $refreshData
+$uiFgSpike   = $fgSpike
+$uiScanState.IsBusy = $true
+if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+$uiDetails.ForeColor = [System.Drawing.Color]::LightSkyBlue
+$uiDetails.Text = "RESTORING : Reverting MSI & IRQ policy for $($selectedTargets.Count) PCI device(s) in background...`r`nATTACHED  : Reading backups from HKLM:\SOFTWARE\WinUltix\MSI_Backup."
+}
+Update-Progress 5
+$ctrlArr = [System.Windows.Forms.Control[]]$msiActionControls.ToArray()
+$revertWorker = {
+param([array]$Targets)
+$reverted    = 0
+$failed      = 0
+$total       = [math]::Max(1, $Targets.Count)
+$idx         = 0
+$bRoot       = "HKLM:\SOFTWARE\WinUltix\MSI_Backup"
+$legacyBRoot = "HKCU:\Software\WinUltix\MSI_Backup"
+foreach ($dev in $Targets) {
+$idx++
+if ($null -ne $UltixSync) {
+$UltixSync.Progress = [int](($idx / $total) * 100)
+}
+$msiPath = $dev.MsiPath
+$affPath = $dev.AffinityPath
+$safeKey = $dev.SafeKey
 $devBackupKey = if (Test-Path -LiteralPath "$bRoot\$safeKey") { "$bRoot\$safeKey" } elseif (Test-Path -LiteralPath "$legacyBRoot\$safeKey") { "$legacyBRoot\$safeKey" } else { "$bRoot\$safeKey" }
-$revertBlock = {
+try {
 if (Test-Path -LiteralPath $devBackupKey) {
 $bProps = Get-ItemProperty -LiteralPath $devBackupKey -ErrorAction SilentlyContinue
 if ($null -ne $bProps.MSISupported) {
 if ($bProps.MSISupported -eq 255 -or $bProps.MSISupported -eq -1) {
-Remove-UltixRegItem -Path $msiPath -Name "MSISupported" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $msiPath -Name "MSISupported" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 } else {
-Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value $bProps.MSISupported -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value $bProps.MSISupported -Type DWord -EscalateAcl -Module "Z7C_BusNet"
 }
 }
 if ($bProps.AffinityKeyExisted -eq 0) {
-Remove-UltixRegItem -Path $affPath -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $affPath -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 } elseif (Test-Path -LiteralPath $affPath) {
 if ($bProps.InterruptPriority -eq 255 -or $null -eq $bProps.InterruptPriority) {
-Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 } else {
-Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value $bProps.InterruptPriority -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $affPath -Name "InterruptPriority" -Value $bProps.InterruptPriority -Type DWord -EscalateAcl -Module "Z7C_BusNet"
 }
 if ($bProps.DevicePolicy -eq 255 -or $null -eq $bProps.DevicePolicy) {
-Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 } else {
-Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value $bProps.DevicePolicy -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value $bProps.DevicePolicy -Type DWord -EscalateAcl -Module "Z7C_BusNet"
 }
 if ($null -ne $bProps.AssignmentSetOverride) {
-Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value ([byte[]]$bProps.AssignmentSetOverride) -Type Binary -Module "Z7_Hardware"
+Set-UltixRegValue -Path $affPath -Name "AssignmentSetOverride" -Value ([byte[]]$bProps.AssignmentSetOverride) -Type Binary -EscalateAcl -Module "Z7C_BusNet"
 } else {
-Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 }
 }
-Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $devBackupKey -IgnoreMissing -Module "Z7C_BusNet"
 } elseif ($dev.DeviceRole -eq "Storage") {
-Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -Module "Z7_Hardware"
-Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -Module "Z7_Hardware"
-Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware"
-Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
+Set-UltixRegValue -Path $msiPath -Name "MSISupported" -Value 1 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+Set-UltixRegValue -Path $affPath -Name "DevicePolicy" -Value 5 -Type DWord -EscalateAcl -Module "Z7C_BusNet"
+Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 } else {
 if (Test-Path -LiteralPath $affPath) {
-Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -Module "Z7_Hardware"
-Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -Module "Z7_Hardware"
-Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $affPath -Name "InterruptPriority" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+Remove-UltixRegItem -Path $affPath -Name "DevicePolicy" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
+Remove-UltixRegItem -Path $affPath -Name "AssignmentSetOverride" -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 }
-}
-}
-try {
-try {
-& $revertBlock
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-[void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$irqRoot'" -Action {
-Grant-UltixRegistryKeyAccess -RegistryPath $irqRoot
-Grant-UltixRegistryKeyAccess -RegistryPath $msiPath
-if (Test-Path -LiteralPath $affPath) { Grant-UltixRegistryKeyAccess -RegistryPath $affPath }
-} -SuccessOutput "Escalated TrustedInstaller ACL on PCI Interrupt Management" -Module "Z7_Hardware")
-& $revertBlock
 }
 Write-GUI " -> Reverted IRQ/MSI state to factory defaults: $($dev.RawDeviceName)"
-Set-UltixRebootRequired -Reason "MSI/IRQ"
+$reverted++
 } catch {
+$failed++
 Write-GUI " -> [!] Failed to revert IRQ/MSI state for $($dev.RawDeviceName): $($_.Exception.Message)"
 }
 }
-&$refreshData
+if ($reverted -gt 0) {
+Set-UltixRebootRequired -Reason "MSI/IRQ"
+}
+return [PSCustomObject]@{ Reverted = $reverted; Failed = $failed }
+}
+$onRevertComplete = ({
+param($output)
+Update-Progress 0
+$uiScanState.IsBusy = $false
+$res = @($output | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("Reverted").Count -gt 0 }) | Select-Object -Last 1
+$failedCnt = if ($null -ne $res) { [int]$res.Failed } else { 0 }
+if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiListView -or $uiListView.IsDisposed) { return }
+& $uiRefresh
+if ($failedCnt -gt 0) {
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "MSI/IRQ restore completed with $failedCnt failure(s).`r`nCheck Main Log / Expert Console for details.", "Restore Completed With Warnings", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+}
 }.GetNewClosure())
-$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 421 -Y 706 -Width 95 -Height 40 -RGB @(60, 60, 60)
+$onRevertError = ({
+param([string]$ErrMsg)
+Update-Progress 0
+$uiScanState.IsBusy = $false
+Write-GUI " -> [ERROR] MSI/IRQ restore worker failed: $ErrMsg"
+if ($null -eq $uiModal -or $uiModal.IsDisposed) { return }
+if ($null -ne $uiDetails -and -not $uiDetails.IsDisposed) {
+$uiDetails.ForeColor = $uiFgSpike
+$uiDetails.Text = "ERROR    : MSI/IRQ restore worker failed: $ErrMsg`r`nATTACHED : Reloading current PCI registry state..."
+}
+[void][System.Windows.Forms.MessageBox]::Show($uiModal, "MSI & IRQ restore worker failed.`r`n`r`nError: $ErrMsg", "MSI Restore Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error)
+if (-not $uiModal.IsDisposed) { & $uiRefresh }
+}.GetNewClosure())
+Invoke-AsyncTask -ScriptBlock $revertWorker -Arguments @(, [object[]]$selectedTargets.ToArray()) -ControlsToDisable $ctrlArr -OnComplete $onRevertComplete -OnError $onRevertError
+}.GetNewClosure())
+$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 421 -Y 654 -Width 95 -Height 40 -RGB @(60, 60, 60)
 $btnClose.Anchor = 'Bottom, Left'
 $btnClose.DialogResult = "Cancel"
 $modal.CancelButton = $btnClose
 $lblIrqLegend = New-Object System.Windows.Forms.Label
 $lblIrqLegend.UseMnemonic = $false
 $lblIrqLegend.Text = "IRQ MASK : Default = Core 0 | 0x.. (C#) = Hex Mask (e.g. 0xC -> Core 1) | Spread = All Cores`r`nKERNEL   : -> Mask = Inherited from PCI device | -> Mask* = Mixed masks | All / C0 = OS Timer"
-$lblIrqLegend.Location = New-Object System.Drawing.Point(524, 706)
+$lblIrqLegend.Location = New-Object System.Drawing.Point(524, 654)
 $lblIrqLegend.Size = New-Object System.Drawing.Size(726, 40)
 $lblIrqLegend.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 20, 20)
 $lblIrqLegend.ForeColor = [System.Drawing.Color]::FromArgb(255, 210, 220, 232)
-$lblIrqLegend.Font = $fntMonoBold90
+$lblIrqLegend.Font = Get-UltixFont -Role "ModalMono"
 $lblIrqLegend.BorderStyle = "FixedSingle"
 $lblIrqLegend.Padding = New-Object System.Windows.Forms.Padding(8, 4, 4, 2)
 $lblIrqLegend.Anchor = 'Bottom, Left, Right'
+$msiActionControls.AddRange([System.Windows.Forms.Control[]]@($btnForceMSI, $btnRevertMSI, $btnSelRec, $btnResetStats, $comboPrio, $comboTargetCore, $comboSort, $chkShowKernel))
 $modal.Controls.AddRange(@($lblDesc, $lblWarning, $lblDpcMonitor, $lblDpcLegend, $lblPrio, $comboPrio, $lblTargetCore, $comboTargetCore, $chkShowKernel, $lblSort, $comboSort, $listView, $lblDeviceDetails, $lblIrqLegend))
+&$refreshData
+$dpcTimer.Start()
 try {
-[void]$modal.ShowDialog($global:form)
+[void](Show-UltixModalDialog -Form $modal)
 } finally {
 $dpcTimer.Stop()
 $dpcTimer.Tag = $null
 $dpcTimer.Dispose()
-try { [WinUltix.DpcDriverProfiler]::Stop() } catch { }
-$modal.Dispose()
-foreach ($f in $localFonts) {
-if ($null -ne $f) { $f.Dispose() }
+if ($etwStarted) {
+try {
+[WinUltix.DpcDriverProfiler]::Stop()
+} catch {
+Write-GUI " -> [!] Failed to stop Kernel ETW DPC profiler cleanly: $($_.Exception.Message)"
 }
+}
+$modal.Dispose()
 }
 }
 function Get-HardwareState_Network {
@@ -17910,8 +18875,8 @@ $name = $adapter.Name
 $statusSuffix = if ($adapter.Status -ne 'Up') { " (Offline)" } else { "" }
 $adapterDispName = "$name$statusSuffix"
 $tcpPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($adapter.InterfaceGuid)"
-$tcpNoDelay = (Get-ItemProperty -Path $tcpPath -Name "TCPNoDelay" -ErrorAction SilentlyContinue).TCPNoDelay
-$tcpAck = (Get-ItemProperty -Path $tcpPath -Name "TcpAckFrequency" -ErrorAction SilentlyContinue).TcpAckFrequency
+$tcpNoDelay = (Get-ItemProperty -LiteralPath $tcpPath -Name "TCPNoDelay" -ErrorAction SilentlyContinue).TCPNoDelay
+$tcpAck = (Get-ItemProperty -LiteralPath $tcpPath -Name "TcpAckFrequency" -ErrorAction SilentlyContinue).TcpAckFrequency
 $isTcpOpt = ($tcpNoDelay -eq 1 -and $tcpAck -eq 1)
 $results.Add([PSCustomObject]@{
 UIDisplayName = "[$adapterDispName] TCPNoDelay & AckFrequency"
@@ -18073,6 +19038,20 @@ $uiNoteLabel.Text = [string]$uiLocalData[0].Note
 $uiNoteLabel.Text = "Select any network parameter above to inspect its kernel/NDIS effect."
 }
 }
+}.GetNewClosure()) -OnError ({
+param($errMsg)
+Update-Progress 0
+$errText = if ($null -ne $errMsg) { [string]$errMsg } else { "Unknown background scan error." }
+Write-GUI " -> [ERROR] Network adapter audit failed: $errText"
+if ($null -eq $uiModal -or $uiModal.IsDisposed -or $null -eq $uiChkList -or $uiChkList.IsDisposed) { return }
+$uiChkList.BeginUpdate()
+$uiChkList.Items.Clear()
+$uiLocalData.Clear()
+[void]$uiChkList.Items.Add("[ERROR] Audit failed: $errText", $false)
+$uiChkList.EndUpdate()
+if ($null -ne $uiNoteLabel -and -not $uiNoteLabel.IsDisposed) {
+$uiNoteLabel.Text = "[ERROR] Network audit failed: $errText`r`nClick 'Refresh Audit' to retry."
+}
 }.GetNewClosure())
 }
 function Start-NetworkOptimizationAsync {
@@ -18114,32 +19093,32 @@ $name = if ($data.ContainsKey("AdapterName")) { [string]$data.AdapterName } else
 $guid = if ($data.ContainsKey("InterfaceGuid")) { [string]$data.InterfaceGuid } else { "Global" }
 $bKey = "$backupRoot\$guid"
 if ($Operation -eq 'Apply') {
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> Optimizing: $($item.UIDisplayName)") }
+Write-GUI " -> Optimizing: $($item.UIDisplayName)"
 try {
 switch ($data.Type) {
 "GlobalRSS" {
 [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled" -Action {
 Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled -ErrorAction Stop
-} -SuccessOutput "Enabled Global TCP RSS" -Module "Z7_Hardware")
+} -SuccessOutput "Enabled Global TCP RSS" -Module "Z7C_BusNet")
 }
 "GlobalRSC" {
 [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Disabled" -Action {
 Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Disabled -ErrorAction Stop
-} -SuccessOutput "Disabled Global TCP RSC" -Module "Z7_Hardware")
+} -SuccessOutput "Disabled Global TCP RSC" -Module "Z7C_BusNet")
 }
 "TCP" {
 $path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
 $tcpProps = Get-ItemProperty -LiteralPath $path -ErrorAction SilentlyContinue
 if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name "TcpAckFrequency" -ErrorAction SilentlyContinue).TcpAckFrequency) {
 $oldAck = if ($null -ne $tcpProps -and $null -ne $tcpProps.TcpAckFrequency) { [int]$tcpProps.TcpAckFrequency } else { -1 }
-Set-UltixRegValue -Path $bKey -Name "TcpAckFrequency" -Value $oldAck -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $bKey -Name "TcpAckFrequency" -Value $oldAck -Type DWord -Module "Z7C_BusNet"
 }
 if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name "TCPNoDelay" -ErrorAction SilentlyContinue).TCPNoDelay) {
 $oldNod = if ($null -ne $tcpProps -and $null -ne $tcpProps.TCPNoDelay) { [int]$tcpProps.TCPNoDelay } else { -1 }
-Set-UltixRegValue -Path $bKey -Name "TCPNoDelay" -Value $oldNod -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $bKey -Name "TCPNoDelay" -Value $oldNod -Type DWord -Module "Z7C_BusNet"
 }
-Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value 1 -Type DWord -Module "Z7_Hardware"
-Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value 1 -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value 1 -Type DWord -Module "Z7C_BusNet"
+Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value 1 -Type DWord -Module "Z7C_BusNet"
 }
 "Power" {
 $pMode      = if ($data.ContainsKey("PowerMode")) { [string]$data.PowerMode } else { "NDIS" }
@@ -18148,96 +19127,90 @@ $optVal     = if ($pMode -eq "WDF") { 0 } else { 24 }
 if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name $regValName -ErrorAction SilentlyContinue).$regValName) {
 $oldVal = (Get-ItemProperty -LiteralPath $data.RegPath -Name $regValName -ErrorAction SilentlyContinue).$regValName
 if ($null -eq $oldVal) { $oldVal = -1 }
-Set-UltixRegValue -Path $bKey -Name $regValName -Value $oldVal -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $bKey -Name $regValName -Value $oldVal -Type DWord -Module "Z7C_BusNet"
 }
-try {
-Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $optVal -Type DWord -Module "Z7_Hardware"
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-[void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$($data.RegPath)'" -Action {
-Grant-UltixRegistryKeyAccess -RegistryPath $data.RegPath
-} -SuccessOutput "Escalated ACL on NIC Power key" -Module "Z7_Hardware")
-Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $optVal -Type DWord -Module "Z7_Hardware"
-}
+Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $optVal -Type DWord -EscalateAcl -Module "Z7C_BusNet"
 Set-UltixRebootRequired -Reason "NIC Power"
 }
 "NDIS" {
-$targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction SilentlyContinue |
+$targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction Stop |
 Where-Object { $_.RegistryKeyword -eq $data.Key } |
 Select-Object -First 1
-if ($null -ne $targetProp) {
+if ($null -eq $targetProp) {
+throw "NDIS property '$($data.Key)' not found on adapter [$name]."
+}
 $curVal = [string]($targetProp.RegistryValue | Select-Object -First 1)
 if ($null -eq (Get-ItemProperty -LiteralPath $bKey -Name $data.Key -ErrorAction SilentlyContinue).$($data.Key)) {
 if (-not [string]::IsNullOrWhiteSpace($curVal)) {
-Set-UltixRegValue -Path $bKey -Name $data.Key -Value $curVal -Type String -Module "Z7_Hardware"
+Set-UltixRegValue -Path $bKey -Name $data.Key -Value $curVal -Type String -Module "Z7C_BusNet"
 }
 }
 [void](Invoke-UltixStep -Command "Set-NetAdapterAdvancedProperty -Name '$name' -RegistryKeyword '$($data.Key)' -RegistryValue '$($data.Value)' -NoRestart" -Action {
 $targetProp | Set-NetAdapterAdvancedProperty -RegistryValue $data.Value -NoRestart -ErrorAction Stop
-} -SuccessOutput "Enforced $($data.Key)=$($data.Value) on [$name]" -Module "Z7_Hardware")
-}
+} -SuccessOutput "Enforced $($data.Key)=$($data.Value) on [$name]" -Module "Z7C_BusNet")
 }
 "RSS" {
 [void](Invoke-UltixStep -Command "Enable-NetAdapterRss -Name '$name' -NoRestart" -Action {
 Enable-NetAdapterRss -Name $name -NoRestart -ErrorAction Stop
-} -SuccessOutput "Enabled RSS on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Enabled RSS on [$name]" -Module "Z7C_BusNet")
 }
 "RSC" {
 [void](Invoke-UltixStep -Command "Disable-NetAdapterRsc -Name '$name' -IPv4 -NoRestart" -Action {
 Disable-NetAdapterRsc -Name $name -IPv4 -NoRestart -ErrorAction Stop
-} -SuccessOutput "Disabled IPv4 RSC on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Disabled IPv4 RSC on [$name]" -Module "Z7C_BusNet")
 }
 "LSO" {
 [void](Invoke-UltixStep -Command "Disable-NetAdapterLso -Name '$name' -IPv4 -NoRestart" -Action {
 Disable-NetAdapterLso -Name $name -IPv4 -NoRestart -ErrorAction Stop
-} -SuccessOutput "Disabled IPv4 LSO on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Disabled IPv4 LSO on [$name]" -Module "Z7C_BusNet")
 }
 "CSO" {
 [void](Invoke-UltixStep -Command "Enable-NetAdapterChecksumOffload -Name '$name' -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart" -Action {
 Enable-NetAdapterChecksumOffload -Name $name -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart -ErrorAction Stop
-} -SuccessOutput "Enabled IPv4 Checksum Offload on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Enabled IPv4 Checksum Offload on [$name]" -Module "Z7C_BusNet")
 }
 }
 if (-not [string]::IsNullOrWhiteSpace($name)) { [void]$touchedAdapters.Add($name) }
 } catch {
 $failedCount++
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))") }
+Write-GUI "    [ERROR] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))"
 }
 } else {
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue(" -> Reverting to Default: $($item.UIDisplayName)") }
+Write-GUI " -> Reverting to Default: $($item.UIDisplayName)"
 try {
 switch ($data.Type) {
 "GlobalRSS" {
 [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled" -Action {
 Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled -ErrorAction Stop
-} -SuccessOutput "Restored Global TCP RSS" -Module "Z7_Hardware")
+} -SuccessOutput "Restored Global TCP RSS" -Module "Z7C_BusNet")
 }
 "GlobalRSC" {
 [void](Invoke-UltixStep -Command "Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Enabled" -Action {
 Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Enabled -ErrorAction Stop
-} -SuccessOutput "Restored Global TCP RSC" -Module "Z7_Hardware")
+} -SuccessOutput "Restored Global TCP RSC" -Module "Z7C_BusNet")
 }
 "TCP" {
 $path = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
 $bTcp = Get-ItemProperty -LiteralPath $bKey -ErrorAction SilentlyContinue
 if ($null -ne $bTcp -and $null -ne $bTcp.TcpAckFrequency) {
 if ($bTcp.TcpAckFrequency -eq -1 -or $bTcp.TcpAckFrequency -eq 4294967295) {
-Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7C_BusNet"
 } else {
-Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value $bTcp.TcpAckFrequency -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $path -Name "TcpAckFrequency" -Value $bTcp.TcpAckFrequency -Type DWord -Module "Z7C_BusNet"
 }
-Remove-UltixRegItem -Path $bKey -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $bKey -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7C_BusNet"
 } else {
-Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $path -Name "TcpAckFrequency" -IgnoreMissing -Module "Z7C_BusNet"
 }
 if ($null -ne $bTcp -and $null -ne $bTcp.TCPNoDelay) {
 if ($bTcp.TCPNoDelay -eq -1 -or $bTcp.TCPNoDelay -eq 4294967295) {
-Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7C_BusNet"
 } else {
-Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value $bTcp.TCPNoDelay -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $path -Name "TCPNoDelay" -Value $bTcp.TCPNoDelay -Type DWord -Module "Z7C_BusNet"
 }
-Remove-UltixRegItem -Path $bKey -Name "TCPNoDelay" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $bKey -Name "TCPNoDelay" -IgnoreMissing -Module "Z7C_BusNet"
 } else {
-Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $path -Name "TCPNoDelay" -IgnoreMissing -Module "Z7C_BusNet"
 }
 }
 "Power" {
@@ -18245,68 +19218,59 @@ $pMode      = if ($data.ContainsKey("PowerMode")) { [string]$data.PowerMode } el
 $regValName = if ($pMode -eq "WDF") { "IdleInWorkingState" } else { "PnPCapabilities" }
 $defVal     = if ($pMode -eq "WDF") { 1 } else { 0 }
 $oldVal     = (Get-ItemProperty -LiteralPath $bKey -Name $regValName -ErrorAction SilentlyContinue).$regValName
-$revertPowerBlock = {
 if ($null -ne $oldVal) {
 if ($oldVal -eq -1 -or $oldVal -eq 4294967295) {
-Remove-UltixRegItem -Path $data.RegPath -Name $regValName -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $data.RegPath -Name $regValName -IgnoreMissing -EscalateAcl -Module "Z7C_BusNet"
 } else {
-Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $oldVal -Type DWord -Module "Z7_Hardware"
+Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $oldVal -Type DWord -EscalateAcl -Module "Z7C_BusNet"
 }
-Remove-UltixRegItem -Path $bKey -Name $regValName -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $bKey -Name $regValName -IgnoreMissing -Module "Z7C_BusNet"
 } else {
-Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $defVal -Type DWord -Module "Z7_Hardware"
-}
-}
-try {
-& $revertPowerBlock
-} catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-[void](Invoke-UltixStep -Command "Grant-UltixRegistryKeyAccess '$($data.RegPath)'" -Action {
-Grant-UltixRegistryKeyAccess -RegistryPath $data.RegPath
-} -SuccessOutput "Escalated ACL on NIC Power key" -Module "Z7_Hardware")
-& $revertPowerBlock
+Set-UltixRegValue -Path $data.RegPath -Name $regValName -Value $defVal -Type DWord -EscalateAcl -Module "Z7C_BusNet"
 }
 Set-UltixRebootRequired -Reason "NIC Power"
 }
 "NDIS" {
 $savedVal = (Get-ItemProperty -LiteralPath $bKey -Name $data.Key -ErrorAction SilentlyContinue).$($data.Key)
 $targetVal = if (-not [string]::IsNullOrWhiteSpace($savedVal)) { $savedVal } else { $data.DefaultValue }
-$targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction SilentlyContinue |
+$targetProp = Get-NetAdapterAdvancedProperty -Name $name -ErrorAction Stop |
 Where-Object { $_.RegistryKeyword -eq $data.Key } |
 Select-Object -First 1
-if ($null -ne $targetProp) {
+if ($null -eq $targetProp) {
+throw "NDIS property '$($data.Key)' not found on adapter [$name]; backup entry preserved."
+}
 [void](Invoke-UltixStep -Command "Set-NetAdapterAdvancedProperty -Name '$name' -RegistryKeyword '$($data.Key)' -RegistryValue '$targetVal' -NoRestart" -Action {
 $targetProp | Set-NetAdapterAdvancedProperty -RegistryValue $targetVal -NoRestart -ErrorAction Stop
-} -SuccessOutput "Restored $($data.Key)=$targetVal on [$name]" -Module "Z7_Hardware")
-}
+} -SuccessOutput "Restored $($data.Key)=$targetVal on [$name]" -Module "Z7C_BusNet")
 if (Test-Path -LiteralPath $bKey) {
-Remove-UltixRegItem -Path $bKey -Name $data.Key -IgnoreMissing -Module "Z7_Hardware"
+Remove-UltixRegItem -Path $bKey -Name $data.Key -IgnoreMissing -Module "Z7C_BusNet"
 }
 }
 "RSS" {
 [void](Invoke-UltixStep -Command "Enable-NetAdapterRss -Name '$name' -NoRestart" -Action {
 Enable-NetAdapterRss -Name $name -NoRestart -ErrorAction Stop
-} -SuccessOutput "Restored RSS on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Restored RSS on [$name]" -Module "Z7C_BusNet")
 }
 "RSC" {
 [void](Invoke-UltixStep -Command "Enable-NetAdapterRsc -Name '$name' -IPv4 -NoRestart" -Action {
 Enable-NetAdapterRsc -Name $name -IPv4 -NoRestart -ErrorAction Stop
-} -SuccessOutput "Restored IPv4 RSC on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Restored IPv4 RSC on [$name]" -Module "Z7C_BusNet")
 }
 "LSO" {
 [void](Invoke-UltixStep -Command "Enable-NetAdapterLso -Name '$name' -IPv4 -NoRestart" -Action {
 Enable-NetAdapterLso -Name $name -IPv4 -NoRestart -ErrorAction Stop
-} -SuccessOutput "Restored IPv4 LSO on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Restored IPv4 LSO on [$name]" -Module "Z7C_BusNet")
 }
 "CSO" {
 [void](Invoke-UltixStep -Command "Enable-NetAdapterChecksumOffload -Name '$name' -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart" -Action {
 Enable-NetAdapterChecksumOffload -Name $name -IpIPv4 -TcpIPv4 -UdpIPv4 -NoRestart -ErrorAction Stop
-} -SuccessOutput "Restored IPv4 Checksum Offload on [$name]" -Module "Z7_Hardware")
+} -SuccessOutput "Restored IPv4 Checksum Offload on [$name]" -Module "Z7C_BusNet")
 }
 }
 if (-not [string]::IsNullOrWhiteSpace($name)) { [void]$touchedAdapters.Add($name) }
 } catch {
 $failedCount++
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to revert: $($item.UIDisplayName) ($($_.Exception.Message))") }
+Write-GUI "    [ERROR] Failed to revert: $($item.UIDisplayName) ($($_.Exception.Message))"
 }
 }
 }
@@ -18314,17 +19278,15 @@ foreach ($aName in @($touchedAdapters)) {
 try {
 [void](Invoke-UltixStep -Command "Restart-NetAdapter -Name '$aName'" -Action {
 Restart-NetAdapter -Name $aName -ErrorAction Stop
-} -SuccessOutput "Re-initialized adapter [$aName]" -Module "Z7_Hardware")
+} -SuccessOutput "Re-initialized adapter [$aName]" -Module "Z7C_BusNet")
 } catch {
 $failedCount++
-if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to restart adapter [$aName]: $($_.Exception.Message)") }
+Write-GUI "    [ERROR] Failed to restart adapter [$aName]: $($_.Exception.Message)"
 }
 }
 if ($touchedAdapters.Count -gt 0) {
-if ($null -ne $UltixSync) {
-$UltixSync.Logs.Enqueue(" -> Waiting for NDIS adapter re-initialization (2s)...")
-$UltixSync.Progress = 95
-}
+Write-GUI " -> Waiting for NDIS adapter re-initialization (2s)..."
+if ($null -ne $UltixSync) { $UltixSync.Progress = 95 }
 Start-Sleep -Seconds 2
 }
 if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
@@ -18340,33 +19302,57 @@ Write-GUI " -> [!] Network adapter $verb completed with $errCnt error(s).`n"
 Write-GUI " -> Network adapter $verb completed.`n"
 }
 Update-NetworkModalList -Modal $uiModal -ChkList $uiChkList -LocalData $uiLocalData -ControlsToDisable $uiButtons -NoteLabel $uiNoteLabel
+}.GetNewClosure()) -OnError ({
+param($errMsg)
+Update-Progress 0
+$errText = if ($null -ne $errMsg) { [string]$errMsg } else { "Unknown background worker error." }
+Write-GUI " -> [ERROR] Network adapter $verb worker failed: $errText`n"
+if ($null -ne $uiNoteLabel -and -not $uiNoteLabel.IsDisposed) {
+$uiNoteLabel.Text = "[ERROR] Network $verb failed: $errText`r`nClick 'Refresh Audit' to reload adapter states."
+}
 }.GetNewClosure())
 }
 function Show-NetworkModal {
 param ([string]$Title, [string]$Description)
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(780, 620); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-$modal.MinimumSize = New-Object System.Drawing.Size(780, 620)
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fntDesc    = New-Object System.Drawing.Font("Segoe UI", 10)
-$fntWarn    = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
-$fntList    = New-Object System.Drawing.Font("Consolas", 10.5)
-$fntNote    = New-Object System.Drawing.Font("Segoe UI", 9.0)
-$localFonts.AddRange([System.Drawing.Font[]]@($fntDesc, $fntWarn, $fntList, $fntNote))
-$lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(730, 34); $lblDesc.Font = $fntDesc; $lblDesc.Anchor = 'Top, Left, Right'
-$lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] Applying or reverting NDIS settings will momentarily re-initialize the network adapter."; $lblWarning.Location = New-Object System.Drawing.Point(15, 52); $lblWarning.Size = New-Object System.Drawing.Size(495, 20); $lblWarning.Font = $fntWarn; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
-$btnSelAllNet  = New-UltixButton -Parent $modal -Text "Select All" -X 515 -Y 47 -Width 110 -Height 28 -RGB @(50, 53, 58)
+$netEngNote = "Original TCP, WDF/NDIS Power, and Advanced Property values are backed up to HKLM:\SOFTWARE\WinUltix\Network_Backup before modification. NetAdapterCx/WDF vs legacy NDIS power keys are auto-detected per physical NIC."
+$modal = New-UltixModalDialog -Title $Title -Width 780 -Height 690 -MinWidth 780 -MinHeight 690 -EngineeringNote $netEngNote -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
+$lblDesc = New-Object System.Windows.Forms.Label
+$lblDesc.Text = $Description
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+$lblDesc.Size = New-Object System.Drawing.Size(730, 38)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Anchor = 'Top, Left, Right'
+$lblWarning = New-Object System.Windows.Forms.Label
+$lblWarning.Text = "[!] Applying or reverting NDIS settings will momentarily re-initialize the network adapter."
+$lblWarning.UseMnemonic = $false
+$lblWarning.Location = New-Object System.Drawing.Point(15, 54)
+$lblWarning.Size = New-Object System.Drawing.Size(495, 20)
+$lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+$lblWarning.ForeColor = [System.Drawing.Color]::Orange
+$lblWarning.Anchor = 'Top, Left, Right'
+$btnSelAllNet  = New-UltixButton -Parent $modal -Text "Select All" -X 515 -Y 49 -Width 110 -Height 28 -RGB @(50, 53, 58)
 $btnSelAllNet.Anchor = 'Top, Right'
-$btnSelNoneNet = New-UltixButton -Parent $modal -Text "Deselect All" -X 635 -Y 47 -Width 110 -Height 28 -RGB @(50, 53, 58)
+$btnSelNoneNet = New-UltixButton -Parent $modal -Text "Deselect All" -X 635 -Y 49 -Width 110 -Height 28 -RGB @(50, 53, 58)
 $btnSelNoneNet.Anchor = 'Top, Right'
-$chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 80); $chkList.Size = New-Object System.Drawing.Size(730, 360); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fntList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
+$chkList = New-Object System.Windows.Forms.CheckedListBox
+$chkList.Location = New-Object System.Drawing.Point(15, 82)
+$chkList.Size = New-Object System.Drawing.Size(730, 358)
+$chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+$chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+$chkList.BorderStyle = "FixedSingle"
+$chkList.Font = Get-UltixFont -Role "GridMono"
+$chkList.CheckOnClick = $false
+$chkList.HorizontalScrollbar = $true
+$chkList.Anchor = 'Top, Bottom, Left, Right'
 $lblItemNote = New-Object System.Windows.Forms.Label
+$lblItemNote.UseMnemonic = $false
 $lblItemNote.Location = New-Object System.Drawing.Point(15, 448)
 $lblItemNote.Size = New-Object System.Drawing.Size(730, 66)
 $lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
 $lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-$lblItemNote.Font = $fntNote
+$lblItemNote.Font = Get-UltixFont -Role "ModalNote"
 $lblItemNote.BorderStyle = "FixedSingle"
 $lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
 $lblItemNote.Text = "Scanning physical adapters & NDIS properties..."
@@ -18397,7 +19383,7 @@ $btnClose   = New-UltixButton -Parent $modal -Text "Close" -X 589 -Y 524 -Width 
 $btnClose.Anchor = 'Bottom, Left'
 $btnClose.DialogResult = "Cancel"
 $modal.CancelButton = $btnClose
-$actionButtons = @($btnEngage, $btnRevert, $btnRefresh)
+$actionButtons = @($btnEngage, $btnRevert, $btnRefresh, $btnSelAllNet, $btnSelNoneNet)
 $btnRefresh.Add_Click({
 Update-NetworkModalList -Modal $modal -ChkList $chkList -LocalData $localData -ControlsToDisable $actionButtons -NoteLabel $lblItemNote
 }.GetNewClosure())
@@ -18422,265 +19408,10 @@ Start-NetworkOptimizationAsync -SelectedItems $queue -Mode "Revert" -Modal $moda
 $modal.Controls.AddRange(@($lblDesc, $lblWarning, $chkList, $lblItemNote))
 Update-NetworkModalList -Modal $modal -ChkList $chkList -LocalData $localData -ControlsToDisable $actionButtons -NoteLabel $lblItemNote
 try {
-[void]$modal.ShowDialog($global:form)
+[void](Show-UltixModalDialog -Form $modal)
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) {
-if ($null -ne $f) { $f.Dispose() }
 }
-}
-}
-function Resolve-UltixUsbEndpointInfo {
-param(
-[Parameter(Mandatory=$true)][PSCustomObject]$PhysDevice
-)
-$deviceNodes = @(
-[PSCustomObject]@{
-DevId   = $PhysDevice.DevId
-Name    = $PhysDevice.BaseName
-BusName = $PhysDevice.BusName
-Service = $PhysDevice.BaseService
-Class   = $PhysDevice.BaseClass
-}
-) + @($PhysDevice.Children)
-$bestName = $PhysDevice.BusName
-if ([string]::IsNullOrWhiteSpace($bestName) -or $bestName -match '^(?i)(USB Receiver|USB Composite Device|Generic|USB Input Device|HID[\s-])') {
-foreach ($n in $deviceNodes) {
-if (-not [string]::IsNullOrWhiteSpace($n.BusName) -and $n.BusName -notmatch '^(?i)(USB Receiver|USB Composite Device|Generic|USB Input Device)') {
-$bestName = $n.BusName
-break
-}
-}
-}
-if ([string]::IsNullOrWhiteSpace($bestName) -or $bestName -match '^(?i)(USB Composite Device|Generic|USB Input Device|HID[\s-])') {
-foreach ($n in $deviceNodes) {
-if (-not [string]::IsNullOrWhiteSpace($n.Name) -and $n.Name -notmatch '^(?i)(USB Composite Device|USB Input Device|HID[\s-]|Generic)') {
-$bestName = $n.Name
-break
-}
-}
-}
-if ([string]::IsNullOrWhiteSpace($bestName)) { $bestName = $PhysDevice.BaseName }
-$activeSvc    = if ($PhysDevice.BaseService) { $PhysDevice.BaseService } else { $PhysDevice.BaseClass }
-$isStorage    = $false
-$isCardReader = $false
-$isAudio      = $false
-$isVr         = $false
-$isCam        = $false
-$isBt         = $false
-$isHub        = ($PhysDevice.BaseService -match '^(?i)(USBHUB3|usbhub)$')
-$isOnboardMcu = ($bestName -match '(?i)(AURA\s*LED|Mystic\s*Light|RGB\s*Fusion|Polychrome|ITE\s*Device|Nuvoton)')
-$isWirelessRx = ($bestName -match '(?i)(Receiver|Lightspeed|HyperSpeed|Dongle|2\.4G|Unifying|Bolt)')
-$hasMou       = $false
-$hasKbd       = $false
-$mi00IsKbd    = $false
-$mi00IsMou    = $false
-if ($PhysDevice.BaseClass -eq "Bluetooth" -or $PhysDevice.BaseService -match '^(?i)(BTHUSB|BTHMINI|ibtusb|BtFilter|RtkBtFilter)$' -or $bestName -match '(?i)\b(BT|Bluetooth)\b') {
-$isBt = $true
-$activeSvc = if ($PhysDevice.BaseService) { $PhysDevice.BaseService } else { "BTHUSB" }
-}
-foreach ($n in $deviceNodes) {
-if ($isBt) { break }
-if ($n.Service -match '^(?i)(AmUStor|rtsuer)$' -or ($bestName -match '(?i)\bCard\b' -and $bestName -match '(?i)\bReader\b')) {
-$isCardReader = $true
-if ($n.Service) { $activeSvc = $n.Service }
-}
-elseif ($n.Service -match '^(?i)(USBSTOR|UASPStor)$' -or $n.Class -eq "DiskDrive") {
-$isStorage = $true
-if ($n.Service -match '^(?i)(USBSTOR|UASPStor)$') { $activeSvc = $n.Service }
-}
-elseif ($n.Class -eq "Bluetooth" -or $n.Service -match '^(?i)(BTHUSB|BTHMINI|ibtusb)$') {
-$isBt = $true
-$activeSvc = if ($PhysDevice.BaseService) { $PhysDevice.BaseService } else { "BTHUSB" }
-}
-elseif ($n.Class -eq "Media" -or $n.Service -match '^(?i)(usbaudio|usbaudio2|iFiUsbAudio)' -or $n.Name -match '(?i)(DAC|iFi|Audio|Headset|Sound)') {
-if ($n.Class -ne "AudioEndpoint" -and $n.Class -ne "SoftwareDevice") {
-$isAudio = $true
-if ($n.Service) { $activeSvc = $n.Service }
-}
-}
-elseif ($n.Name -match '(?i)(Valve Index|Steam Frame|VR|HMD|Lighthouse|Bigscreen Beyond)') {
-$isVr = $true
-if ($n.Service) { $activeSvc = $n.Service }
-}
-elseif ($n.Service -eq "usbvideo" -or $n.Class -in @("Camera", "Image")) {
-$isCam = $true
-if ($n.Service) { $activeSvc = $n.Service }
-}
-elseif ($n.Service -match '^(?i)(USBHUB3|usbhub)$') {
-$isHub = $true
-$activeSvc = $n.Service
-}
-elseif ($n.Service -eq "mouhid" -or $n.Class -eq "Mouse") {
-$hasMou = $true
-if ($n.DevId -match '(?i)&MI_00' -or $n.DevId -notmatch '(?i)&MI_0[1-9]') { $mi00IsMou = $true }
-}
-elseif ($n.Service -eq "kbdhid" -or $n.Class -eq "Keyboard") {
-$hasKbd = $true
-if ($n.DevId -match '(?i)&MI_00' -or $n.DevId -notmatch '(?i)&MI_0[1-9]') { $mi00IsKbd = $true }
-}
-}
-$linkSpeed = if ($PhysDevice.PSObject.Properties['LinkSpeed']) { [string]$PhysDevice.LinkSpeed } else { "" }
-$role               = "[USB DEVICE]"
-$shortTag           = "[HID]"
-$winHub             = $false
-$winStorage         = $false
-$winThrottledStor   = $false
-$winVr              = $false
-$winAudio           = $false
-$winCam             = $false
-$winMouse           = $false
-$winMouseHighSpeed  = $false
-$winHeavy           = $false
-if ($isHub) {
-$role = "[USB HUB]"; $shortTag = "[HUB]"; $winHub = $true
-} elseif ($isOnboardMcu) {
-$role = "[ONBOARD MCU]"; $shortTag = "[MCU]"; $activeSvc = "Internal PCB RGB - Idle"
-} elseif ($isBt) {
-$role = "[BLUETOOTH]"; $shortTag = "[BT]"
-} elseif ($isCardReader) {
-$role = "[CARD READER]"; $shortTag = "[CARD]"
-} elseif ($isStorage) {
-$role = "[STORAGE]"; $shortTag = "[STORAGE]"; $winStorage = $true; $winHeavy = $true
-if ($linkSpeed -match '(?i)(High-Speed|Full-Speed|480\s*Mbps|12\s*Mbps|USB\s*2\.0)') {
-$winThrottledStor = $true
-}
-} elseif ($isVr) {
-$role = "[VR / HMD]"; $shortTag = "[VR]"; $winVr = $true
-} elseif ($isAudio) {
-$role = "[AUDIO / DAC]"; $shortTag = "[AUDIO]"; $winAudio = $true; $winHeavy = $true
-} elseif ($isCam) {
-$role = "[VIDEO / CAM]"; $shortTag = "[CAM]"; $winCam = $true; $winHeavy = $true
-} elseif ($hasMou -and $hasKbd) {
-if ($isWirelessRx -or $mi00IsMou -or -not $mi00IsKbd) {
-$role = "[MOUSE / HID]"; $shortTag = "[MOUSE]"; $activeSvc = "mouhid"; $winMouse = $true
-} else {
-$role = "[KEYBOARD]"; $shortTag = "[KBD]"; $activeSvc = "kbdhid"
-}
-} elseif ($hasMou) {
-$role = "[MOUSE / HID]"; $shortTag = "[MOUSE]"; $activeSvc = "mouhid"; $winMouse = $true
-} elseif ($isWirelessRx -and -not $hasKbd) {
-$role = "[MOUSE / HID]"; $shortTag = "[MOUSE]"; $activeSvc = "2.4GHz Wireless Rx"; $winMouse = $true
-} elseif ($hasKbd) {
-$role = "[KEYBOARD]"; $shortTag = "[KBD]"; $activeSvc = "kbdhid"
-} elseif ($PhysDevice.Children | Where-Object { $_.Class -eq "HIDClass" -or $_.Service -eq "HidUsb" }) {
-$role = "[HID / INPUT]"; $shortTag = "[HID]"; $activeSvc = "HidUsb"
-}
-if ($winMouse -and $linkSpeed -match '(?i)(480\s*Mbps|High-Speed|SuperSpeed|Gbps)') {
-$winMouseHighSpeed = $true
-}
-return [PSCustomObject]@{
-BestName           = $bestName
-Role               = $role
-ShortTag           = $shortTag
-ActiveService      = $activeSvc
-IsHub              = $winHub
-IsStorage          = $winStorage
-IsThrottledStorage = $winThrottledStor
-IsVr               = $winVr
-IsAudio            = $winAudio
-IsCam              = $winCam
-IsMouse            = $winMouse
-MouseIsHighSpeed   = $winMouseHighSpeed
-IsHeavy            = $winHeavy
-}
-}
-$script:UltixCoreMasks   = $null
-$script:UltixCpuTopology = $null
-function Get-UltixPhysicalCoreMasks {
-if ($null -eq $script:UltixCoreMasks) {
-$cores = @([WinUltix.CpuTopology]::GetProcessorCores())
-if ($cores.Count -gt 0) {
-$script:UltixCoreMasks = @($cores | ForEach-Object { [int64]$_.Mask })
-} else {
-$lpCount = [Environment]::ProcessorCount
-$fallback = [System.Collections.Generic.List[int64]]::new()
-for ($i = 0; $i -lt $lpCount; $i += 2) {
-$m = ([int64]1 -shl $i)
-if (($i + 1) -lt $lpCount) { $m = $m -bor ([int64]1 -shl ($i + 1)) }
-$fallback.Add($m)
-}
-$script:UltixCoreMasks = @($fallback)
-}
-}
-return $script:UltixCoreMasks
-}
-function Get-CPUTopologyProfile {
-if ($null -ne $script:UltixCpuTopology) {
-return $script:UltixCpuTopology
-}
-$nativeCores  = @([WinUltix.CpuTopology]::GetProcessorCores())
-$nativeCaches = @([WinUltix.CpuTopology]::GetL3Caches())
-$logical = [int][Environment]::ProcessorCount
-$cores   = if ($nativeCores.Count -gt 0) { $nativeCores.Count } else { [math]::Max(1, [int]($logical / 2)) }
-$smt     = ($logical -gt $cores)
-$name = (Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\CentralProcessor\0" -Name "ProcessorNameString" -ErrorAction SilentlyContinue).ProcessorNameString
-if ([string]::IsNullOrWhiteSpace($name)) { $name = "Unknown CPU" }
-$profileResult = $null
-if ($nativeCores.Count -ge 6) {
-$effClasses = @($nativeCores | Select-Object -ExpandProperty EfficiencyClass -Unique | Sort-Object)
-if ($effClasses.Count -gt 1) {
-$maxEff = $effClasses[$effClasses.Count - 1]
-[int64]$eCoreMask = 0
-$eCoreCount = 0
-foreach ($c in $nativeCores) {
-if ($c.EfficiencyClass -lt $maxEff) {
-$eCoreMask = $eCoreMask -bor $c.Mask
-$eCoreCount++
-}
-}
-if ($eCoreMask -gt 0) {
-$profileResult = [PSCustomObject]@{
-IsSupported = $true
-Mask        = [System.IntPtr]$eCoreMask
-Label       = "Intel Hybrid ($eCoreCount E-Cores)"
-CoreDesc    = "E-Core Cluster (Mask: 0x$($eCoreMask.ToString('X')))"
-SmtEnabled  = $smt
-}
-}
-}
-}
-if ($null -eq $profileResult -and $name -match "AMD" -and $cores -eq 8) {
-[int64]$c01Mask = if ($nativeCores.Count -ge 2) {
-$nativeCores[0].Mask -bor $nativeCores[1].Mask
-} elseif ($smt) { 15 } else { 3 }
-$desc = if ($smt) { "Cores 0-1 (Threads 0-3)" } else { "Cores 0-1 (No SMT)" }
-$profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$c01Mask; Label = "AMD 8C Single-CCD"; CoreDesc = $desc; SmtEnabled = $smt }
-}
-if ($null -eq $profileResult -and $name -match "AMD" -and $cores -gt 8 -and $logical -ge 12) {
-if ($nativeCaches.Count -ge 2) {
-$sortedL3 = @($nativeCaches | Sort-Object SizeBytes)
-$smallestL3 = $sortedL3[0]
-$largestL3  = $sortedL3[$sortedL3.Count - 1]
-$isAsymmetricX3D = ($largestL3.SizeBytes -gt $smallestL3.SizeBytes)
-$targetDomain = if ($isAsymmetricX3D) { $smallestL3 } else { $nativeCaches[$nativeCaches.Count - 1] }
-$tailMask = [WinUltix.CpuTopology]::GetTailThreadsMask($targetDomain.Mask, 4)
-if ($tailMask -eq 0) { $tailMask = $targetDomain.Mask }
-$l3MB = [math]::Round($targetDomain.SizeBytes / 1MB, 0)
-$labelStr = if ($isAsymmetricX3D) { "AMD Dual-CCD X3D" } else { "AMD Dual-CCD" }
-$profileResult = [PSCustomObject]@{
-IsSupported = $true
-Mask        = [System.IntPtr]$tailMask
-Label       = $labelStr
-CoreDesc    = "Secondary CCD (${l3MB}MB L3 Tail, Mask: 0x$($tailMask.ToString('X')))"
-SmtEnabled  = $smt
-}
-} else {
-$shift = [math]::Max(0, ($logical - 4))
-$maskVal = [int64]15 -shl $shift
-$profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$maskVal; Label = "AMD Dual-CCD"; CoreDesc = "CCD1 Tail (Threads $shift-$($logical - 1))"; SmtEnabled = $smt }
-}
-}
-if ($null -eq $profileResult -and $cores -ge 6 -and $logical -ge 8) {
-$shift = [math]::Max(0, ($logical - 4))
-$maskVal = [int64]15 -shl $shift
-$profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$maskVal; Label = "Multi-Core CPU"; CoreDesc = "Tail Threads ($shift-$($logical - 1))"; SmtEnabled = $smt }
-}
-if ($null -eq $profileResult) {
-$profileResult = [PSCustomObject]@{ IsSupported = $false; Mask = [System.IntPtr]15; Label = "Standard (<6C - Lasso Off)"; CoreDesc = "N/A"; SmtEnabled = $smt }
-}
-$script:UltixCpuTopology = $profileResult
-return $script:UltixCpuTopology
 }
 function Get-HardwareState_Affinity {
 $whitelist = @(
@@ -18716,12 +19447,15 @@ $liveProcsGrouped = @{}
 $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
 try {
 foreach ($p in $allProcs) {
-$pName = "$($p.ProcessName).exe"
+if ($null -eq $p) { continue }
+$rawName = $null
+try { $rawName = $p.ProcessName } catch { continue }
+if ([string]::IsNullOrWhiteSpace($rawName)) { continue }
+$pName = "$rawName.exe"
 if (-not $liveProcsGrouped.ContainsKey($pName)) {
-$liveProcsGrouped[$pName] = $p
-} else {
-$p.Dispose()
+$liveProcsGrouped[$pName] = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
 }
+[void]$liveProcsGrouped[$pName].Add($p)
 }
 $configPath = "HKCU:\Software\WinUltix\AffinityLasso"
 $savedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -18746,13 +19480,28 @@ $listSaved    = [System.Collections.Generic.List[PSCustomObject]]::new()
 $listTemplate = [System.Collections.Generic.List[PSCustomObject]]::new()
 foreach ($app in $combinedMap.Values) {
 $procName   = $app -replace '\.exe$', ''
-$activeProc = $liveProcsGrouped[$app]
+$procGroup  = $liveProcsGrouped[$app]
 $isDetected = $savedSet.Contains($app)
-if ($null -ne $activeProc) {
-$procPath = [WinUltix.NativeMethods]::GetProcessExecutablePath([int]$activeProc.Id)
+if ($null -ne $procGroup -and $procGroup.Count -gt 0) {
+$activeProc = $null
+$procPath   = $null
+foreach ($candProc in $procGroup) {
+$candPath = $null
+try {
+$candPath = [WinUltix.NativeMethods]::GetProcessExecutablePath([int]$candProc.Id)
+} catch {
+$candPath = $null
+}
+if (-not [string]::IsNullOrWhiteSpace($candPath)) {
+$activeProc = $candProc
+$procPath   = $candPath
+break
+}
+}
 if ([string]::IsNullOrWhiteSpace($procPath)) {
 if ($isDetected) {
-$procPath = "[Protected Process]"
+$activeProc = $procGroup[0]
+$procPath   = "[Protected Process]"
 } else {
 continue
 }
@@ -18760,7 +19509,7 @@ continue
 $priority = "---"
 try { $priority = $activeProc.PriorityClass.ToString() } catch { $priority = "Protected" }
 $isLockedNow = $false
-try { $isLockedNow = ($activeProc.ProcessorAffinity.ToInt64() -eq $targetMask.ToInt64()) } catch { }
+try { $isLockedNow = ($activeProc.ProcessorAffinity.ToInt64() -eq $targetMask.ToInt64()) } catch { $isLockedNow = $false }
 $statusTag = if ($isLockedNow) { "[LOCKED]  " } else { "[RUNNING] " }
 $listRunning.Add([PSCustomObject]@{
 UIDisplayName = "$statusTag $app"
@@ -18789,7 +19538,7 @@ ActionData    = @{ ExeName = $app; ProcName = $procName }
 }
 return @(($listRunning | Sort-Object UIDisplayName) + ($listSaved | Sort-Object UIDisplayName) + ($listTemplate | Sort-Object UIDisplayName))
 } finally {
-foreach ($p in $liveProcsGrouped.Values) {
+foreach ($p in $allProcs) {
 if ($null -ne $p) { $p.Dispose() }
 }
 }
@@ -18834,7 +19583,7 @@ Note          = "[LIVE / NO REBOOT] Processor Idle Promote Threshold. Locking to
 $results = [System.Collections.Generic.List[PSCustomObject]]::new()
 foreach ($rule in $rules) {
 $isDetected = $true
-$val = (Get-ItemProperty -Path $rule.Path -Name $rule.Name -ErrorAction SilentlyContinue).$($rule.Name)
+$val = (Get-ItemProperty -LiteralPath $rule.Path -Name $rule.Name -ErrorAction SilentlyContinue).$($rule.Name)
 if ($null -ne $val -and $val -eq $rule.Expected) { $isDetected = $false }
 $results.Add([PSCustomObject]@{
 UIDisplayName = $rule.UIDisplayName
@@ -18846,29 +19595,32 @@ ActionData    = $rule
 return @($results)
 }
 function Get-UltixBcdTimerFlags {
-$present  = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-$bcdLines = @(bcdedit.exe /enum "{current}" /v 2>$null)
-$enumOk   = ($LASTEXITCODE -eq 0 -and $bcdLines.Count -gt 0)
-if (-not $enumOk) {
-return [PSCustomObject]@{ EnumOk = $false; Present = $present }
+$present        = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$bcdLines       = @(bcdedit.exe /enum "{current}" /v 2>$null)
+$enumOk         = ($LASTEXITCODE -eq 0 -and $bcdLines.Count -gt 0)
+$bcdText        = if ($enumOk) { $bcdLines -join "`n" } else { "" }
+$disableDynTick = $false
+$usePlatClock   = $false
+if ($enumOk) {
+$bcdNegPattern = '^(?i)(No|False|0|Nie|Nein|Non|Nee|Nej|Ei|Nao|N\u00e3o|Ne|Off|Hayir|Hay\u0131r|\u041d\u0435\u0442|\u041d\u0456|\u3044\u3044\u3048|\u5426|\uc544\ub2c8\uc624|\uc544\ub2c8\uc694)$'
+if ($bcdText -match '(?im)^\s*disabledynamictick\s+(\S+)') {
+[void]$present.Add("disabledynamictick")
+$disableDynTick = ($matches[1].Trim() -notmatch $bcdNegPattern)
 }
-$bcdText     = $bcdLines -join "`n"
-$bcdElemBase = $null
-if ($bcdText -match '(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})') {
-$candBase = "HKLM:\BCD00000000\Objects\$($matches[1])\Elements"
-if (Test-Path -LiteralPath $candBase) {
-$bcdElemBase = $candBase
+if ($bcdText -match '(?im)^\s*useplatformclock\s+(\S+)') {
+[void]$present.Add("useplatformclock")
+$usePlatClock = ($matches[1].Trim() -notmatch $bcdNegPattern)
+}
+if ($bcdText -match '(?im)^\s*useplatformtick\s+\S') {
+[void]$present.Add("useplatformtick")
 }
 }
-if ($null -ne $bcdElemBase) {
-if (Test-Path -LiteralPath "$bcdElemBase\250000f0") { [void]$present.Add("disabledynamictick") }
-if (Test-Path -LiteralPath "$bcdElemBase\250000c2") { [void]$present.Add("useplatformclock") }
-} else {
-if ($bcdText -match '(?im)^\s*disabledynamictick\s+\S') { [void]$present.Add("disabledynamictick") }
-if ($bcdText -match '(?im)^\s*useplatformclock\s+\S')   { [void]$present.Add("useplatformclock") }
+return [PSCustomObject]@{
+EnumOk             = $enumOk
+Present            = $present
+DisableDynamicTick = $disableDynTick
+UsePlatformClock   = $usePlatClock
 }
-if ($bcdText -match '(?im)^\s*useplatformtick\s+\S') { [void]$present.Add("useplatformtick") }
-return [PSCustomObject]@{ EnumOk = $true; Present = $present }
 }
 function Get-HardwareState_Timer {
 $results = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -18908,28 +19660,9 @@ ActionData    = @{ Type = "PNP"; Instance = $hpetInstance }
 Note          = "[REBOOT REQUIRED] Disables the legacy ACPI HPET device node (ACPI\PNP0103) so the kernel relies purely on the much faster invariant CPU TSC."
 })
 }
-$bcdVerbose = (bcdedit.exe /enum "{current}" /v 2>$null) -join " "
-$dynTickOpt   = $false
-$platClockOpt = $true
-if ($bcdVerbose -match '(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})') {
-$bcdElemBase = "HKLM:\BCD00000000\Objects\$($matches[1])\Elements"
-if (Test-Path -LiteralPath $bcdElemBase) {
-[byte[]]$dynBytes = (Get-ItemProperty -LiteralPath "$bcdElemBase\250000f0" -Name "Element" -ErrorAction SilentlyContinue).Element
-if ($null -ne $dynBytes -and $dynBytes.Length -ge 1) {
-$dynTickOpt = ($dynBytes[0] -eq 1)
-}
-[byte[]]$platBytes = (Get-ItemProperty -LiteralPath "$bcdElemBase\250000c2" -Name "Element" -ErrorAction SilentlyContinue).Element
-if ($null -ne $platBytes -and $platBytes.Length -ge 1 -and $platBytes[0] -eq 1) {
-$platClockOpt = $false
-}
-} else {
-$dynTickOpt   = ($bcdVerbose -match "(?i)disabledynamictick\s+(Yes|True|1)")
-$platClockOpt = (-not ($bcdVerbose -match "(?i)useplatformclock\s+(Yes|True|1)"))
-}
-} else {
-$dynTickOpt   = ($bcdVerbose -match "(?i)disabledynamictick\s+(Yes|True|1)")
-$platClockOpt = (-not ($bcdVerbose -match "(?i)useplatformclock\s+(Yes|True|1)"))
-}
+$bcdState     = Get-UltixBcdTimerFlags
+$dynTickOpt   = ($bcdState.EnumOk -and $bcdState.DisableDynamicTick)
+$platClockOpt = ($bcdState.EnumOk -and -not $bcdState.UsePlatformClock)
 $results.Add([PSCustomObject]@{
 UIDisplayName = "Disable Dynamic Tick (Power Saving)"
 IsOptimized   = $dynTickOpt
@@ -18960,6 +19693,7 @@ $isAspmOpt = ($null -ne $aspm -and $aspm -eq 1)
 $results.Add([PSCustomObject]@{
 UIDisplayName = "PCIe ASPM Global Bus Lock (DisableASPM)"
 IsOptimized   = $isAspmOpt
+State         = if ($isAspmOpt) { "Optimized" } else { "Unoptimized" }
 Note          = "[REBOOT REQUIRED] Disables PCIe Active State Power Management (L0s/L1/L1.2) globally. Eliminates GPU & NVMe link wake-up micro-stutters on desktop PCs."
 ActionData    = @{ Type="Reg"; Path=$pciPath; Name="DisableASPM"; Val=1 }
 })
@@ -18969,16 +19703,30 @@ $isNvmeIdleOpt = ($null -ne $nvmeIdle -and $nvmeIdle -eq 0)
 $results.Add([PSCustomObject]@{
 UIDisplayName = "StorNVMe APST Driver Lock (IdlePowerMode)"
 IsOptimized   = $isNvmeIdleOpt
+State         = if ($isNvmeIdleOpt) { "Optimized" } else { "Unoptimized" }
 Note          = "[REBOOT REQUIRED] Sets StorNVMe IdlePowerMode=0 to block NVMe APST sleep transitions (D3hot), preventing asset-streaming hitches when drives wake up."
 ActionData    = @{ Type="Reg"; Path=$nvmePath; Name="IdlePowerMode"; Val=0 }
 })
 $sysMainStart = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain" -Name "Start" -ErrorAction SilentlyContinue).Start
 $mmAgent = Get-MMAgent -ErrorAction SilentlyContinue
-$isMemOpt = if ($null -ne $mmAgent) { ($mmAgent.MemoryCompression -eq $false) } else { ($sysMainStart -eq 4) }
+if ($null -ne $mmAgent) {
+$isMemOpt = ($mmAgent.MemoryCompression -eq $false)
+$mmState  = if ($isMemOpt) { "Optimized" } else { "Unoptimized" }
+$mmNote   = "[LIVE / NO REBOOT] Disables Windows Memory Compression (MMAgent). Eliminates background compression CPU overhead & DPC spikes on 32GB+ RAM systems."
+} elseif ($sysMainStart -eq 4) {
+$isMemOpt = $false
+$mmState  = "SysMainDisabled"
+$mmNote   = "[SYSMAIN DISABLED] SysMain (Start=4) is disabled, so Get-MMAgent cannot query live MemoryCompression state. Apply/Restore temporarily unlocks SysMain, verifies MMAgent before re-locking, and restores Start=4."
+} else {
+$isMemOpt = $false
+$mmState  = "Unavailable"
+$mmNote   = "[UNAVAILABLE] Get-MMAgent returned no data. Verify that the SysMain service and CIM provider are healthy."
+}
 $results.Add([PSCustomObject]@{
 UIDisplayName = "System Memory Compression (MMAgent)"
 IsOptimized   = $isMemOpt
-Note          = "[LIVE / NO REBOOT] Disables Windows Memory Compression (MMAgent). Eliminates background compression CPU overhead & DPC spikes on 32GB+ RAM systems."
+State         = $mmState
+Note          = $mmNote
 ActionData    = @{ Type="MMAgent" }
 })
 return @($results)
@@ -18996,7 +19744,7 @@ $procName = $item.ActionData.ProcName
 try {
 Set-UltixRegValue -Path $configPath -Name $exeName -Value 1 -Type DWord -Module "Z7_Hardware"
 } catch {
-Write-GUI "    [!] Failed to save Affinity roster entry for ${exeName}: $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to save Affinity roster entry for ${exeName}: $($_.Exception.Message)"
 }
 if ($Execute) {
 $procs = @(Get-Process -Name $procName -ErrorAction SilentlyContinue)
@@ -19023,7 +19771,7 @@ $exited++
 } else {
 $denied++
 $lastErr = $_.Exception.Message
-Write-GUI "    [!] Access denied: PID $($p.Id) ($exeName) - $lastErr"
+Write-GUI "    [ERROR] Access denied: PID $($p.Id) ($exeName) - $lastErr"
 }
 }
 }
@@ -19031,7 +19779,7 @@ if ($locked -eq 0 -and $denied -gt 0) {
 throw "Access denied for all $denied/$($procs.Count) instance(s) of $exeName ($lastErr)"
 }
 if ($denied -gt 0) {
-Write-GUI "    [!] Partial lock for ${exeName}: $locked locked, $denied access denied."
+Write-GUI "    [ERROR] Partial lock for ${exeName}: $locked locked, $denied access denied."
 return "Locked $locked/$($procs.Count) instance(s) of $exeName to $maskHex ($denied denied)"
 }
 if ($locked -eq 0 -and $exited -gt 0) {
@@ -19040,7 +19788,7 @@ return "All $exited instance(s) of $exeName exited before lock"
 return "Locked $locked instance(s) of $exeName to $maskHex"
 } -SuccessOutput "Locked $($procs.Count) instance(s) of $exeName to $maskHex" -Module "Z7_Hardware")
 } catch {
-Write-GUI "    [!] Failed to lock ${exeName}: $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to lock ${exeName}: $($_.Exception.Message)"
 }
 } finally {
 foreach ($p in $procs) { if ($null -ne $p) { $p.Dispose() } }
@@ -19150,7 +19898,7 @@ $rule = $item.ActionData
 Write-GUI " -> Unlocking Visibility: $($rule.UIDisplayName)"
 try {
 Set-UltixRegValue -Path $rule.Path -Name $rule.Name -Value $rule.Expected -Type DWord -Module "Z7_Hardware"
-} catch { Write-GUI "    [!] Failed to unhide: $($rule.UIDisplayName) ($($_.Exception.Message))" }
+} catch { Write-GUI "    [ERROR] Failed to unhide: $($rule.UIDisplayName) ($($_.Exception.Message))" }
 }
 }
 function Set-UltixCPPCState {
@@ -19297,7 +20045,7 @@ $cmdArgs = $data.Cmd.Split(' ')
 if ($cmdArgs[0] -eq "useplatformclock" -and $cmdArgs[1] -eq "no") {
 if ($null -eq $bcdState) { $bcdState = Get-UltixBcdTimerFlags }
 if ($bcdState.EnumOk -and -not $bcdState.Present.Contains("useplatformclock")) {
-Write-GUI "    [OK] BCD value 'useplatformclock' is already absent (TSC active)."
+Write-GUI "    [SKIPPED] BCD value 'useplatformclock' is already absent (TSC active)."
 } else {
 $ec = Invoke-UltixExe -FilePath "bcdedit.exe" -Arguments @("/deletevalue", "{current}", "useplatformclock") -Module "Z7_Hardware"
 if ($ec -ne 0) {
@@ -19324,7 +20072,7 @@ $appliedCount++
 }
 } catch {
 $failedCount++
-Write-GUI "    [!] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))"
+Write-GUI "    [ERROR] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))"
 }
 }
 if ($appliedCount -gt 0) {
@@ -19334,6 +20082,62 @@ if ($PassThru.IsPresent) {
 return [PSCustomObject]@{ Applied = $appliedCount; Failed = $failedCount }
 }
 }
+function Set-UltixMemoryCompression {
+param(
+[Parameter(Mandatory=$true)][ValidateSet('Enable', 'Disable')][string]$Mode,
+[string]$Module = "Z7_Hardware"
+)
+$enable        = ($Mode -eq 'Enable')
+$cmdText       = if ($enable) { "Enable-MMAgent -MemoryCompression" } else { "Disable-MMAgent -MemoryCompression" }
+$successOut    = if ($enable) { "Restored System Memory Compression" } else { "Disabled System Memory Compression" }
+$opTag         = if ($enable) { "revert" } else { "apply" }
+$verifiedLabel = if ($enable) { "Enabled" } else { "Disabled" }
+$mmAction      = if ($enable) {
+{ Enable-MMAgent -MemoryCompression -ErrorAction Stop }
+} else {
+{ Disable-MMAgent -MemoryCompression -ErrorAction Stop }
+}
+$smReg                 = "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain"
+$smStart               = (Get-ItemProperty -LiteralPath $smReg -Name "Start" -ErrorAction SilentlyContinue).Start
+$smTemporarilyUnlocked = $false
+$verifiedState         = $null
+$actionError           = $null
+$relockError           = $null
+try {
+if ($smStart -eq 4) {
+Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 3 -Module $Module
+$smTemporarilyUnlocked = $true
+}
+[void](Invoke-UltixStep -Command $cmdText -Action $mmAction -SuccessOutput $successOut -Module $Module)
+$mmPost = Get-MMAgent -ErrorAction SilentlyContinue
+if ($null -eq $mmPost -or $mmPost.MemoryCompression -ne $enable) {
+$mmStateDesc = if ($null -eq $mmPost) { "Get-MMAgent returned null" } else { "MemoryCompression=$($mmPost.MemoryCompression)" }
+throw "Post-$opTag MMAgent verification failed ($mmStateDesc)"
+}
+$verifiedState = $verifiedLabel
+if ($smTemporarilyUnlocked) {
+Write-GUI "    [OK] Verified MMAgent MemoryCompression = $enable before re-locking SysMain (Start=4)."
+}
+} catch {
+$actionError = $_.Exception.Message
+} finally {
+if ($smTemporarilyUnlocked) {
+try {
+Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 4 -Module $Module
+[void](Stop-UltixService -ServiceName "SysMain" -Module $Module)
+} catch {
+$relockError = $_.Exception.Message
+}
+}
+}
+return [PSCustomObject]@{
+Success            = ([string]::IsNullOrEmpty($actionError) -and [string]::IsNullOrEmpty($relockError))
+VerifiedState      = $verifiedState
+WasSysMainUnlocked = $smTemporarilyUnlocked
+ActionError        = $actionError
+RelockError        = $relockError
+}
+}
 function Invoke-ApplyNVMeTweaks {
 param(
 [array]$SelectedItems,
@@ -19341,11 +20145,12 @@ param(
 )
 if ($SelectedItems.Count -eq 0) {
 Write-GUI " -> No I/O or Memory modifications selected."
-if ($PassThru.IsPresent) { return [PSCustomObject]@{ Applied = 0; Failed = 0 } }
+if ($PassThru.IsPresent) { return [PSCustomObject]@{ Applied = 0; Failed = 0; MmVerified = $null } }
 return
 }
 $appliedCount = 0
 $failedCount  = 0
+$mmVerified   = $null
 foreach ($item in $SelectedItems) {
 $data = $item.ActionData
 Write-GUI " -> Configuring Subsystem: $($item.UIDisplayName)"
@@ -19355,37 +20160,28 @@ Set-UltixRegValue -Path $data.Path -Name $data.Name -Value $data.Val -Type DWord
 Set-UltixRebootRequired -Reason "PCIe/NVMe"
 $appliedCount++
 } elseif ($data.Type -eq "MMAgent") {
-$smReg   = "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain"
-$smStart = (Get-ItemProperty -LiteralPath $smReg -Name "Start" -ErrorAction SilentlyContinue).Start
-$smTemporarilyUnlocked = $false
-try {
-if ($smStart -eq 4) {
-Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 3 -Module "Z7_Hardware"
-$smTemporarilyUnlocked = $true
+$mmRes = Set-UltixMemoryCompression -Mode Disable -Module "Z7_Hardware"
+if (-not [string]::IsNullOrEmpty($mmRes.RelockError)) {
+Write-GUI "    [ERROR] Failed to re-lock SysMain after MMAgent update: $($mmRes.RelockError)"
 }
-[void](Invoke-UltixStep -Command "Disable-MMAgent -MemoryCompression" -Action {
-Disable-MMAgent -MemoryCompression -ErrorAction Stop
-} -SuccessOutput "Disabled System Memory Compression" -Module "Z7_Hardware")
+if (-not [string]::IsNullOrEmpty($mmRes.ActionError)) {
+throw $mmRes.ActionError
+}
+$mmVerified = $mmRes.VerifiedState
+if (-not [string]::IsNullOrEmpty($mmRes.RelockError)) {
+$failedCount++
+} else {
 $appliedCount++
-} finally {
-if ($smTemporarilyUnlocked) {
-try {
-Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 4 -Module "Z7_Hardware"
-[void](Stop-UltixService -ServiceName "SysMain" -Module "Z7_Hardware")
-} catch {
-Write-GUI "    [!] Failed to re-lock SysMain after MMAgent update: $($_.Exception.Message)"
-}
-}
 }
 }
 } catch {
 $failedCount++
-Write-GUI "    [!] Failed to apply: $($item.UIDisplayName)"
+Write-GUI "    [ERROR] Failed to apply: $($item.UIDisplayName)"
 Write-GUI "    [DEBUG] $($_.Exception.Message)"
 }
 }
 if ($PassThru.IsPresent) {
-return [PSCustomObject]@{ Applied = $appliedCount; Failed = $failedCount }
+return [PSCustomObject]@{ Applied = $appliedCount; Failed = $failedCount; MmVerified = $mmVerified }
 }
 }
 function Export-UltixHardwareSnapshot {
@@ -19476,7 +20272,7 @@ Set-NetOffloadGlobalSetting -ReceiveSideScaling Enabled -ErrorAction Stop
 $netApplied++
 } catch {
 $netFailed++
-Write-GUI "    [!] Failed to enforce Global TCP RSS: $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to enforce Global TCP RSS: $($_.Exception.Message)"
 }
 }
 if ($gNet -match "RSC") {
@@ -19487,12 +20283,12 @@ Set-NetOffloadGlobalSetting -ReceiveSegmentCoalescing Disabled -ErrorAction Stop
 $netApplied++
 } catch {
 $netFailed++
-Write-GUI "    [!] Failed to enforce Global TCP RSC: $($_.Exception.Message)"
+Write-GUI "    [ERROR] Failed to enforce Global TCP RSC: $($_.Exception.Message)"
 }
 }
 }
 if ($netFailed -gt 0) {
-Write-GUI " -> [!] Global TCP RSS/RSC offload profile completed with $netFailed error(s) ($netApplied applied)."
+Write-GUI " -> [ERROR] Global TCP RSS/RSC offload profile completed with $netFailed error(s) ($netApplied applied)."
 } elseif ($netApplied -gt 0) {
 Write-GUI " -> Enforced Global TCP RSS/RSC offload profile."
 }
@@ -19500,14 +20296,17 @@ Write-GUI " -> Enforced Global TCP RSS/RSC offload profile."
 }
 function Show-AffinityModal {
 param ([string]$Title, [string]$Description)
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(850, 720); $modal.MinimumSize = New-Object System.Drawing.Size(850, 720); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-$fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-$fTip       = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Italic); [void]$localFonts.Add($fTip)
-$lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(650, 40); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
+$modal = New-UltixModalDialog -Title $Title -Width 850 -Height 755 -MinWidth 850 -MinHeight 755 -BorderStyle "Sizable" `
+-EngineeringNote "'Save Roster' stores your preset in HKCU\Software\WinUltix\AffinityLasso. You can instantly apply it before gaming using the 'Pre-Flight' desktop shortcut." `
+-EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
+$lblDesc = New-Object System.Windows.Forms.Label
+$lblDesc.Text = $Description
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 15)
+$lblDesc.Size = New-Object System.Drawing.Size(650, 40)
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.Anchor = 'Top, Left, Right'
 $btnRefresh = New-UltixButton -Parent $modal -Text "Refresh List" -X 700 -Y 15 -Width 115 -Height 35 -RGB @(60, 100, 150)
 $btnRefresh.Anchor = 'Top, Right'
 $listView = New-Object System.Windows.Forms.ListView
@@ -19516,7 +20315,7 @@ $listView.Size = New-Object System.Drawing.Size(800, 480)
 $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
 $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
 $listView.BorderStyle = "FixedSingle"
-$listView.Font = $fList
+$listView.Font = Get-UltixFont -Role "GridMono"
 $listView.Anchor = 'Top, Bottom, Left, Right'
 $listView.View = [System.Windows.Forms.View]::Details
 $listView.CheckBoxes = $true
@@ -19557,12 +20356,27 @@ $listView.EndUpdate()
 }.GetNewClosure())
 &$refreshData
 $btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
-$txtCustom = New-Object System.Windows.Forms.TextBox; $txtCustom.Location = New-Object System.Drawing.Point(15, 555); $txtCustom.Size = New-Object System.Drawing.Size(250, 25); $txtCustom.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45); $txtCustom.ForeColor = [System.Drawing.Color]::White; $txtCustom.BorderStyle = "FixedSingle"; $txtCustom.Font = $fDesc; $txtCustom.Anchor = 'Bottom, Left'
+$txtCustom = New-Object System.Windows.Forms.TextBox
+$txtCustom.Location = New-Object System.Drawing.Point(15, 555)
+$txtCustom.Size = New-Object System.Drawing.Size(250, 26)
+$txtCustom.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
+$txtCustom.ForeColor = [System.Drawing.Color]::White
+$txtCustom.BorderStyle = "FixedSingle"
+$txtCustom.Font = Get-UltixFont -Role "ModalInput"
+$txtCustom.Anchor = 'Bottom, Left'
 $btnAddExe = New-UltixButton -Parent $modal -Text "+ Add Custom .exe" -X 275 -Y 553 -Width 155 -Height 30 -RGB @(60, 60, 60)
 $btnAddExe.Anchor = 'Bottom, Left'
 $btnAddExe.Add_Click({
-$exe = $txtCustom.Text.Trim()
-if ($exe -ne "" -and $exe -match "\.exe$") {
+$exe          = $txtCustom.Text.Trim()
+$invalidChars = [System.IO.Path]::GetInvalidFileNameChars()
+$hasInvalid   = ($exe.IndexOfAny($invalidChars) -ge 0) -or ($exe -match '[\\/:]')
+$baseName     = if ($exe.Length -gt 4) { $exe.Substring(0, $exe.Length - 4) } else { "" }
+$isValidExe   = (-not [string]::IsNullOrWhiteSpace($exe)) -and
+($exe -match '(?i)\.exe$') -and
+(-not [string]::IsNullOrWhiteSpace($baseName)) -and
+($baseName -notmatch '^\.+$') -and
+(-not $hasInvalid)
+if ($isValidExe) {
 $configPath = "HKCU:\Software\WinUltix\AffinityLasso"
 try {
 Set-UltixRegValue -Path $configPath -Name $exe -Value 1 -Type DWord -Module "Z7_Hardware"
@@ -19570,9 +20384,11 @@ $txtCustom.Text = ""
 &$refreshData
 } catch {
 Write-GUI "    [!] Failed to add custom Affinity target '${exe}': $($_.Exception.Message)"
-[System.Windows.Forms.MessageBox]::Show("Failed to save custom executable:`r`n$($_.Exception.Message)", "Registry Write Error", "OK", "Error")
+[void]([System.Windows.Forms.MessageBox]::Show("Failed to save custom executable:`r`n$($_.Exception.Message)", "Registry Write Error", "OK", "Error"))
 }
-} else { [System.Windows.Forms.MessageBox]::Show("Process must end with .exe", "Invalid Input") }
+} else {
+[void]([System.Windows.Forms.MessageBox]::Show("Enter a valid executable filename only (e.g. 'Discord.exe').`r`nMust end with .exe and cannot contain path separators (\, /, :) or invalid filename characters.", "Invalid Input", "OK", "Warning"))
+}
 }.GetNewClosure())
 $btnDelExe = New-UltixButton -Parent $modal -Text "- Remove Selected" -X 438 -Y 553 -Width 165 -Height 30 -RGB @(100, 60, 60)
 $btnDelExe.Anchor = 'Bottom, Left'
@@ -19626,54 +20442,54 @@ $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 524 -Y 594 -Width 12
 $btnClose.Anchor = 'Bottom, Left'
 $btnClose.DialogResult = "Cancel"
 $modal.CancelButton = $btnClose
-$lblTip = New-Object System.Windows.Forms.Label
-$lblTip.Text = "INFO: 'Save Roster' stores your preset in the registry. You can instantly apply it later before gaming using the 'Pre-Flight' desktop shortcut."
-$lblTip.Location = New-Object System.Drawing.Point(15, 640)
-$lblTip.Size = New-Object System.Drawing.Size(800, 25)
-$lblTip.Font = $fTip
-$lblTip.ForeColor = [System.Drawing.Color]::DarkGray
-$lblTip.Anchor = 'Bottom, Left'
-$modal.Controls.AddRange(@($lblDesc, $listView, $txtCustom, $lblTip))
+$modal.Controls.AddRange(@($lblDesc, $listView, $txtCustom))
 try {
-[void]$modal.ShowDialog($global:form)
+[void]$modal.ShowOwnedDialog()
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
 }
 }
 function Show-CPPCModal {
 param ([string]$Title, [string]$Description)
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(680, 495); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-$modal.MinimumSize = New-Object System.Drawing.Size(680, 495)
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-$fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-$fNote      = New-Object System.Drawing.Font("Segoe UI", 9.0); [void]$localFonts.Add($fNote)
-$lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(630, 40); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
-$chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 60); $chkList.Size = New-Object System.Drawing.Size(630, 258); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
-$lblItemNote = New-Object System.Windows.Forms.Label
-$lblItemNote.Location = New-Object System.Drawing.Point(15, 326)
-$lblItemNote.Size = New-Object System.Drawing.Size(630, 66)
-$lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
-$lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-$lblItemNote.Font = $fNote
-$lblItemNote.BorderStyle = "FixedSingle"
-$lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
-$lblItemNote.Text = "Click any CPPC setting above to inspect its hardware effect."
-$lblItemNote.Anchor = 'Bottom, Left, Right'
-$localData = New-Object System.Collections.ArrayList
+$modal = New-UltixModalDialog -Title $Title -Width 700 -Height 520 -MinWidth 700 -MinHeight 520 -BorderStyle "Sizable" `
+-EngineeringNote "Click any CPPC setting above to inspect its hardware effect." `
+-EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 84 -EngineeringNoteY 334
+$lblDesc = New-Object System.Windows.Forms.Label
+$lblDesc.Text = $Description
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+$lblDesc.Size = New-Object System.Drawing.Size(654, 38)
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.Anchor = 'Top, Left, Right'
+$chkList = New-Object System.Windows.Forms.CheckedListBox
+$chkList.Location = New-Object System.Drawing.Point(15, 56)
+$chkList.Size = New-Object System.Drawing.Size(654, 270)
+$chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+$chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+$chkList.BorderStyle = "FixedSingle"
+$chkList.Font = Get-UltixFont -Role "GridMono"
+$chkList.CheckOnClick = $false
+$chkList.HorizontalScrollbar = $true
+$chkList.Anchor = 'Top, Bottom, Left, Right'
+$lblItemNote   = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
+$localData     = New-Object System.Collections.ArrayList
+$asyncControls = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
+$uiState       = @{ PrevIdx = -1; ActiveMode = "" }
 $chkList.Add_SelectedIndexChanged({
 if ($chkList.SelectedIndex -ge 0 -and $chkList.SelectedIndex -lt $localData.Count) {
 $lblItemNote.Text = [string]$localData[$chkList.SelectedIndex].Note
 }
 }.GetNewClosure())
-$refreshData = ({
-$prevIdx = $chkList.SelectedIndex
-$chkList.Items.Clear(); $localData.Clear()
-$auditData = Get-HardwareState_CPPC
-foreach ($item in $auditData) {
+$renderAuditData = ({
+param([array]$AuditData, [int]$PreferredIndex = -1)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$chkList.BeginUpdate()
+try {
+$chkList.Items.Clear()
+$localData.Clear()
+foreach ($item in $AuditData) {
+if ($null -eq $item) { continue }
 [void]$localData.Add($item)
 if (-not $item.IsDetected) {
 [void]$chkList.Items.Add("[ UNHIDDEN ] " + $item.UIDisplayName, $false)
@@ -19681,80 +20497,145 @@ if (-not $item.IsDetected) {
 [void]$chkList.Items.Add("[ HIDDEN ]   " + $item.UIDisplayName, $true)
 }
 }
+} finally {
+$chkList.EndUpdate()
+}
 if ($localData.Count -gt 0) {
-$targetIdx = if ($prevIdx -ge 0 -and $prevIdx -lt $localData.Count) { $prevIdx } else { 0 }
+$targetIdx = if ($PreferredIndex -ge 0 -and $PreferredIndex -lt $localData.Count) { $PreferredIndex } else { 0 }
 $chkList.SelectedIndex = $targetIdx
 $lblItemNote.Text = [string]$localData[$targetIdx].Note
+} else {
+$lblItemNote.Text = "No CPPC power settings returned by powercfg.exe."
 }
 }.GetNewClosure())
-&$refreshData
-$btnUnhide = New-UltixButton -Parent $modal -Text "Unhide Checked" -X 15 -Y 400 -Width 150 -Height 38 -RGB @(60, 100, 150)
+$refreshData = ({
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$uiState.PrevIdx = $chkList.SelectedIndex
+$chkList.Items.Clear()
+$localData.Clear()
+[void]$chkList.Items.Add("[ SCANNING ] Querying active CPPC powercfg values...", $false)
+$lblItemNote.Text = "Querying active power plan (EPP, Idle Demote, Idle Promote) in background thread..."
+Invoke-AsyncTask -ScriptBlock {
+return @(Get-HardwareState_CPPC)
+} -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$auditData = @($output | Where-Object { $null -ne $_ })
+& $renderAuditData $auditData $uiState.PrevIdx
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$chkList.Items.Clear()
+[void]$chkList.Items.Add("[ ERROR ] Failed to query CPPC state.", $false)
+$lblItemNote.Text = "[ERROR] CPPC audit failed: $errText"
+Write-GUI "    [ERROR] CPPC background audit failed: $errText"
+}
+}.GetNewClosure())
+$runCppcModeAsync = ({
+param([string]$Mode)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$uiState.PrevIdx    = $chkList.SelectedIndex
+$uiState.ActiveMode = $Mode
+$lblItemNote.Text   = "Executing CPPC $Mode (powercfg.exe + failsafe task) in background thread..."
+Invoke-AsyncTask -ScriptBlock {
+param([string]$TargetMode)
+[void](Set-UltixCPPCState -Mode $TargetMode)
+return [PSCustomObject]@{
+AuditData = @(Get-HardwareState_CPPC)
+}
+} -Arguments @($Mode) -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+$auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+& $renderAuditData $auditData $uiState.PrevIdx
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$lblItemNote.Text = "[ERROR] CPPC $($uiState.ActiveMode) failed: $errText"
+Write-GUI "    [ERROR] CPPC $($uiState.ActiveMode) background task failed: $errText"
+[void]([System.Windows.Forms.MessageBox]::Show("CPPC $($uiState.ActiveMode) failed:`r`n$errText", "CPPC Error", "OK", "Error"))
+}
+}.GetNewClosure())
+$btnUnhide = New-UltixButton -Parent $modal -Text "Unhide Checked" -X 15 -Y 428 -Width 155 -Height 38 -RGB @(60, 100, 150)
 $btnUnhide.Anchor = 'Bottom, Left'
 $btnUnhide.Add_Click({
 $toUnhide = @()
 for ($i = 0; $i -lt $chkList.Items.Count; $i++) {
-if ($chkList.GetItemChecked($i)) { $toUnhide += $localData[$i] }
+if ($i -lt $localData.Count -and $chkList.GetItemChecked($i)) { $toUnhide += $localData[$i] }
 }
 if ($toUnhide.Count -gt 0) { Invoke-ApplyCPPC -SelectedItems $toUnhide }
 &$refreshData
 }.GetNewClosure())
-$btnEngage = New-UltixButton -Parent $modal -Text "ENGAGE Max CPPC" -X 173 -Y 400 -Width 175 -Height 38 -RGB @(150, 60, 60)
+$btnEngage = New-UltixButton -Parent $modal -Text "ENGAGE Max CPPC" -X 178 -Y 428 -Width 180 -Height 38 -RGB @(150, 60, 60)
 $btnEngage.Anchor = 'Bottom, Left'
 $btnEngage.Add_Click({
-Set-UltixCPPCState -Mode 'Engage'
-&$refreshData
+& $runCppcModeAsync 'Engage'
 }.GetNewClosure())
-$btnRelease = New-UltixButton -Parent $modal -Text "RELEASE CPPC" -X 356 -Y 400 -Width 150 -Height 38 -RGB @(150, 100, 60)
+$btnRelease = New-UltixButton -Parent $modal -Text "RELEASE CPPC" -X 366 -Y 428 -Width 155 -Height 38 -RGB @(150, 100, 60)
 $btnRelease.Anchor = 'Bottom, Left'
 $btnRelease.Add_Click({
-Set-UltixCPPCState -Mode 'Release'
-&$refreshData
+& $runCppcModeAsync 'Release'
 }.GetNewClosure())
-$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 514 -Y 400 -Width 131 -Height 38 -RGB @(60, 60, 60)
+$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 529 -Y 428 -Width 140 -Height 38 -RGB @(60, 60, 60)
 $btnClose.Anchor = 'Bottom, Left'
 $btnClose.DialogResult = "Cancel"
 $modal.CancelButton = $btnClose
-$modal.Controls.AddRange(@($lblDesc, $chkList, $lblItemNote))
+[void]$asyncControls.AddRange([System.Windows.Forms.Control[]]@($chkList, $btnUnhide, $btnEngage, $btnRelease))
+[void]$chkList.Items.Add("[ SCANNING ] Querying active CPPC powercfg values...", $false)
+$modal.Add_Shown({ &$refreshData }.GetNewClosure())
+$modal.Controls.AddRange(@($lblDesc, $chkList))
 try {
-[void]$modal.ShowDialog($global:form)
+[void]$modal.ShowOwnedDialog()
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
 }
 }
 function Show-TimerModal {
 param ([string]$Title, [string]$Description)
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(760, 485); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-$modal.MinimumSize = New-Object System.Drawing.Size(760, 485)
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-$fWarn      = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fWarn)
-$fTimer     = New-Object System.Drawing.Font("Consolas", 10, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fTimer)
-$fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-$fNote      = New-Object System.Drawing.Font("Segoe UI", 9.0); [void]$localFonts.Add($fNote)
-$lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(710, 38); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
-$lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] BCD modifications require a system reboot to lock the TSC hardware timer."; $lblWarning.Location = New-Object System.Drawing.Point(15, 55); $lblWarning.Size = New-Object System.Drawing.Size(710, 20); $lblWarning.Font = $fWarn; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
+$modal = New-UltixModalDialog -Title $Title -Width 760 -Height 495 -MinWidth 760 -MinHeight 495 -BorderStyle "Sizable" `
+-EngineeringNote "Click any timer rule above to inspect its kernel/BCD effect." `
+-EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 82 -EngineeringNoteY 272
+$lblDesc = New-Object System.Windows.Forms.Label
+$lblDesc.Text = $Description
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+$lblDesc.Size = New-Object System.Drawing.Size(714, 38)
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.Anchor = 'Top, Left, Right'
+$lblWarning = New-Object System.Windows.Forms.Label
+$lblWarning.Text = "[!] BCD modifications require a system reboot to lock the TSC hardware timer."
+$lblWarning.UseMnemonic = $false
+$lblWarning.Location = New-Object System.Drawing.Point(15, 53)
+$lblWarning.Size = New-Object System.Drawing.Size(714, 20)
+$lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+$lblWarning.ForeColor = [System.Drawing.Color]::Orange
+$lblWarning.Anchor = 'Top, Left, Right'
 $lblCurrentTimer = New-Object System.Windows.Forms.Label
+$lblCurrentTimer.UseMnemonic = $false
 $lblCurrentTimer.Location = New-Object System.Drawing.Point(15, 412)
-$lblCurrentTimer.Size = New-Object System.Drawing.Size(710, 20)
-$lblCurrentTimer.Font = $fTimer
+$lblCurrentTimer.Size = New-Object System.Drawing.Size(714, 22)
+$lblCurrentTimer.Font = Get-UltixFont -Role "ModalMonoBold"
 $lblCurrentTimer.ForeColor = [System.Drawing.Color]::Yellow
 $lblCurrentTimer.Anchor = 'Bottom, Left, Right'
-$chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 80); $chkList.Size = New-Object System.Drawing.Size(710, 196); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
-$lblItemNote = New-Object System.Windows.Forms.Label
-$lblItemNote.Location = New-Object System.Drawing.Point(15, 284)
-$lblItemNote.Size = New-Object System.Drawing.Size(710, 68)
-$lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
-$lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-$lblItemNote.Font = $fNote
-$lblItemNote.BorderStyle = "FixedSingle"
-$lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
-$lblItemNote.Text = "Click any timer rule above to inspect its kernel/BCD effect."
-$lblItemNote.Anchor = 'Bottom, Left, Right'
-$localData = New-Object System.Collections.ArrayList
+$chkList = New-Object System.Windows.Forms.CheckedListBox
+$chkList.Location = New-Object System.Drawing.Point(15, 78)
+$chkList.Size = New-Object System.Drawing.Size(714, 188)
+$chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+$chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+$chkList.BorderStyle = "FixedSingle"
+$chkList.Font = Get-UltixFont -Role "GridMono"
+$chkList.CheckOnClick = $false
+$chkList.HorizontalScrollbar = $true
+$chkList.Anchor = 'Top, Bottom, Left, Right'
+$lblItemNote   = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
+$localData     = New-Object System.Collections.ArrayList
 $testLockState = @{ IsLocked = $false }
+$asyncControls = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
+$uiState       = @{ PrevIdx = -1 }
 $chkList.Add_SelectedIndexChanged({
 if ($chkList.SelectedIndex -ge 0 -and $chkList.SelectedIndex -lt $localData.Count) {
 $lblItemNote.Text = [string]$localData[$chkList.SelectedIndex].Note
@@ -19774,23 +20655,56 @@ $Lbl.ForeColor = [System.Drawing.Color]::Yellow
 $Lbl.ForeColor = [System.Drawing.Color]::OrangeRed
 }
 }.GetNewClosure())
-$refreshData = ({
-$prevIdx = $chkList.SelectedIndex
-$chkList.Items.Clear(); $localData.Clear()
-$auditData = Get-HardwareState_Timer
-foreach ($item in $auditData) {
+$renderAuditData = ({
+param([array]$AuditData, [int]$PreferredIndex = -1)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$chkList.BeginUpdate()
+try {
+$chkList.Items.Clear()
+$localData.Clear()
+foreach ($item in $AuditData) {
+if ($null -eq $item) { continue }
 [void]$localData.Add($item)
 if ($item.IsOptimized) { [void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName, $false) }
 else { [void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName, $true) }
 }
+} finally {
+$chkList.EndUpdate()
+}
 if ($localData.Count -gt 0) {
-$targetIdx = if ($prevIdx -ge 0 -and $prevIdx -lt $localData.Count) { $prevIdx } else { 0 }
+$targetIdx = if ($PreferredIndex -ge 0 -and $PreferredIndex -lt $localData.Count) { $PreferredIndex } else { 0 }
 $chkList.SelectedIndex = $targetIdx
 $lblItemNote.Text = [string]$localData[$targetIdx].Note
+} else {
+$lblItemNote.Text = "No timer rules returned by audit scanner."
 }
 &$updateTimerLabel $lblCurrentTimer
 }.GetNewClosure())
-&$refreshData
+$refreshData = ({
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$uiState.PrevIdx = $chkList.SelectedIndex
+$chkList.Items.Clear()
+$localData.Clear()
+[void]$chkList.Items.Add("[ SCANNING ] Querying BCD, HPET & kernel timer state...", $false)
+$lblItemNote.Text = "Auditing BCD timer flags (bcdedit.exe) and ACPI HPET state in background thread..."
+Invoke-AsyncTask -ScriptBlock {
+return @(Get-HardwareState_Timer)
+} -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$auditData = @($output | Where-Object { $null -ne $_ })
+& $renderAuditData $auditData $uiState.PrevIdx
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$chkList.Items.Clear()
+[void]$chkList.Items.Add("[ ERROR ] Failed to query Timer/BCD state.", $false)
+$lblItemNote.Text = "[ERROR] Timer audit failed: $errText"
+Write-GUI "    [ERROR] Timer background audit failed: $errText"
+}
+}.GetNewClosure())
+&$updateTimerLabel $lblCurrentTimer
 $timerPoll = New-Object System.Windows.Forms.Timer
 $timerPoll.Interval = 500
 $timerPoll.Tag = @{
@@ -19812,23 +20726,50 @@ $btnEngage.Anchor = 'Bottom, Left'
 $btnEngage.Add_Click({
 $applyQueue = @()
 for ($i = 0; $i -lt $chkList.Items.Count; $i++) {
-if ($chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
+if ($i -lt $localData.Count -and $chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
 }
-if ($applyQueue.Count -gt 0) {
-$res = Invoke-ApplyTimerTweaks -SelectedItems $applyQueue -PassThru
-if ($res.Failed -gt 0) {
-[System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) timer rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Action Completed With Errors", "OK", "Warning")
-} elseif ($res.Applied -gt 0) {
-[System.Windows.Forms.MessageBox]::Show("Hardware timers optimized. Reboot required for BCD changes.", "Action Completed", "OK", "Information")
-} else {
-[System.Windows.Forms.MessageBox]::Show("Selected timer settings are already in the target state.", "No Changes Needed", "OK", "Information")
-}
-}
+if ($applyQueue.Count -eq 0) {
 &$refreshData
+return
+}
+$uiState.PrevIdx = $chkList.SelectedIndex
+$lblItemNote.Text = "Applying timer, BCD (bcdedit.exe) and HPET (pnputil.exe) rules in background thread..."
+Invoke-AsyncTask -ScriptBlock {
+param([array]$Queue)
+$res = Invoke-ApplyTimerTweaks -SelectedItems $Queue -PassThru
+return [PSCustomObject]@{
+Result    = $res
+AuditData = @(Get-HardwareState_Timer)
+}
+} -Arguments @(, [object[]]$applyQueue) -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+$res       = if ($null -ne $payload) { $payload.Result } else { $null }
+$auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+& $renderAuditData $auditData $uiState.PrevIdx
+if ($null -ne $res -and $res.Failed -gt 0) {
+[void]([System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) timer rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Action Completed With Errors", "OK", "Warning"))
+} elseif ($null -ne $res -and $res.Applied -gt 0) {
+[void]([System.Windows.Forms.MessageBox]::Show("Hardware timers optimized. Reboot required for BCD changes.", "Action Completed", "OK", "Information"))
+} else {
+[void]([System.Windows.Forms.MessageBox]::Show("Selected timer settings are already in the target state.", "No Changes Needed", "OK", "Information"))
+}
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$lblItemNote.Text = "[ERROR] Timer apply failed: $errText"
+Write-GUI "    [ERROR] Timer apply background task failed: $errText"
+[void]([System.Windows.Forms.MessageBox]::Show("Failed to apply timer settings:`r`n$errText", "Timer Apply Error", "OK", "Error"))
+}
 }.GetNewClosure())
 $btnRevert = New-UltixButton -Parent $modal -Text "Restore Defaults" -X 208 -Y 362 -Width 155 -Height 38 -RGB @(100, 100, 100)
 $btnRevert.Anchor = 'Bottom, Left'
 $btnRevert.Add_Click({
+$uiState.PrevIdx = $chkList.SelectedIndex
+$lblItemNote.Text = "Restoring default OS timer flags (bcdedit.exe) and HPET (pnputil.exe) in background thread..."
+Invoke-AsyncTask -ScriptBlock {
 $revertErrors = [System.Collections.Generic.List[string]]::new()
 $didChange    = $false
 $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel"
@@ -19891,54 +20832,97 @@ Set-UltixRebootRequired -Reason "BCD/Timer"
 if ($revertErrors.Count -eq 0) {
 if ($didChange) {
 Write-GUI " -> Reverted Timer Subsystem & BCD flags to OS defaults."
-[System.Windows.Forms.MessageBox]::Show("Default OS timer mechanisms and BCD values restored. HPET enabled. Reboot required.", "Revert Completed", "OK", "Information")
 } else {
-Write-GUI " -> Timer Subsystem & BCD flags are already at OS defaults."
-[System.Windows.Forms.MessageBox]::Show("Timer subsystem and BCD flags are already at OS defaults. No changes were needed.", "Already At Defaults", "OK", "Information")
+Write-GUI " -> [SKIPPED] Timer Subsystem & BCD flags are already at OS defaults."
 }
 } else {
 Write-GUI " -> [!] Timer Revert completed with $($revertErrors.Count) error(s): $($revertErrors -join '; ')"
-[System.Windows.Forms.MessageBox]::Show("Timer revert finished with $($revertErrors.Count) error(s):`r`n`r`n$($revertErrors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning")
 }
-&$refreshData
+return [PSCustomObject]@{
+Errors    = @($revertErrors)
+DidChange = $didChange
+AuditData = @(Get-HardwareState_Timer)
+}
+} -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+$errors    = if ($null -ne $payload -and $null -ne $payload.Errors) { @($payload.Errors) } else { @() }
+$didChange = if ($null -ne $payload) { [bool]$payload.DidChange } else { $false }
+$auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+& $renderAuditData $auditData $uiState.PrevIdx
+if ($errors.Count -eq 0) {
+if ($didChange) {
+[void]([System.Windows.Forms.MessageBox]::Show("Default OS timer mechanisms and BCD values restored. HPET enabled. Reboot required.", "Revert Completed", "OK", "Information"))
+} else {
+[void]([System.Windows.Forms.MessageBox]::Show("Timer subsystem and BCD flags are already at OS defaults. No changes were needed.", "Already At Defaults", "OK", "Information"))
+}
+} else {
+[void]([System.Windows.Forms.MessageBox]::Show("Timer revert finished with $($errors.Count) error(s):`r`n`r`n$($errors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning"))
+}
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$lblItemNote.Text = "[ERROR] Timer revert failed: $errText"
+Write-GUI "    [ERROR] Timer revert background task failed: $errText"
+[void]([System.Windows.Forms.MessageBox]::Show("Failed to restore default timer settings:`r`n$errText", "Timer Revert Error", "OK", "Error"))
+}
 }.GetNewClosure())
 $btnTestPulse = New-UltixButton -Parent $modal -Text "Test 0.5ms Lock" -X 371 -Y 362 -Width 155 -Height 38 -RGB @(45, 110, 65)
 $btnTestPulse.Anchor = 'Bottom, Left'
 $btnTestPulse.Add_Click({
+try {
 if (-not $testLockState.IsLocked) {
-Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$true)" -Action {
-[void][WinUltix.NtDll]::SetTimerResolution(5000, $true)
-} -SuccessOutput "Engaged 0.5ms (5000 x 100ns) kernel timer lock" -Module "Z7_Hardware"
+[void](Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$true)" -Action {
+$ntStatus = [WinUltix.NtDll]::SetTimerResolution(5000, $true)
+if ($ntStatus -ne 0) {
+throw ("NtSetTimerResolution(5000, true) failed (NTSTATUS: 0x{0:X8})" -f $ntStatus)
+}
+} -SuccessOutput "Engaged 0.5ms (5000 x 100ns) kernel timer lock" -Module "Z7_Hardware")
 $testLockState.IsLocked = $true
 $this.Text = "Stop 0.5ms Test"
 $this.BackColor = [System.Drawing.Color]::FromArgb(255, 160, 90, 40)
 Write-GUI " -> Engaged live NtSetTimerResolution(5000) 0.5ms kernel clock test."
 } else {
-Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$false)" -Action {
-[void][WinUltix.NtDll]::SetTimerResolution(5000, $false)
-} -SuccessOutput "Released 0.5ms kernel timer lock" -Module "Z7_Hardware"
+[void](Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$false)" -Action {
+$ntStatus = [WinUltix.NtDll]::SetTimerResolution(5000, $false)
+if ($ntStatus -ne 0) {
+throw ("NtSetTimerResolution(5000, false) failed (NTSTATUS: 0x{0:X8})" -f $ntStatus)
+}
+} -SuccessOutput "Released 0.5ms kernel timer lock" -Module "Z7_Hardware")
 $testLockState.IsLocked = $false
 $this.Text = "Test 0.5ms Lock"
 $this.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 110, 65)
 Write-GUI " -> Released 0.5ms kernel clock test lock."
+}
+} catch {
+Write-GUI "    [ERROR] 0.5ms timer test toggle failed: $($_.Exception.Message)"
+[void]([System.Windows.Forms.MessageBox]::Show("Failed to toggle 0.5ms kernel timer resolution:`r`n$($_.Exception.Message)", "Timer Resolution Error", "OK", "Error"))
 }
 &$updateTimerLabel $lblCurrentTimer
 }.GetNewClosure())
 $btnRefresh = New-UltixButton -Parent $modal -Text "Refresh" -X 534 -Y 362 -Width 95 -Height 38 -RGB @(60, 100, 150)
 $btnRefresh.Anchor = 'Bottom, Left'
 $btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
-$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 637 -Y 362 -Width 88 -Height 38 -RGB @(60, 60, 60)
+$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 637 -Y 362 -Width 92 -Height 38 -RGB @(60, 60, 60)
 $btnClose.Anchor = 'Bottom, Left'
 $btnClose.DialogResult = "Cancel"
 $modal.CancelButton = $btnClose
-$modal.Controls.AddRange(@($lblDesc, $lblWarning, $chkList, $lblItemNote, $lblCurrentTimer))
+[void]$asyncControls.AddRange([System.Windows.Forms.Control[]]@($chkList, $btnEngage, $btnRevert, $btnRefresh))
+[void]$chkList.Items.Add("[ SCANNING ] Querying BCD, HPET & kernel timer state...", $false)
+$modal.Add_Shown({ &$refreshData }.GetNewClosure())
+$modal.Controls.AddRange(@($lblDesc, $lblWarning, $chkList, $lblCurrentTimer))
 try {
-[void]$modal.ShowDialog($global:form)
+[void]$modal.ShowOwnedDialog()
 } finally {
 if ($testLockState.IsLocked) {
 try {
 [void](Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$false)" -Action {
-[void][WinUltix.NtDll]::SetTimerResolution(5000, $false)
+$ntStatus = [WinUltix.NtDll]::SetTimerResolution(5000, $false)
+if ($ntStatus -ne 0) {
+throw ("NtSetTimerResolution(5000, false) failed (NTSTATUS: 0x{0:X8})" -f $ntStatus)
+}
 } -SuccessOutput "Released 0.5ms kernel timer lock on modal close" -Module "Z7_Hardware")
 Write-GUI " -> Released 0.5ms kernel clock test lock (Modal closed)."
 } catch {
@@ -19948,97 +20932,164 @@ Write-GUI "    [!] Failed to release 0.5ms kernel clock test lock on close: $($_
 $timerPoll.Stop()
 $timerPoll.Dispose()
 $modal.Dispose()
-foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
 }
 }
 function Show-NVMeModal {
 param ([string]$Title, [string]$Description)
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(680, 440); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-$modal.MinimumSize = New-Object System.Drawing.Size(680, 440)
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-$fWarn      = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fWarn)
-$fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-$fNote      = New-Object System.Drawing.Font("Segoe UI", 9.0); [void]$localFonts.Add($fNote)
-$lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(630, 38); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
-$lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] System reboot is strictly required to apply PCI bus and NVMe driver changes."; $lblWarning.Location = New-Object System.Drawing.Point(15, 55); $lblWarning.Size = New-Object System.Drawing.Size(630, 20); $lblWarning.Font = $fWarn; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
-$chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 80); $chkList.Size = New-Object System.Drawing.Size(630, 162); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
-$lblItemNote = New-Object System.Windows.Forms.Label
-$lblItemNote.Location = New-Object System.Drawing.Point(15, 250)
-$lblItemNote.Size = New-Object System.Drawing.Size(630, 72)
-$lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
-$lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-$lblItemNote.Font = $fNote
-$lblItemNote.BorderStyle = "FixedSingle"
-$lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
-$lblItemNote.Text = "Click any I/O or memory rule above to inspect its hardware effect."
-$lblItemNote.Anchor = 'Bottom, Left, Right'
-$localData = New-Object System.Collections.ArrayList
+$modal = New-UltixModalDialog -Title $Title -Width 680 -Height 460 -MinWidth 680 -MinHeight 460 -BorderStyle "Sizable" `
+-EngineeringNote "Click any I/O or memory rule above to inspect its hardware effect." `
+-EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 92 -EngineeringNoteY 258
+$lblDesc = New-Object System.Windows.Forms.Label
+$lblDesc.Text = $Description
+$lblDesc.UseMnemonic = $false
+$lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+$lblDesc.Size = New-Object System.Drawing.Size(634, 38)
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+$lblDesc.Anchor = 'Top, Left, Right'
+$lblWarning = New-Object System.Windows.Forms.Label
+$lblWarning.Text = "[!] System reboot is strictly required to apply PCI bus and NVMe driver changes."
+$lblWarning.UseMnemonic = $false
+$lblWarning.Location = New-Object System.Drawing.Point(15, 52)
+$lblWarning.Size = New-Object System.Drawing.Size(634, 20)
+$lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+$lblWarning.ForeColor = [System.Drawing.Color]::Orange
+$lblWarning.Anchor = 'Top, Left, Right'
+$chkList = New-Object System.Windows.Forms.CheckedListBox
+$chkList.Location = New-Object System.Drawing.Point(15, 76)
+$chkList.Size = New-Object System.Drawing.Size(634, 174)
+$chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+$chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+$chkList.BorderStyle = "FixedSingle"
+$chkList.Font = Get-UltixFont -Role "GridMono"
+$chkList.CheckOnClick = $false
+$chkList.HorizontalScrollbar = $true
+$chkList.Anchor = 'Top, Bottom, Left, Right'
+$lblItemNote    = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
+$localData      = New-Object System.Collections.ArrayList
+$mmSessionState = @{ Verified = $null }
+$asyncControls  = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
+$uiState        = @{ PrevIdx = -1 }
 $chkList.Add_SelectedIndexChanged({
 if ($chkList.SelectedIndex -ge 0 -and $chkList.SelectedIndex -lt $localData.Count) {
 $lblItemNote.Text = [string]$localData[$chkList.SelectedIndex].Note
 }
 }.GetNewClosure())
-$refreshData = ({
-$prevIdx = $chkList.SelectedIndex
-$modal.UseWaitCursor = $true
-[System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
-try {
+$renderAuditData = ({
+param([array]$AuditData, [int]$PreferredIndex = -1)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
 $chkList.BeginUpdate()
-$chkList.Items.Clear(); $localData.Clear()
-$auditData = Get-HardwareState_NVMe
-foreach ($item in $auditData) {
+try {
+$chkList.Items.Clear()
+$localData.Clear()
+foreach ($item in $AuditData) {
+if ($null -eq $item) { continue }
 [void]$localData.Add($item)
-if ($item.IsOptimized) { [void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName, $false) }
-else { [void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName, $true) }
+if ($item.State -eq "SysMainDisabled") {
+if ($mmSessionState.Verified -eq "Enabled") {
+[void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName + " [SysMain OFF]", $false)
+} elseif ($mmSessionState.Verified -eq "Disabled") {
+[void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName + " [SysMain OFF]", $false)
+} else {
+[void]$chkList.Items.Add("[ SYSMAIN OFF ] " + $item.UIDisplayName, $false)
 }
-$chkList.EndUpdate()
-if ($localData.Count -gt 0) {
-$targetIdx = if ($prevIdx -ge 0 -and $prevIdx -lt $localData.Count) { $prevIdx } else { 0 }
-$chkList.SelectedIndex = $targetIdx
-$lblItemNote.Text = [string]$localData[$targetIdx].Note
+} elseif ($item.State -eq "Unavailable") {
+[void]$chkList.Items.Add("[ UNAVAILABLE ] " + $item.UIDisplayName, $false)
+} elseif ($item.IsOptimized) {
+[void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName, $false)
+} else {
+[void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName, $true)
+}
 }
 } finally {
-$modal.UseWaitCursor = $false
-[System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+$chkList.EndUpdate()
+}
+if ($localData.Count -gt 0) {
+$targetIdx = if ($PreferredIndex -ge 0 -and $PreferredIndex -lt $localData.Count) { $PreferredIndex } else { 0 }
+$chkList.SelectedIndex = $targetIdx
+$lblItemNote.Text = [string]$localData[$targetIdx].Note
+} else {
+$lblItemNote.Text = "No I/O or memory rules returned by audit scanner."
 }
 }.GetNewClosure())
-&$refreshData
-$btnEngage = New-UltixButton -Parent $modal -Text "Disable Power States" -X 15 -Y 332 -Width 195 -Height 38 -RGB @(150, 60, 60)
+$refreshData = ({
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$uiState.PrevIdx = $chkList.SelectedIndex
+$chkList.Items.Clear()
+$localData.Clear()
+[void]$chkList.Items.Add("[ SCANNING ] Querying PCIe ASPM, StorNVMe & MMAgent state...", $false)
+$lblItemNote.Text = "Auditing PCIe ASPM, StorNVMe APST and MMAgent compression in background thread..."
+Invoke-AsyncTask -ScriptBlock {
+return @(Get-HardwareState_NVMe)
+} -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$auditData = @($output | Where-Object { $null -ne $_ })
+& $renderAuditData $auditData $uiState.PrevIdx
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$chkList.Items.Clear()
+[void]$chkList.Items.Add("[ ERROR ] Failed to query I/O & MMAgent state.", $false)
+$lblItemNote.Text = "[ERROR] NVMe/MMAgent audit failed: $errText"
+Write-GUI "    [ERROR] NVMe/MMAgent background audit failed: $errText"
+}
+}.GetNewClosure())
+$btnEngage = New-UltixButton -Parent $modal -Text "Disable Power States" -X 15 -Y 360 -Width 195 -Height 38 -RGB @(150, 60, 60)
 $btnEngage.Anchor = 'Bottom, Left'
 $btnEngage.Add_Click({
 $applyQueue = @()
 for ($i = 0; $i -lt $chkList.Items.Count; $i++) {
-if ($chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
+if ($i -lt $localData.Count -and $chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
 }
-if ($applyQueue.Count -gt 0) {
-$modal.UseWaitCursor = $true
-[System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
-$res = $null
-try {
-$res = Invoke-ApplyNVMeTweaks -SelectedItems $applyQueue -PassThru
-} finally {
-$modal.UseWaitCursor = $false
-[System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
-}
-if ($null -ne $res -and $res.Failed -gt 0) {
-[System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) I/O or Memory rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Optimization Completed With Errors", "OK", "Warning")
-} else {
-[System.Windows.Forms.MessageBox]::Show("Selected I/O and Memory optimizations applied.`nReboot is required for PCIe/NVMe bus changes.", "Optimization Completed", "OK", "Information")
-}
-}
+if ($applyQueue.Count -eq 0) {
 &$refreshData
+return
+}
+$uiState.PrevIdx = $chkList.SelectedIndex
+$lblItemNote.Text = "Applying PCIe ASPM, StorNVMe APST and MMAgent settings in background thread..."
+Invoke-AsyncTask -ScriptBlock {
+param([array]$Queue)
+$res = Invoke-ApplyNVMeTweaks -SelectedItems $Queue -PassThru
+return [PSCustomObject]@{
+Result    = $res
+AuditData = @(Get-HardwareState_NVMe)
+}
+} -Arguments @(, [object[]]$applyQueue) -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+$res       = if ($null -ne $payload) { $payload.Result } else { $null }
+$auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+if ($null -ne $res -and -not [string]::IsNullOrWhiteSpace($res.MmVerified)) {
+$mmSessionState.Verified = $res.MmVerified
+}
+& $renderAuditData $auditData $uiState.PrevIdx
+if ($null -ne $res -and $res.Failed -gt 0) {
+[void]([System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) I/O or Memory rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Optimization Completed With Errors", "OK", "Warning"))
+} else {
+[void]([System.Windows.Forms.MessageBox]::Show("Selected I/O and Memory optimizations applied.`r`nReboot is required for PCIe/NVMe bus changes.", "Optimization Completed", "OK", "Information"))
+}
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$lblItemNote.Text = "[ERROR] NVMe/MMAgent apply failed: $errText"
+Write-GUI "    [ERROR] NVMe/MMAgent apply background task failed: $errText"
+[void]([System.Windows.Forms.MessageBox]::Show("Failed to apply I/O and Memory optimizations:`r`n$errText", "Optimization Error", "OK", "Error"))
+}
 }.GetNewClosure())
-$btnRevert = New-UltixButton -Parent $modal -Text "Restore OS Defaults" -X 218 -Y 332 -Width 185 -Height 38 -RGB @(100, 100, 100)
+$btnRevert = New-UltixButton -Parent $modal -Text "Restore OS Defaults" -X 218 -Y 360 -Width 185 -Height 38 -RGB @(100, 100, 100)
 $btnRevert.Anchor = 'Bottom, Left'
 $btnRevert.Add_Click({
-$revertErrors = [System.Collections.Generic.List[string]]::new()
-$busChanged   = $false
-$modal.UseWaitCursor = $true
-[System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
-try {
+$uiState.PrevIdx = $chkList.SelectedIndex
+$lblItemNote.Text = "Restoring default PCIe ASPM, StorNVMe APST and MMAgent settings in background thread..."
+Invoke-AsyncTask -ScriptBlock {
+$revertErrors          = [System.Collections.Generic.List[string]]::new()
+$busChanged            = $false
+$smTemporarilyUnlocked = $false
+$mmVerified            = $null
 $pciPath = "HKLM:\SYSTEM\CurrentControlSet\Services\PCI\Parameters"
 try {
 $hadAspm = ($null -ne (Get-ItemProperty -LiteralPath $pciPath -Name "DisableASPM" -ErrorAction SilentlyContinue).DisableASPM)
@@ -20057,60 +21108,76 @@ if ($hadIdle) { $busChanged = $true }
 $revertErrors.Add("IdlePowerMode: $($_.Exception.Message)")
 Write-GUI "    [!] Failed to remove StorNVMe IdlePowerMode: $($_.Exception.Message)"
 }
-$smReg   = "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain"
-$smStart = (Get-ItemProperty -LiteralPath $smReg -Name "Start" -ErrorAction SilentlyContinue).Start
-$smTemporarilyUnlocked = $false
-try {
-if ($smStart -eq 4) {
-Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 3 -Module "Z7_Hardware"
-$smTemporarilyUnlocked = $true
+$mmRes = Set-UltixMemoryCompression -Mode Enable -Module "Z7_Hardware"
+$smTemporarilyUnlocked = $mmRes.WasSysMainUnlocked
+if (-not [string]::IsNullOrEmpty($mmRes.ActionError)) {
+$revertErrors.Add("MMAgent: $($mmRes.ActionError)")
+Write-GUI "    [!] Failed to restore System Memory Compression (MMAgent): $($mmRes.ActionError)"
+} else {
+$mmVerified = $mmRes.VerifiedState
 }
-[void](Invoke-UltixStep -Command "Enable-MMAgent -MemoryCompression" -Action {
-Enable-MMAgent -MemoryCompression -ErrorAction Stop
-} -SuccessOutput "Restored System Memory Compression" -Module "Z7_Hardware")
-} catch {
-$revertErrors.Add("MMAgent: $($_.Exception.Message)")
-Write-GUI "    [!] Failed to restore System Memory Compression (MMAgent): $($_.Exception.Message)"
-} finally {
-if ($smTemporarilyUnlocked) {
-try {
-Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 4 -Module "Z7_Hardware"
-[void](Stop-UltixService -ServiceName "SysMain" -Module "Z7_Hardware")
-} catch {
-$revertErrors.Add("SysMain re-lock: $($_.Exception.Message)")
-Write-GUI "    [!] Failed to re-lock SysMain after MMAgent revert: $($_.Exception.Message)"
-}
-}
-}
-} finally {
-$modal.UseWaitCursor = $false
-[System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+if (-not [string]::IsNullOrEmpty($mmRes.RelockError)) {
+$revertErrors.Add("SysMain re-lock: $($mmRes.RelockError)")
+Write-GUI "    [!] Failed to re-lock SysMain after MMAgent revert: $($mmRes.RelockError)"
 }
 if ($busChanged) {
 Set-UltixRebootRequired -Reason "PCIe/NVMe"
 }
 if ($revertErrors.Count -eq 0) {
 Write-GUI " -> Restored default PCI ASPM, StorNVMe APST, and MMAgent settings."
-[System.Windows.Forms.MessageBox]::Show("Standard PCI/NVMe drivers and Memory Compression restored. Reboot is required to apply bus changes.", "Revert Completed", "OK", "Information")
 } else {
 Write-GUI " -> [!] I/O & Memory Revert completed with $($revertErrors.Count) error(s): $($revertErrors -join '; ')"
-[System.Windows.Forms.MessageBox]::Show("Revert finished with $($revertErrors.Count) error(s):`r`n`r`n$($revertErrors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning")
 }
+return [PSCustomObject]@{
+Errors             = @($revertErrors)
+MmVerified         = $mmVerified
+WasSysMainUnlocked = $smTemporarilyUnlocked
+AuditData          = @(Get-HardwareState_NVMe)
+}
+} -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+param($output)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$payload    = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+$errors     = if ($null -ne $payload -and $null -ne $payload.Errors) { @($payload.Errors) } else { @() }
+$smUnlocked = if ($null -ne $payload) { [bool]$payload.WasSysMainUnlocked } else { $false }
+$auditData  = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+if ($null -ne $payload -and -not [string]::IsNullOrWhiteSpace($payload.MmVerified)) {
+$mmSessionState.Verified = $payload.MmVerified
+}
+& $renderAuditData $auditData $uiState.PrevIdx
+if ($errors.Count -eq 0) {
+$mmSuffix = if ($smUnlocked) { "`r`nNote: SysMain was re-locked (Start=4), so Memory Compression stays dormant until SysMain is re-enabled." } else { "" }
+[void]([System.Windows.Forms.MessageBox]::Show("Standard PCI/NVMe drivers and Memory Compression restored. Reboot is required to apply bus changes.$mmSuffix", "Revert Completed", "OK", "Information"))
+} else {
+[void]([System.Windows.Forms.MessageBox]::Show("Revert finished with $($errors.Count) error(s):`r`n`r`n$($errors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning"))
+}
+} -OnError {
+param($err)
+if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+$errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+$lblItemNote.Text = "[ERROR] NVMe/MMAgent revert failed: $errText"
+Write-GUI "    [ERROR] NVMe/MMAgent revert background task failed: $errText"
+[void]([System.Windows.Forms.MessageBox]::Show("Failed to restore default I/O and Memory settings:`r`n$errText", "Revert Error", "OK", "Error"))
+}
+}.GetNewClosure())
+$btnRefresh = New-UltixButton -Parent $modal -Text "Refresh Audit" -X 411 -Y 360 -Width 135 -Height 38 -RGB @(60, 100, 150)
+$btnRefresh.Anchor = 'Bottom, Left'
+$btnRefresh.Add_Click({
+$mmSessionState.Verified = $null
 &$refreshData
 }.GetNewClosure())
-$btnRefresh = New-UltixButton -Parent $modal -Text "Refresh Audit" -X 411 -Y 332 -Width 135 -Height 38 -RGB @(60, 100, 150)
-$btnRefresh.Anchor = 'Bottom, Left'
-$btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
-$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 554 -Y 332 -Width 91 -Height 38 -RGB @(60, 60, 60)
+$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 554 -Y 360 -Width 95 -Height 38 -RGB @(60, 60, 60)
 $btnClose.Anchor = 'Bottom, Left'
 $btnClose.DialogResult = "Cancel"
 $modal.CancelButton = $btnClose
-$modal.Controls.AddRange(@($lblDesc, $chkList, $lblItemNote, $lblWarning))
+[void]$asyncControls.AddRange([System.Windows.Forms.Control[]]@($chkList, $btnEngage, $btnRevert, $btnRefresh))
+[void]$chkList.Items.Add("[ SCANNING ] Querying PCIe ASPM, StorNVMe & MMAgent state...", $false)
+$modal.Add_Shown({ &$refreshData }.GetNewClosure())
+$modal.Controls.AddRange(@($lblDesc, $lblWarning, $chkList))
 try {
-[void]$modal.ShowDialog($global:form)
+[void]$modal.ShowOwnedDialog()
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
 }
 }
 function Get-QuantumSchedulerInfo {
@@ -20147,32 +21214,24 @@ BoostDesc    = $boostStr
 }
 }
 function Show-QuantumSchedulerModal {
-$modal = New-Object System.Windows.Forms.Form
-$modal.Text = "WinUltix - Quantum Scheduler Matrix (Win32PrioritySeparation)"
-$modal.Size = New-Object System.Drawing.Size(760, 520)
-$modal.MinimumSize = New-Object System.Drawing.Size(760, 520)
-$modal.StartPosition = "CenterParent"
-$modal.FormBorderStyle = "FixedDialog"
-$modal.MaximizeBox = $false
-$modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30)
-$modal.ForeColor = [System.Drawing.Color]::White
-$modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-$localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-$fDesc      = New-Object System.Drawing.Font("Segoe UI", 9.5); [void]$localFonts.Add($fDesc)
-$fTelemetry = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fTelemetry)
-$fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-$fDetail    = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Italic); [void]$localFonts.Add($fDetail)
+$modal = New-UltixModalDialog -Title "WinUltix - Quantum Scheduler Matrix (Win32PrioritySeparation)" `
+-Width 760 -Height 520 -MinWidth 760 -MinHeight 520 -BorderStyle "FixedDialog" `
+-EngineeringNote "Select a quantum profile above to inspect its scheduler behavior." `
+-EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 96 -EngineeringNoteY 315
 $lblDesc = New-Object System.Windows.Forms.Label
 $lblDesc.Text = "Modifies HKLM\...\PriorityControl\Win32PrioritySeparation. The Windows kernel (PsChangeQuantumTable) applies changes INSTANTLY in real time without a reboot, allowing live A/B testing in games."
+$lblDesc.UseMnemonic = $false
 $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
-$lblDesc.Size = New-Object System.Drawing.Size(715, 38)
-$lblDesc.Font = $fDesc
+$lblDesc.Size = New-Object System.Drawing.Size(714, 38)
+$lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblDesc.Font = Get-UltixFont -Role "ModalDesc"
 $lblTelemetry = New-Object System.Windows.Forms.Label
+$lblTelemetry.UseMnemonic = $false
 $lblTelemetry.Location = New-Object System.Drawing.Point(15, 55)
-$lblTelemetry.Size = New-Object System.Drawing.Size(715, 72)
+$lblTelemetry.Size = New-Object System.Drawing.Size(714, 72)
 $lblTelemetry.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 20, 20)
 $lblTelemetry.ForeColor = [System.Drawing.Color]::LightGreen
-$lblTelemetry.Font = $fTelemetry
+$lblTelemetry.Font = Get-UltixFont -Role "ModalMonoBold"
 $lblTelemetry.BorderStyle = "FixedSingle"
 $lblTelemetry.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 6)
 $profiles = @(
@@ -20184,17 +21243,13 @@ $profiles = @(
 )
 $listBox = New-Object System.Windows.Forms.ListBox
 $listBox.Location = New-Object System.Drawing.Point(15, 140)
-$listBox.Size = New-Object System.Drawing.Size(715, 165)
+$listBox.Size = New-Object System.Drawing.Size(714, 165)
 $listBox.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
 $listBox.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
 $listBox.BorderStyle = "FixedSingle"
-$listBox.Font = $fList
+$listBox.Font = Get-UltixFont -Role "GridMono"
 foreach ($p in $profiles) { [void]$listBox.Items.Add($p.Name) }
-$lblDetail = New-Object System.Windows.Forms.Label
-$lblDetail.Location = New-Object System.Drawing.Point(15, 315)
-$lblDetail.Size = New-Object System.Drawing.Size(715, 45)
-$lblDetail.ForeColor = [System.Drawing.Color]::Silver
-$lblDetail.Font = $fDetail
+$lblDetail = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
 $refreshInfo = ({
 $info = Get-QuantumSchedulerInfo
 $lblTelemetry.Text = "ACTIVE KERNEL STATE : $($info.HexValue) ($($info.DecimalValue) dec) | 6-Bit Mask (AA|BB|CC): [$($info.BitMask)]`r`n" +
@@ -20209,7 +21264,7 @@ break
 }.GetNewClosure())
 $listBox.Add_SelectedIndexChanged({
 if ($listBox.SelectedIndex -ge 0) {
-$lblDetail.Text = "Engineering Note: " + $profiles[$listBox.SelectedIndex].Desc
+$lblDetail.Text = $profiles[$listBox.SelectedIndex].Desc
 }
 }.GetNewClosure())
 &$refreshInfo
@@ -20238,15 +21293,14 @@ Write-GUI "    [!] [LIVE QUANTUM] Failed to restore factory Win32PrioritySeparat
 }
 &$refreshInfo
 }.GetNewClosure())
-$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 610 -Y 425 -Width 120 -Height 38 -RGB @(60, 60, 60)
+$btnClose = New-UltixButton -Parent $modal -Text "Close" -X 609 -Y 425 -Width 120 -Height 38 -RGB @(60, 60, 60)
 $btnClose.DialogResult = "Cancel"
 $modal.CancelButton = $btnClose
-$modal.Controls.AddRange(@($lblDesc, $lblTelemetry, $listBox, $lblDetail))
+$modal.Controls.AddRange(@($lblDesc, $lblTelemetry, $listBox))
 try {
-[void]$modal.ShowDialog($global:form)
+[void]$modal.ShowOwnedDialog()
 } finally {
 $modal.Dispose()
-foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
 }
 }
 function Initialize-Z7UI {
@@ -20439,9 +21493,714 @@ if ($null -ne $f) { $f.Dispose() }
 $tab.Controls.AddRange(@($lblPreFlight, $lblTuners, $lblDiag, $lblDpcHeader, $lblTabDpc, $lblTabLegend))
 $TabControl.Controls.Add($tab)
 }
+function Export-WinUltixProfile {
+param([System.Windows.Forms.Control[]]$ControlsToDisable = @())
+$sfd = New-Object System.Windows.Forms.SaveFileDialog
+$sfd.Filter = "WinUltix Profile (*.json)|*.json"
+$sfd.Title = "Export WinUltix Configuration Snapshot"
+$sfd.FileName = "WinUltix_Profile_$($env:COMPUTERNAME)_$(Get-Date -Format 'yyyyMMdd').json"
+$sfd.InitialDirectory = [Environment]::GetFolderPath("Desktop")
+try {
+if ($sfd.ShowDialog($global:form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+$targetFile = $sfd.FileName
+} finally {
+$sfd.Dispose()
+}
+Write-GUI " -> Auditing live system state for JSON profile export (Background Thread)..."
+Update-Progress 10
+Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($targetFile) -ScriptBlock {
+param([string]$OutFile)
+$UltixSync.Progress = 15
+$regCategories = @(
+"Get-RegState_Taskbar", "Get-RegState_Explorer", "Get-RegState_Annoyances",
+"Get-RegState_Privacy", "Get-RegState_SystemBoot", "Get-RegState_Mouse", "Get-RegState_Gaming"
+)
+$activeRegTweaks = [System.Collections.Generic.List[string]]::new()
+foreach ($fn in $regCategories) {
+if (Get-Command $fn -ErrorAction SilentlyContinue) {
+foreach ($item in (& $fn)) {
+if (-not $item.IsDetected) {
+$activeRegTweaks.Add($item.UIDisplayName)
+}
+}
+}
+}
+$prioPath = "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl"
+$rawQuantum = (Get-ItemProperty -LiteralPath $prioPath -Name "Win32PrioritySeparation" -ErrorAction SilentlyContinue).Win32PrioritySeparation
+$exactQuantum = if ($null -ne $rawQuantum) { [int]$rawQuantum } else { 2 }
+$UltixSync.Progress = 40
+$customSrpMap = Get-UltixRegValueMap -Path "HKLM:\SOFTWARE\WinUltix\SRP"
+$activeSrpLocks = @()
+if (Get-Command Get-RegState_SRP -ErrorAction SilentlyContinue) {
+$activeSrpLocks = @(Get-RegState_SRP | Where-Object { -not $_.IsDetected } | Select-Object -ExpandProperty UIDisplayName)
+}
+$UltixSync.Progress = 60
+$svcSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($svcFn in @("Get-ServicesState_Light", "Get-ServicesState_Heavy")) {
+if (Get-Command $svcFn -ErrorAction SilentlyContinue) {
+foreach ($s in (& $svcFn)) {
+$svcName = if ($null -ne $s.ActionData) { [string]$s.ActionData.Name } else { "" }
+if (-not $s.IsDetected -and -not [string]::IsNullOrWhiteSpace($svcName) -and (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$svcName")) {
+[void]$svcSet.Add($svcName)
+}
+}
+}
+}
+$activeServices = @($svcSet)
+$activeTasks = @()
+if (Get-Command Get-TelemetryTasksState -ErrorAction SilentlyContinue) {
+$allScheduled = @(Get-ScheduledTask -ErrorAction SilentlyContinue)
+$activeTasks = @(Get-TelemetryTasksState | Where-Object {
+if ($_.IsDetected -or $null -eq $_.ActionData -or [string]::IsNullOrWhiteSpace($_.ActionData.TaskPath)) { return $false }
+$tp = [string]$_.ActionData.TaskPath
+@($allScheduled | Where-Object { $_.TaskPath -like $tp -and $_.State -eq 'Disabled' }).Count -gt 0
+} | Select-Object -ExpandProperty UIDisplayName)
+}
+$UltixSync.Progress = 75
+$activePowerDisplay = [System.Collections.Generic.List[string]]::new()
+if (Get-Command Get-PowerDisplayState -ErrorAction SilentlyContinue) {
+foreach ($pItem in (Get-PowerDisplayState)) {
+if (-not $pItem.IsDetected) {
+$cleanKey = ($pItem.UIDisplayName -replace '\s*\(Current[^)]*\)\s*$', '').Trim()
+$activePowerDisplay.Add($cleanKey)
+}
+}
+}
+$activeUsbLayers = [System.Collections.Generic.List[string]]::new()
+if (Get-Command Get-UsbSecurityState -ErrorAction SilentlyContinue) {
+foreach ($uItem in (Get-UsbSecurityState)) {
+if (-not $uItem.IsDetected -and $null -ne $uItem.ActionData.Layer) {
+$activeUsbLayers.Add([string]$uItem.ActionData.Layer)
+}
+}
+}
+$UltixSync.Progress = 90
+$hwSnapshot = if (Get-Command Export-UltixHardwareSnapshot -ErrorAction SilentlyContinue) {
+Export-UltixHardwareSnapshot
+} else {
+@{ AffinityLasso = @(); CPPCUnhidden = @(); TimerTweaks = @(); NVMeTweaks = @(); GlobalNetwork = @() }
+}
+$isStartMenuClean = $false
+if (Get-Command Get-StartMenuState -ErrorAction SilentlyContinue) {
+$smState = @(Get-StartMenuState) | Select-Object -First 1
+if ($null -ne $smState -and -not $smState.IsDetected) { $isStartMenuClean = $true }
+}
+$dnsProfile = $null
+$primaryNic = @(Get-UltixActiveNetworkAdapters) | Select-Object -First 1
+if ($null -ne $primaryNic -and $primaryNic.ProviderName -notin @("Default (DHCP)", "Custom")) {
+$dnsProfile = [ordered]@{
+Provider   = $primaryNic.ProviderName
+EnableDoH  = [bool]$primaryNic.IsDohActive
+EnableIPv6 = (-not [string]::IsNullOrWhiteSpace($primaryNic.StaticNameServerV6))
+}
+}
+$snapshot = [ordered]@{
+SchemaVersion           = "WinUltix_Snapshot_v1"
+AppVersion              = $AppVersion
+ExportTimestamp         = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+SourceMachine           = $env:COMPUTERNAME
+Win32PrioritySeparation = $exactQuantum
+StartMenuClean          = $isStartMenuClean
+DnsProfile              = $dnsProfile
+RegistryTweaks          = @($activeRegTweaks)
+PowerDisplayTweaks      = @($activePowerDisplay)
+UsbSecurityLocks        = @($activeUsbLayers)
+CustomSrpRoster         = $customSrpMap
+ActiveSrpLocks          = @($activeSrpLocks)
+DisabledServices        = @($activeServices)
+DisabledTasks           = @($activeTasks)
+AffinityLasso           = @($hwSnapshot.AffinityLasso)
+HardwareLocks           = [ordered]@{
+CPPCUnhidden  = @($hwSnapshot.CPPCUnhidden)
+TimerTweaks   = @($hwSnapshot.TimerTweaks)
+NVMeTweaks    = @($hwSnapshot.NVMeTweaks)
+GlobalNetwork = @($hwSnapshot.GlobalNetwork)
+}
+}
+[void](Invoke-UltixStep -Command "Export-WinUltixProfile -Path '$OutFile'" -Action {
+$snapshot | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $OutFile -Encoding UTF8 -Force -ErrorAction Stop
+} -SuccessOutput "Snapshot written ($($activeRegTweaks.Count) Reg, $($activePowerDisplay.Count) Pwr, $($activeUsbLayers.Count) USB, $($activeServices.Count) Svc)" -Module "PROFILE")
+$UltixSync.Progress = 100
+$hwCount = @($hwSnapshot.TimerTweaks).Count + @($hwSnapshot.NVMeTweaks).Count + @($hwSnapshot.CPPCUnhidden).Count + @($hwSnapshot.GlobalNetwork).Count
+return [PSCustomObject]@{
+UltixExportResult = $true
+FilePath          = $OutFile
+RegCount          = $activeRegTweaks.Count
+PwrCount          = $activePowerDisplay.Count
+UsbCount          = $activeUsbLayers.Count
+SvcCount          = $activeServices.Count
+AffCount          = @($hwSnapshot.AffinityLasso).Count
+HwCount           = $hwCount
+}
+} -OnComplete ({
+param($taskOut)
+Update-Progress 0
+$res = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixExportResult"
+if ($null -ne $res) {
+Write-GUI " -> [OK] Profile exported ($($res.RegCount) Reg, $($res.PwrCount) Power, $($res.UsbCount) USB, $($res.SvcCount) Svc, $($res.AffCount) Affinity, $($res.HwCount) HW Locks): $($res.FilePath)`n"
+}
+}.GetNewClosure())
+}
+function Show-WinUltixProfileImportModal {
+param([Parameter(Mandatory=$true)]$ProfileData)
+$categories = [System.Collections.Generic.List[PSCustomObject]]::new()
+$hasProp    = { param([string]$Name) return ($null -ne $ProfileData -and $null -ne $ProfileData.PSObject.Properties[$Name]) }
+$regList = @(if (& $hasProp "RegistryTweaks") { $ProfileData.RegistryTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+if ($regList.Count -gt 0) {
+$categories.Add([PSCustomObject]@{
+Key     = "RegistryTweaks"
+Title   = "Registry Tweaks (Shell, Privacy, Gaming)"
+Count   = "$($regList.Count) rules"
+Details = ($regList | ForEach-Object { " - $_" }) -join "`r`n"
+})
+}
+if ((& $hasProp "Win32PrioritySeparation") -and $null -ne $ProfileData.Win32PrioritySeparation) {
+$qVal = [int]$ProfileData.Win32PrioritySeparation
+$qHex = ("0x{0:X2}" -f $qVal)
+$categories.Add([PSCustomObject]@{
+Key     = "QuantumScheduler"
+Title   = "Quantum Scheduler (Win32PrioritySeparation)"
+Count   = $qHex
+Details = "Target value: Win32PrioritySeparation = $qHex ($qVal dec)`r`nRegistry path: HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl"
+})
+}
+$pwrList = @(if (& $hasProp "PowerDisplayTweaks") { $ProfileData.PowerDisplayTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+if ($pwrList.Count -gt 0) {
+$categories.Add([PSCustomObject]@{
+Key     = "PowerDisplay"
+Title   = "Power & Display Optimizations"
+Count   = "$($pwrList.Count) rules"
+Details = ($pwrList | ForEach-Object { " - $_" }) -join "`r`n"
+})
+}
+$usbList = @(if (& $hasProp "UsbSecurityLocks") { $ProfileData.UsbSecurityLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+if ($usbList.Count -gt 0) {
+$categories.Add([PSCustomObject]@{
+Key     = "UsbSecurity"
+Title   = "USB & BadUSB Perimeter Locks"
+Count   = "$($usbList.Count) layers"
+Details = ($usbList | ForEach-Object { " - Layer: $_" }) -join "`r`n"
+})
+}
+$srpList = @(if (& $hasProp "ActiveSrpLocks") { $ProfileData.ActiveSrpLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+$customSrpLines = [System.Collections.Generic.List[string]]::new()
+if ((& $hasProp "CustomSrpRoster") -and $null -ne $ProfileData.CustomSrpRoster) {
+foreach ($prop in $ProfileData.CustomSrpRoster.PSObject.Properties) {
+$customSrpLines.Add(" - [Custom] $($prop.Name) => $($prop.Value)")
+}
+}
+if ($srpList.Count -gt 0 -or $customSrpLines.Count -gt 0) {
+$srpDetail = [System.Collections.Generic.List[string]]::new()
+foreach ($s in $srpList) { $srpDetail.Add(" - $s") }
+foreach ($c in $customSrpLines) { $srpDetail.Add($c) }
+$categories.Add([PSCustomObject]@{
+Key     = "SrpLocks"
+Title   = "SRP + IFEO Execution Locks"
+Count   = "$($srpList.Count) active"
+Details = $srpDetail -join "`r`n"
+})
+}
+$svcList = @(if (& $hasProp "DisabledServices") { $ProfileData.DisabledServices | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+if ($svcList.Count -gt 0) {
+$categories.Add([PSCustomObject]@{
+Key     = "Services"
+Title   = "Disabled System Services"
+Count   = "$($svcList.Count) svcs"
+Details = ($svcList | Sort-Object | ForEach-Object { " - $_" }) -join "`r`n"
+})
+}
+$tskList = @(if (& $hasProp "DisabledTasks") { $ProfileData.DisabledTasks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+if ($tskList.Count -gt 0) {
+$categories.Add([PSCustomObject]@{
+Key     = "Tasks"
+Title   = "Disabled Telemetry Scheduled Tasks"
+Count   = "$($tskList.Count) groups"
+Details = ($tskList | ForEach-Object { " - $_" }) -join "`r`n"
+})
+}
+if ((& $hasProp "StartMenuClean") -and $ProfileData.StartMenuClean -eq $true) {
+$categories.Add([PSCustomObject]@{
+Key     = "StartMenu"
+Title   = "Start Menu 3-Icon Clean Layout"
+Count   = "Enabled"
+Details = "Compiles native 3-icon start2.bin layout (Edge, Settings, Explorer), sets AllAppsViewMode=2, and archives start2_backup.bin."
+})
+}
+if ((& $hasProp "DnsProfile") -and $null -ne $ProfileData.DnsProfile -and $null -ne $ProfileData.DnsProfile.PSObject.Properties["Provider"] -and -not [string]::IsNullOrWhiteSpace($ProfileData.DnsProfile.Provider)) {
+$dp = $ProfileData.DnsProfile
+$dnsInfo = "Provider    : $($dp.Provider)`r`nNative DoH  : $(if($dp.EnableDoH){'Enabled'}else{'Disabled'})`r`nIPv6 DNS    : $(if($dp.EnableIPv6){'Enabled'}else{'Disabled'})"
+$categories.Add([PSCustomObject]@{
+Key     = "DnsProfile"
+Title   = "DNS & Native DoH Profile"
+Count   = ($dp.Provider -replace '\s*\([^)]*\)$', '')
+Details = $dnsInfo
+})
+}
+$affList = @(if (& $hasProp "AffinityLasso") { $ProfileData.AffinityLasso | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
+if ($affList.Count -gt 0) {
+$categories.Add([PSCustomObject]@{
+Key     = "AffinityLasso"
+Title   = "CPU Affinity Lasso Roster"
+Count   = "$($affList.Count) apps"
+Details = ($affList | Sort-Object | ForEach-Object { " - $_" }) -join "`r`n"
+})
+}
+$hwDetail = [System.Collections.Generic.List[string]]::new()
+if ((& $hasProp "HardwareLocks") -and $null -ne $ProfileData.HardwareLocks) {
+$hl = $ProfileData.HardwareLocks
+if ($null -ne $hl.PSObject.Properties["CPPCUnhidden"])  { foreach ($x in @($hl.CPPCUnhidden))  { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [CPPC] Unhide: $x") } } }
+if ($null -ne $hl.PSObject.Properties["TimerTweaks"])   { foreach ($x in @($hl.TimerTweaks))   { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [Timer] $x") } } }
+if ($null -ne $hl.PSObject.Properties["NVMeTweaks"])    { foreach ($x in @($hl.NVMeTweaks))    { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [NVMe/IO] $x") } } }
+if ($null -ne $hl.PSObject.Properties["GlobalNetwork"]) { foreach ($x in @($hl.GlobalNetwork)) { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [TCP] $x") } } }
+}
+if ($hwDetail.Count -gt 0) {
+$categories.Add([PSCustomObject]@{
+Key     = "HardwareLocks"
+Title   = "Hardware Locks (CPPC / Timer / NVMe / TCP)"
+Count   = "$($hwDetail.Count) locks"
+Details = $hwDetail -join "`r`n"
+})
+}
+$modal = New-UltixModalDialog -Title "WinUltix - Inspect & Select Profile Categories to Import" -Width 860 -Height 620 -MinWidth 820 -MinHeight 520
+$srcMachine = if ((& $hasProp "SourceMachine") -and $ProfileData.SourceMachine) { [string]$ProfileData.SourceMachine } else { "Unknown" }
+$srcVer     = if ((& $hasProp "AppVersion") -and $ProfileData.AppVersion) { [string]$ProfileData.AppVersion } else { "Unknown" }
+$srcTs      = if ((& $hasProp "ExportTimestamp") -and $ProfileData.ExportTimestamp) { [string]$ProfileData.ExportTimestamp } else { "Unknown" }
+$lblMeta = New-Object System.Windows.Forms.Label
+$lblMeta.Text = "Snapshot: $srcMachine  |  App: $srcVer  |  Exported: $srcTs`r`nZero Black Boxes: Click any category on the left to inspect its exact items, and uncheck anything you want to skip."
+$lblMeta.UseMnemonic = $false
+$lblMeta.Location = New-Object System.Drawing.Point(15, 10)
+$lblMeta.Size = New-Object System.Drawing.Size(815, 38)
+$lblMeta.Font = Get-UltixFont -Role "ModalDesc"
+$lblMeta.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+$lblMeta.Anchor = 'Top, Left, Right'
+$btnSelAll = New-Object System.Windows.Forms.Button
+$btnSelAll.Text = "Select All"
+$btnSelAll.UseMnemonic = $false
+$btnSelAll.Location = New-Object System.Drawing.Point(15, 54)
+$btnSelAll.Size = New-Object System.Drawing.Size(110, 28)
+$btnSelAll.BackColor = [System.Drawing.Color]::FromArgb(255, 50, 53, 58)
+$btnSelAll.ForeColor = [System.Drawing.Color]::White
+$btnSelAll.FlatStyle = "Flat"
+$btnSelAll.Font = Get-UltixFittedFont -Control $btnSelAll -Role "ToolbarButton"
+$btnSelAll.Enabled = ($categories.Count -gt 0)
+$btnSelNone = New-Object System.Windows.Forms.Button
+$btnSelNone.Text = "Deselect All"
+$btnSelNone.UseMnemonic = $false
+$btnSelNone.Location = New-Object System.Drawing.Point(132, 54)
+$btnSelNone.Size = New-Object System.Drawing.Size(115, 28)
+$btnSelNone.BackColor = [System.Drawing.Color]::FromArgb(255, 50, 53, 58)
+$btnSelNone.ForeColor = [System.Drawing.Color]::White
+$btnSelNone.FlatStyle = "Flat"
+$btnSelNone.Font = Get-UltixFittedFont -Control $btnSelNone -Role "ToolbarButton"
+$btnSelNone.Enabled = ($categories.Count -gt 0)
+$lblPreviewHdr = New-Object System.Windows.Forms.Label
+$lblPreviewHdr.Text = "Category Contents Preview:"
+$lblPreviewHdr.UseMnemonic = $false
+$lblPreviewHdr.Location = New-Object System.Drawing.Point(415, 59)
+$lblPreviewHdr.Size = New-Object System.Drawing.Size(415, 20)
+$lblPreviewHdr.Font = Get-UltixFont -Role "ModalLabel"
+$lblPreviewHdr.ForeColor = [System.Drawing.Color]::LightSkyBlue
+$lblPreviewHdr.Anchor = 'Top, Left, Right'
+$lvCats = New-Object System.Windows.Forms.ListView
+$lvCats.Location = New-Object System.Drawing.Point(15, 88)
+$lvCats.Size = New-Object System.Drawing.Size(390, 428)
+$lvCats.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
+$lvCats.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+$lvCats.BorderStyle = "FixedSingle"
+$lvCats.Font = Get-UltixFont -Role "GridText"
+$lvCats.View = [System.Windows.Forms.View]::Details
+$lvCats.CheckBoxes = $true
+$lvCats.FullRowSelect = $true
+$lvCats.GridLines = $false
+$lvCats.Anchor = 'Top, Bottom, Left'
+Enable-UltixDoubleBuffer -Control $lvCats
+[void]$lvCats.Columns.Add("Category", 275)
+[void]$lvCats.Columns.Add("Scope", 92)
+$txtPreview = New-Object System.Windows.Forms.TextBox
+$txtPreview.Location = New-Object System.Drawing.Point(415, 88)
+$txtPreview.Size = New-Object System.Drawing.Size(415, 428)
+$txtPreview.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
+$txtPreview.ForeColor = [System.Drawing.Color]::FromArgb(255, 210, 222, 235)
+$txtPreview.BorderStyle = "FixedSingle"
+$txtPreview.Multiline = $true
+$txtPreview.ReadOnly = $true
+$txtPreview.WordWrap = $false
+$txtPreview.ScrollBars = "Both"
+$txtPreview.Font = Get-UltixFont -Role "ModalMono"
+$txtPreview.Anchor = 'Top, Bottom, Left, Right'
+$bgEven = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
+$bgOdd  = [System.Drawing.Color]::FromArgb(255, 36, 39, 45)
+for ($i = 0; $i -lt $categories.Count; $i++) {
+$cat = $categories[$i]
+$it = New-Object System.Windows.Forms.ListViewItem($cat.Title)
+[void]$it.SubItems.Add($cat.Count)
+$it.Tag = $cat
+$it.Checked = $true
+$it.BackColor = if (($i % 2) -eq 0) { $bgEven } else { $bgOdd }
+[void]$lvCats.Items.Add($it)
+}
+if ($lvCats.Items.Count -gt 0) {
+$lvCats.Items[0].Selected = $true
+$lblPreviewHdr.Text = "Contents: $($categories[0].Title) ($($categories[0].Count))"
+$txtPreview.Text = $categories[0].Details
+} else {
+$txtPreview.Text = "This JSON snapshot contains zero active settings to import."
+}
+$lvCats.Add_SelectedIndexChanged({
+if ($lvCats.SelectedItems.Count -gt 0 -and $null -ne $lvCats.SelectedItems[0].Tag) {
+$cObj = $lvCats.SelectedItems[0].Tag
+$lblPreviewHdr.Text = "Contents: $($cObj.Title) ($($cObj.Count))"
+$txtPreview.Text = $cObj.Details
+}
+}.GetNewClosure())
+$btnSelAll.Add_Click({
+$lvCats.BeginUpdate()
+foreach ($it in $lvCats.Items) { $it.Checked = $true }
+$lvCats.EndUpdate()
+}.GetNewClosure())
+$btnSelNone.Add_Click({
+$lvCats.BeginUpdate()
+foreach ($it in $lvCats.Items) { $it.Checked = $false }
+$lvCats.EndUpdate()
+}.GetNewClosure())
+$btnImport = New-Object System.Windows.Forms.Button
+$btnImport.Text = "Import Selected Categories"
+$btnImport.UseMnemonic = $false
+$btnImport.Location = New-Object System.Drawing.Point(15, 530)
+$btnImport.Size = New-Object System.Drawing.Size(390, 38)
+$btnImport.BackColor = [System.Drawing.Color]::FromArgb(255, 150, 60, 60)
+$btnImport.ForeColor = [System.Drawing.Color]::White
+$btnImport.FlatStyle = "Flat"
+$btnImport.Font = Get-UltixFittedFont -Control $btnImport -Role "ModalAction"
+$btnImport.DialogResult = [System.Windows.Forms.DialogResult]::OK
+$btnImport.Enabled = ($categories.Count -gt 0)
+$btnImport.Anchor = 'Bottom, Left'
+$btnCancel = New-Object System.Windows.Forms.Button
+$btnCancel.Text = "Cancel"
+$btnCancel.UseMnemonic = $false
+$btnCancel.Location = New-Object System.Drawing.Point(415, 530)
+$btnCancel.Size = New-Object System.Drawing.Size(415, 38)
+$btnCancel.BackColor = [System.Drawing.Color]::FromArgb(255, 60, 60, 60)
+$btnCancel.ForeColor = [System.Drawing.Color]::White
+$btnCancel.FlatStyle = "Flat"
+$btnCancel.Font = Get-UltixFittedFont -Control $btnCancel -Role "ModalAction"
+$btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+$btnCancel.Anchor = 'Bottom, Left, Right'
+$modal.Controls.AddRange(@($lblMeta, $btnSelAll, $btnSelNone, $lblPreviewHdr, $lvCats, $txtPreview, $btnImport, $btnCancel))
+$modal.CancelButton = $btnCancel
+try {
+$dlgRes = Show-UltixModalDialog -Form $modal
+if ($dlgRes -eq [System.Windows.Forms.DialogResult]::OK) {
+$chosen = [System.Collections.Generic.List[string]]::new()
+foreach ($it in $lvCats.Items) {
+if ($it.Checked -and $null -ne $it.Tag) {
+$chosen.Add([string]$it.Tag.Key)
+}
+}
+return @($chosen)
+}
+return $null
+} finally {
+$modal.Dispose()
+}
+}
+function Import-WinUltixProfile {
+param([System.Windows.Forms.Control[]]$ControlsToDisable = @())
+$ofd = New-Object System.Windows.Forms.OpenFileDialog
+$ofd.Filter = "WinUltix Profile (*.json)|*.json"
+$ofd.Title = "Import WinUltix Configuration Snapshot"
+$ofd.InitialDirectory = [Environment]::GetFolderPath("Desktop")
+try {
+if ($ofd.ShowDialog($global:form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+$sourceFile = $ofd.FileName
+} finally {
+$ofd.Dispose()
+}
+try {
+$rawJson = Get-Content -LiteralPath $sourceFile -Raw -Encoding UTF8 -ErrorAction Stop
+$profileData = $rawJson | ConvertFrom-Json -ErrorAction Stop
+if ($profileData.SchemaVersion -ne "WinUltix_Snapshot_v1") {
+throw "Unsupported or corrupted WinUltix profile schema."
+}
+} catch {
+Write-GUI " -> [!] Profile import failed: $($_.Exception.Message)`n"
+return
+}
+$selectedCats = Show-WinUltixProfileImportModal -ProfileData $profileData
+if ($null -eq $selectedCats -or $selectedCats.Count -eq 0) {
+Write-GUI " -> Profile import cancelled.`n"
+return
+}
+Write-GUI "=== IMPORTING $($selectedCats.Count) CATEGORY(IES) FROM $($profileData.SourceMachine) (Background Thread) ==="
+Update-Progress 5
+Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($profileData, @($selectedCats)) -ScriptBlock {
+param($Snapshot, [string[]]$SelectedCategories)
+$UltixSync.TrackFailureLogs  = $true
+$UltixSync.ExplorerRestarted = $false
+$catSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($ck in $SelectedCategories) { [void]$catSet.Add($ck) }
+$importCtx = @{
+ModifiedRegItems  = @()
+DidClearStartMenu = $false
+CategoryErrors    = 0
+FailedCategories  = [System.Collections.Generic.List[string]]::new()
+}
+$UltixSync.Progress = 10
+$invokeCategory = {
+param([string]$CategoryLabel, [scriptblock]$Action)
+$savedProg = $UltixSync.Progress
+$UltixSync.LockProgress = $true
+$hadCatErr = $false
+try {
+[void](& $Action)
+} catch {
+$hadCatErr = $true
+$importCtx.CategoryErrors++
+$errDetail = $_.Exception.Message
+if ($null -ne $_.Exception.InnerException -and -not [string]::IsNullOrWhiteSpace($_.Exception.InnerException.Message)) {
+$errDetail = $_.Exception.InnerException.Message
+}
+$UltixSync.Logs.Enqueue("  [ERROR] Category '$CategoryLabel' failed: $errDetail")
+Write-UltixExpertResult -OutputText "Category '$CategoryLabel' failed: $errDetail" -ExitCode 1 -Module "PROFILE"
+} finally {
+$UltixSync.Progress     = $savedProg
+$UltixSync.LockProgress = $false
+}
+if ($null -ne $UltixSync.NestedErrors) {
+$nestedErr = $null
+while ($UltixSync.NestedErrors.TryDequeue([ref]$nestedErr)) {
+$hadCatErr = $true
+$importCtx.CategoryErrors++
+}
+}
+if ($hadCatErr -and -not $importCtx.FailedCategories.Contains($CategoryLabel)) {
+$importCtx.FailedCategories.Add($CategoryLabel)
+}
+}
+if ($catSet.Contains("SrpLocks") -and $null -ne $Snapshot.CustomSrpRoster) {
+& $invokeCategory "SrpLocks (Custom Roster)" {
+$customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
+foreach ($prop in $Snapshot.CustomSrpRoster.PSObject.Properties) {
+Set-UltixRegValue -Path $customSrpKey -Name $prop.Name -Value $prop.Value -Type String -Module "PROFILE"
+}
+}
+}
+if ($catSet.Contains("RegistryTweaks") -and @($Snapshot.RegistryTweaks).Count -gt 0) {
+& $invokeCategory "RegistryTweaks" {
+$targetSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($t in $Snapshot.RegistryTweaks) { [void]$targetSet.Add([string]$t) }
+$allRegStates = [System.Collections.Generic.List[object]]::new()
+foreach ($fn in @("Get-RegState_Taskbar", "Get-RegState_Explorer", "Get-RegState_Annoyances", "Get-RegState_Privacy", "Get-RegState_SystemBoot", "Get-RegState_Mouse", "Get-RegState_Gaming")) {
+if (Get-Command $fn -ErrorAction SilentlyContinue) {
+foreach ($st in (& $fn)) { $allRegStates.Add($st) }
+}
+}
+$toApplyReg = @($allRegStates | Where-Object {
+$targetSet.Contains($_.UIDisplayName) -and $_.IsDetected -and $_.ActionData.Name -ne "Win32PrioritySeparation"
+})
+if ($toApplyReg.Count -gt 0) {
+if (Get-Command Invoke-ApplyRegistry -ErrorAction SilentlyContinue) {
+Invoke-ApplyRegistry -SelectedItems $toApplyReg -CategoryName "Imported Profile" -Operation "Apply"
+$importCtx.ModifiedRegItems = $toApplyReg
+} else {
+$UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyRegistry' - RegistryTweaks skipped.")
+Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyRegistry'" -ExitCode 1 -Module "PROFILE"
+}
+}
+}
+}
+if ($catSet.Contains("QuantumScheduler") -and $null -ne $Snapshot.PSObject.Properties["Win32PrioritySeparation"] -and $null -ne $Snapshot.Win32PrioritySeparation) {
+& $invokeCategory "QuantumScheduler" {
+$savedQuantum = [int]$Snapshot.Win32PrioritySeparation
+$prioKey = "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl"
+Set-UltixRegValue -Path $prioKey -Name "Win32PrioritySeparation" -Value $savedQuantum -Type DWord -Module "PROFILE"
+$UltixSync.Logs.Enqueue((" -> Restored Quantum Scheduler (Win32PrioritySeparation = 0x{0:X2} / {0} dec)." -f $savedQuantum))
+}
+}
+$UltixSync.Progress = 35
+if ($catSet.Contains("PowerDisplay") -and $null -ne $Snapshot.PSObject.Properties["PowerDisplayTweaks"] -and @($Snapshot.PowerDisplayTweaks).Count -gt 0 -and (Get-Command Get-PowerDisplayState -ErrorAction SilentlyContinue)) {
+& $invokeCategory "PowerDisplay" {
+$pwrSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($p in $Snapshot.PowerDisplayTweaks) {
+[void]$pwrSet.Add((([string]$p) -replace '\s*\(Current[^)]*\)\s*$', '').Trim())
+}
+$toApplyPwr = @(Get-PowerDisplayState | Where-Object {
+$cleanName = ($_.UIDisplayName -replace '\s*\(Current[^)]*\)\s*$', '').Trim()
+$pwrSet.Contains($cleanName) -and $_.IsDetected
+})
+if ($toApplyPwr.Count -gt 0) {
+if (Get-Command Invoke-ApplyPowerDisplay -ErrorAction SilentlyContinue) {
+Invoke-ApplyPowerDisplay -SelectedItems $toApplyPwr -Operation "Apply"
+} else {
+$UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyPowerDisplay' - PowerDisplay skipped.")
+Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyPowerDisplay'" -ExitCode 1 -Module "PROFILE"
+}
+}
+}
+}
+$UltixSync.Progress = 50
+if ($catSet.Contains("UsbSecurity") -and $null -ne $Snapshot.PSObject.Properties["UsbSecurityLocks"] -and @($Snapshot.UsbSecurityLocks).Count -gt 0 -and (Get-Command Get-UsbSecurityState -ErrorAction SilentlyContinue)) {
+& $invokeCategory "UsbSecurity" {
+$usbSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($u in $Snapshot.UsbSecurityLocks) { [void]$usbSet.Add([string]$u) }
+$toApplyUsb = @(Get-UsbSecurityState | Where-Object {
+($usbSet.Contains($_.ActionData.Layer) -or $usbSet.Contains($_.UIDisplayName)) -and $_.IsDetected
+})
+if ($toApplyUsb.Count -gt 0) {
+if (Get-Command Invoke-ApplyUsbSecurity -ErrorAction SilentlyContinue) {
+Invoke-ApplyUsbSecurity -SelectedItems $toApplyUsb -Operation "Apply"
+} else {
+$UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyUsbSecurity' - UsbSecurity skipped.")
+Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyUsbSecurity'" -ExitCode 1 -Module "PROFILE"
+}
+}
+}
+}
+$UltixSync.Progress = 65
+if ($catSet.Contains("SrpLocks") -and @($Snapshot.ActiveSrpLocks).Count -gt 0 -and (Get-Command Get-RegState_SRP -ErrorAction SilentlyContinue)) {
+& $invokeCategory "SrpLocks" {
+$srpSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($s in $Snapshot.ActiveSrpLocks) { [void]$srpSet.Add([string]$s) }
+$toApplySrp = @(Get-RegState_SRP | Where-Object { $srpSet.Contains($_.UIDisplayName) -and $_.IsDetected })
+if ($toApplySrp.Count -gt 0) {
+if (Get-Command Invoke-ApplySRP -ErrorAction SilentlyContinue) {
+Invoke-ApplySRP -SelectedItems $toApplySrp -Operation "Apply"
+} else {
+$UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplySRP' - SrpLocks skipped.")
+Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplySRP'" -ExitCode 1 -Module "PROFILE"
+}
+}
+}
+}
+$UltixSync.Progress = 80
+if ($catSet.Contains("Services") -and @($Snapshot.DisabledServices).Count -gt 0) {
+& $invokeCategory "Services" {
+$svcTargetSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($sv in $Snapshot.DisabledServices) { [void]$svcTargetSet.Add([string]$sv) }
+$mergedSvcCatalog = [System.Collections.Generic.List[object]]::new()
+$seenSvcNames     = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($svcFn in @("Get-ServicesState_Light", "Get-ServicesState_Heavy")) {
+if (Get-Command $svcFn -ErrorAction SilentlyContinue) {
+foreach ($sObj in (& $svcFn)) {
+if ($seenSvcNames.Add([string]$sObj.ActionData.Name)) {
+$mergedSvcCatalog.Add($sObj)
+}
+}
+}
+}
+$toApplySvc = @($mergedSvcCatalog | Where-Object { $svcTargetSet.Contains($_.ActionData.Name) -and $_.IsDetected })
+if ($toApplySvc.Count -gt 0) {
+if (Get-Command Invoke-ApplyServices -ErrorAction SilentlyContinue) {
+Invoke-ApplyServices -SelectedItems $toApplySvc -ProfileName "Imported Profile" -Operation "Apply"
+} else {
+$UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyServices' - Services skipped.")
+Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyServices'" -ExitCode 1 -Module "PROFILE"
+}
+}
+}
+}
+if ($catSet.Contains("Tasks") -and @($Snapshot.DisabledTasks).Count -gt 0 -and (Get-Command Get-TelemetryTasksState -ErrorAction SilentlyContinue)) {
+& $invokeCategory "Tasks" {
+$taskSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($tk in $Snapshot.DisabledTasks) { [void]$taskSet.Add([string]$tk) }
+$toApplyTasks = @(Get-TelemetryTasksState | Where-Object { $taskSet.Contains($_.UIDisplayName) -and $_.IsDetected })
+if ($toApplyTasks.Count -gt 0) {
+if (Get-Command Invoke-ApplyTasks -ErrorAction SilentlyContinue) {
+Invoke-ApplyTasks -SelectedItems $toApplyTasks -Operation "Apply"
+} else {
+$UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyTasks' - Tasks skipped.")
+Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyTasks'" -ExitCode 1 -Module "PROFILE"
+}
+}
+}
+}
+$UltixSync.Progress = 90
+if ($catSet.Contains("StartMenu") -and $null -ne $Snapshot.PSObject.Properties["StartMenuClean"] -and $Snapshot.StartMenuClean -eq $true -and (Get-Command Clear-StartMenu -ErrorAction SilentlyContinue)) {
+& $invokeCategory "StartMenu" {
+if (Get-Command Get-StartMenuState -ErrorAction SilentlyContinue) {
+$smCur = @(Get-StartMenuState) | Select-Object -First 1
+if ($null -ne $smCur -and $smCur.IsDetected) {
+$UltixSync.ExplorerRestarted = $false
+[void](Clear-StartMenu -Operation "Apply")
+if ($UltixSync.ExplorerRestarted -eq $true) {
+$importCtx.DidClearStartMenu = $true
+}
+}
+} else {
+$UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Get-StartMenuState' - StartMenu skipped.")
+Write-UltixExpertResult -OutputText "Missing function 'Get-StartMenuState'" -ExitCode 1 -Module "PROFILE"
+}
+}
+}
+if ($catSet.Contains("DnsProfile") -and $null -ne $Snapshot.PSObject.Properties["DnsProfile"] -and $null -ne $Snapshot.DnsProfile -and -not [string]::IsNullOrWhiteSpace($Snapshot.DnsProfile.Provider) -and (Get-Command Set-CustomDNS -ErrorAction SilentlyContinue)) {
+& $invokeCategory "DnsProfile" {
+Set-CustomDNS -Provider ([string]$Snapshot.DnsProfile.Provider) -EnableDoH ([bool]$Snapshot.DnsProfile.EnableDoH) -EnableIPv6 ([bool]$Snapshot.DnsProfile.EnableIPv6)
+}
+}
+$wantAff = $catSet.Contains("AffinityLasso")
+$wantHw  = $catSet.Contains("HardwareLocks")
+if ($wantAff -or $wantHw) {
+& $invokeCategory "Hardware & Affinity" {
+$filteredHwSnapshot = [PSCustomObject]@{
+AffinityLasso = if ($wantAff) { @($Snapshot.AffinityLasso) } else { @() }
+HardwareLocks = if ($wantHw)  { $Snapshot.HardwareLocks }      else { $null }
+}
+if (Get-Command Import-UltixHardwareSnapshot -ErrorAction SilentlyContinue) {
+Import-UltixHardwareSnapshot -ProfileData $filteredHwSnapshot
+} elseif ($wantAff -and @($Snapshot.AffinityLasso).Count -gt 0) {
+$affPath = "HKCU:\Software\WinUltix\AffinityLasso"
+foreach ($exe in $Snapshot.AffinityLasso) {
+Set-UltixRegValue -Path $affPath -Name $exe -Value 1 -Type DWord -Module "PROFILE"
+}
+$UltixSync.Logs.Enqueue(" -> Restored $(@($Snapshot.AffinityLasso).Count) process(es) to Affinity Lasso roster.")
+}
+}
+}
+$UltixSync.Progress = 100
+return [PSCustomObject]@{
+UltixImportResult  = $true
+ModifiedRegItems   = @($importCtx.ModifiedRegItems)
+DidClearStartMenu  = [bool]$importCtx.DidClearStartMenu
+CategoryErrors     = [int]$importCtx.CategoryErrors
+FailedCategories   = @($importCtx.FailedCategories)
+SyncRef            = $UltixSync
+}
+} -OnComplete ({
+param($taskOut)
+Update-Progress 0
+$resObj = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixImportResult"
+if ($null -ne $resObj -and @($resObj.ModifiedRegItems).Count -gt 0) {
+if ($resObj.DidClearStartMenu) {
+try {
+[void](Invoke-UltixStep -Command "[WinUltix.ShellInterop]::BroadcastShellRefresh()" -Action {
+[WinUltix.ShellInterop]::BroadcastShellRefresh()
+} -SuccessOutput "Broadcasted WM_SETTINGCHANGE & SHChangeNotify" -Module "PROFILE")
+} catch {
+Write-GUI "    [!] Shell broadcast refresh failed: $($_.Exception.Message)"
+}
+$needsSearch = @($resObj.ModifiedRegItems | Where-Object { $null -ne $_.ActionData -and $_.ActionData.RestartSearch -eq $true }).Count -gt 0
+if ($needsSearch) { [void](Stop-UltixProcess -Name "SearchHost" -Module "PROFILE") }
+} else {
+Update-ShellEnvironment -ModifiedItems $resObj.ModifiedRegItems -Module "PROFILE"
+}
+}
+Update-DNSLabel
+$catErrs  = if ($null -ne $resObj) { [int]$resObj.CategoryErrors } else { 0 }
+$itemErrs = if ($null -ne $resObj -and $null -ne $resObj.SyncRef) { [int]$resObj.SyncRef.TrackedFailures } else { 0 }
+if (($catErrs + $itemErrs) -gt 0) {
+if ($null -ne $resObj -and @($resObj.FailedCategories).Count -gt 0) {
+Write-GUI "  [!] Categories with fatal errors: $(@($resObj.FailedCategories) -join ', ')"
+}
+Write-GUI "=== PROFILE IMPORT COMPLETED WITH WARNINGS/ERRORS (Category errors: $catErrs | Item/Stream errors: $itemErrs) ===`n"
+} else {
+Write-GUI "=== PROFILE IMPORT COMPLETED (ALL CATEGORIES SUCCEEDED) ===`n"
+}
+}.GetNewClosure())
+}
 $Global:UltixToolkitFunctions = [System.Collections.Generic.List[string]]::new()
 foreach ($fn in (Get-ChildItem -Path Function:\)) {
-if (-not $baselineFunctions.Contains($fn.Name)) {
+$isToolkitFn = (-not $baselineFunctions.ContainsKey($fn.Name)) -or (-not [object]::ReferenceEquals($baselineFunctions[$fn.Name], $fn.ScriptBlock))
+if ($isToolkitFn) {
 $Global:UltixToolkitFunctions.Add($fn.Name)
 Set-Item -Path "Function:\global:$($fn.Name)" -Value $fn.ScriptBlock -Force -ErrorAction SilentlyContinue
 }
@@ -20449,7 +22208,7 @@ Set-Item -Path "Function:\global:$($fn.Name)" -Value $fn.ScriptBlock -Force -Err
 [WinUltix.NativeMethods]::EnableGdiDpiScaling()
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $global:form = New-Object System.Windows.Forms.Form
-$global:form.Text = "WinUltix - Ultimate System Toolkit $AppVersion"
+$global:form.Text = "WinUltix - Ultimate System Toolkit $Global:AppVersion"
 $global:form.Size = New-Object System.Drawing.Size(1280, 800)
 $global:form.MinimumSize = New-Object System.Drawing.Size(1280, 750)
 $global:form.StartPosition = "CenterScreen"
@@ -20499,74 +22258,43 @@ Initialize-Z6UI -TabControl $global:tabControl
 Initialize-Z7UI -TabControl $global:tabControl
 $global:tabControl.Add_SelectedIndexChanged({ Restore-Log })
 Restore-Log
-$footerFont = Get-UltixFont -Role "FooterButton"
-$global:btnExpertConsole = New-Object System.Windows.Forms.Button
-$global:btnExpertConsole.Text = "[ Expert: OFF ]"
-$global:btnExpertConsole.UseMnemonic = $false
-$global:btnExpertConsole.Location = New-Object System.Drawing.Point(708, 724)
-$global:btnExpertConsole.Size = New-Object System.Drawing.Size(138, 28)
-$global:btnExpertConsole.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$global:btnExpertConsole.ForeColor = [System.Drawing.Color]::LightGray
-$global:btnExpertConsole.FlatStyle = "Flat"
-$global:btnExpertConsole.Anchor = 'Bottom, Right'
-$global:btnExpertConsole.AccessibleName = "FooterButton"
-$global:btnExpertConsole.Font = Get-UltixFittedFont -Control $global:btnExpertConsole -Role "FooterButton"
-[WinUltix.ExpertConsole]::BindHostButton($global:btnExpertConsole)
-$global:btnExpertConsole.Add_MouseEnter({ Show-Description "Toggles the dedicated live Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." })
-$global:btnExpertConsole.Add_MouseLeave({ Restore-Log })
-$global:btnExpertConsole.Add_Click({
+$script:UltixExpertIconSet = $false
+$global:btnExpertConsole = New-UltixButton -Parent $global:form -X 708 -Y 724 -Width 138 -Height 28 -RGB @(45, 45, 48) `
+-ForeColor ([System.Drawing.Color]::LightGray) -Anchor 'Bottom, Right' -Role "FooterButton" `
+-Text "[ Expert: OFF ]" `
+-Description "Toggles the dedicated live Expert Console window exposing exact PowerShell commands, registry writes, and exit codes in real time (independent of blocking modals)." `
+-OnClick {
+if (-not $script:UltixExpertIconSet) {
 Initialize-WinUltixIcon
 if ($null -ne $global:UltixAppIcon) {
 [WinUltix.ExpertConsole]::SetIcon($global:UltixAppIcon)
+$script:UltixExpertIconSet = $true
+}
 }
 $isNowOpen = [WinUltix.ExpertConsole]::Toggle()
 if ($isNowOpen) {
 Write-UltixExpertCommand -CommandText "Expert Command & Output Stream attached (PID: $PID | Dedicated STA Console Active)" -Module "SYSTEM"
 Write-UltixExpertResult -OutputText "[TIP] Closing [X] safely hides this window. Use toolbar for Clear, Copy All, Auto-Scroll, or On Top." -ExitCode 0 -Module "SYSTEM"
 }
-})
-$global:btnFontDec = New-Object System.Windows.Forms.Button
-$global:btnFontDec.Text = "A-"
-$global:btnFontDec.UseMnemonic = $false
-$global:btnFontDec.Location = New-Object System.Drawing.Point(856, 724)
-$global:btnFontDec.Size = New-Object System.Drawing.Size(42, 28)
-$global:btnFontDec.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$global:btnFontDec.ForeColor = [System.Drawing.Color]::LightSkyBlue
-$global:btnFontDec.FlatStyle = "Flat"
-$global:btnFontDec.Anchor = 'Bottom, Right'
-$global:btnFontDec.Font = $footerFont
+}
+[WinUltix.ExpertConsole]::BindHostButton($global:btnExpertConsole)
+$global:btnFontDec = New-UltixButton -Parent $global:form -X 856 -Y 724 -Width 42 -Height 28 -RGB @(45, 45, 48) `
+-ForeColor ([System.Drawing.Color]::LightSkyBlue) -Anchor 'Bottom, Right' -Role "FooterButton" `
+-Text "A-" `
+-Description "Decreases UI & modal button font size by 0.5 pt (Lower safety limit: -1.0 pt)." `
+-OnClick { Set-UltixFontScale -Delta -0.5 }
 $global:btnFontDec.Enabled = ($global:UltixTypography.ScaleOffset -gt -1.0)
-$global:btnFontDec.Add_MouseEnter({ Show-Description "Decreases UI & modal button font size by 0.5 pt (Lower safety limit: -1.0 pt)." })
-$global:btnFontDec.Add_MouseLeave({ Restore-Log })
-$global:btnFontDec.Add_Click({ Set-UltixFontScale -Delta -0.5 })
-$global:btnFontInc = New-Object System.Windows.Forms.Button
-$global:btnFontInc.Text = "A+"
-$global:btnFontInc.UseMnemonic = $false
-$global:btnFontInc.Location = New-Object System.Drawing.Point(904, 724)
-$global:btnFontInc.Size = New-Object System.Drawing.Size(42, 28)
-$global:btnFontInc.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$global:btnFontInc.ForeColor = [System.Drawing.Color]::LightSkyBlue
-$global:btnFontInc.FlatStyle = "Flat"
-$global:btnFontInc.Anchor = 'Bottom, Right'
-$global:btnFontInc.Font = $footerFont
+$global:btnFontInc = New-UltixButton -Parent $global:form -X 904 -Y 724 -Width 42 -Height 28 -RGB @(45, 45, 48) `
+-ForeColor ([System.Drawing.Color]::LightSkyBlue) -Anchor 'Bottom, Right' -Role "FooterButton" `
+-Text "A+" `
+-Description "Increases UI & modal button font size by 0.5 pt (Upper safety limit: +1.5 pt)." `
+-OnClick { Set-UltixFontScale -Delta 0.5 }
 $global:btnFontInc.Enabled = ($global:UltixTypography.ScaleOffset -lt 1.5)
-$global:btnFontInc.Add_MouseEnter({ Show-Description "Increases UI & modal button font size by 0.5 pt (Upper safety limit: +1.5 pt)." })
-$global:btnFontInc.Add_MouseLeave({ Restore-Log })
-$global:btnFontInc.Add_Click({ Set-UltixFontScale -Delta 0.5 })
-$btnExportLog = New-Object System.Windows.Forms.Button
-$btnExportLog.Text = "Export Log to Desktop"
-$btnExportLog.UseMnemonic = $false
-$btnExportLog.Location = New-Object System.Drawing.Point(956, 724)
-$btnExportLog.Size = New-Object System.Drawing.Size(164, 28)
-$btnExportLog.BackColor = [System.Drawing.Color]::FromArgb(255, 55, 58, 64)
-$btnExportLog.ForeColor = [System.Drawing.Color]::White
-$btnExportLog.FlatStyle = "Flat"
-$btnExportLog.Anchor = 'Bottom, Right'
-$btnExportLog.AccessibleName = "FooterButton"
-$btnExportLog.Font = Get-UltixFittedFont -Control $btnExportLog -Role "FooterButton"
-$btnExportLog.Add_MouseEnter({ Show-Description "Exports the current main diagnostic log to a UTF-8 timestamped .txt file on your Desktop." })
-$btnExportLog.Add_MouseLeave({ Restore-Log })
-$btnExportLog.Add_Click({
+$btnExportLog = New-UltixButton -Parent $global:form -X 956 -Y 724 -Width 164 -Height 28 -RGB @(55, 58, 64) `
+-Anchor 'Bottom, Right' -Role "FooterButton" `
+-Text "Export Log to Desktop" `
+-Description "Exports the current main diagnostic log to a UTF-8 timestamped .txt file on your Desktop." `
+-OnClick {
 if ($global:infoBox.Text.Length -gt 0) {
 try {
 $desktop = [Environment]::GetFolderPath("Desktop")
@@ -20579,38 +22307,20 @@ Write-GUI "  [ERROR] Failed to export log: $($_.Exception.Message)"
 } else {
 [System.Windows.Forms.MessageBox]::Show("Log is empty.", "Export Failed")
 }
-})
-$btnClearLog = New-Object System.Windows.Forms.Button
-$btnClearLog.Text = "[ Clear Log ]"
-$btnClearLog.UseMnemonic = $false
-$btnClearLog.Location = New-Object System.Drawing.Point(1130, 724)
-$btnClearLog.Size = New-Object System.Drawing.Size(110, 28)
-$btnClearLog.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$btnClearLog.ForeColor = [System.Drawing.Color]::LightGray
-$btnClearLog.FlatStyle = "Flat"
-$btnClearLog.Anchor = 'Bottom, Right'
-$btnClearLog.AccessibleName = "FooterButton"
-$btnClearLog.Font = Get-UltixFittedFont -Control $btnClearLog -Role "FooterButton"
-$btnClearLog.Add_MouseEnter({ Show-Description "Clears the main log output and reprints the live hardware & OS system banner." })
-$btnClearLog.Add_MouseLeave({ Restore-Log })
-$btnClearLog.Add_Click({
+}
+$btnClearLog = New-UltixButton -Parent $global:form -X 1130 -Y 724 -Width 110 -Height 28 -RGB @(45, 45, 48) `
+-ForeColor ([System.Drawing.Color]::LightGray) -Anchor 'Bottom, Right' -Role "FooterButton" `
+-Text "[ Clear Log ]" `
+-Description "Clears the main log output and reprints the live hardware & OS system banner." `
+-OnClick {
 $global:infoBox.Clear()
 Write-UltixSystemBanner -StatusMessage "Ready for deployment."
-})
-$btnCredits = New-Object System.Windows.Forms.Button
-$btnCredits.Text = "[ About / GitHub ]"
-$btnCredits.UseMnemonic = $false
-$btnCredits.Location = New-Object System.Drawing.Point(10, 724)
-$btnCredits.Size = New-Object System.Drawing.Size(130, 28)
-$btnCredits.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 45, 48)
-$btnCredits.ForeColor = [System.Drawing.Color]::LightGray
-$btnCredits.FlatStyle = "Flat"
-$btnCredits.Anchor = 'Bottom, Left'
-$btnCredits.AccessibleName = "FooterButton"
-$btnCredits.Font = Get-UltixFittedFont -Control $btnCredits -Role "FooterButton"
-$btnCredits.Add_MouseEnter({ Show-Description "Displays WinUltix version info, engineering credits, GitHub repository, and support links." })
-$btnCredits.Add_MouseLeave({ Restore-Log })
-$btnCredits.Add_Click({
+}
+[void](New-UltixButton -Parent $global:form -X 10 -Y 724 -Width 130 -Height 28 -RGB @(45, 45, 48) `
+-ForeColor ([System.Drawing.Color]::LightGray) -Anchor 'Bottom, Left' -Role "FooterButton" `
+-Text "[ About / GitHub ]" `
+-Description "Displays WinUltix version info, engineering credits, GitHub repository, and support links." `
+-OnClick {
 $aboutForm = New-Object System.Windows.Forms.Form
 $aboutForm.Text = "About WinUltix"
 $aboutForm.Size = New-Object System.Drawing.Size(420, 270)
@@ -20656,7 +22366,7 @@ $lblTitle.Location = New-Object System.Drawing.Point(98, 20)
 $lblTitle.Size = New-Object System.Drawing.Size(295, 24)
 $lblTitle.ForeColor = [System.Drawing.Color]::Cyan
 $lblTitle.Font = $fntAboutTitle
-$lblTitle.Text = "WinUltix $AppVersion"
+$lblTitle.Text = "WinUltix $Global:AppVersion"
 $lblAbout = New-Object System.Windows.Forms.Label
 $lblAbout.Location = New-Object System.Drawing.Point(98, 46)
 $lblAbout.Size = New-Object System.Drawing.Size(295, 65)
@@ -20670,7 +22380,13 @@ $linkGit.LinkColor = [System.Drawing.Color]::LightSkyBlue
 $linkGit.ActiveLinkColor = [System.Drawing.Color]::Cyan
 $linkGit.Font = $fntAboutLink
 $linkGit.Text = "https://github.com/Firever-ultix/WinUltix"
-$linkGit.Add_LinkClicked({ Start-Process "https://github.com/Firever-ultix/WinUltix" -ErrorAction SilentlyContinue })
+$linkGit.Add_LinkClicked({
+try {
+Start-Process -FilePath "https://github.com/Firever-ultix/WinUltix" -ErrorAction Stop
+} catch {
+Write-GUI "  [ERROR] Failed to open GitHub link: $($_.Exception.Message)"
+}
+})
 $linkcoffee = New-Object System.Windows.Forms.LinkLabel
 $linkcoffee.Location = New-Object System.Drawing.Point(20, 145)
 $linkcoffee.Size = New-Object System.Drawing.Size(370, 20)
@@ -20678,7 +22394,13 @@ $linkcoffee.LinkColor = [System.Drawing.Color]::LightSkyBlue
 $linkcoffee.ActiveLinkColor = [System.Drawing.Color]::Cyan
 $linkcoffee.Font = $fntAboutLink
 $linkcoffee.Text = "https://buymeacoffee.com/firever"
-$linkcoffee.Add_LinkClicked({ Start-Process "https://buymeacoffee.com/firever" -ErrorAction SilentlyContinue })
+$linkcoffee.Add_LinkClicked({
+try {
+Start-Process -FilePath "https://buymeacoffee.com/firever" -ErrorAction Stop
+} catch {
+Write-GUI "  [ERROR] Failed to open support link: $($_.Exception.Message)"
+}
+})
 $btnAboutOK = New-Object System.Windows.Forms.Button
 $btnAboutOK.Text = "Close"
 $btnAboutOK.Location = New-Object System.Drawing.Point(160, 185)
@@ -20701,34 +22423,16 @@ if ($null -ne $f) { $f.Dispose() }
 }
 }
 })
-$btnExportProfile = New-Object System.Windows.Forms.Button
-$btnExportProfile.Text = "[ Export Profile ]"
-$btnExportProfile.UseMnemonic = $false
-$btnExportProfile.Location = New-Object System.Drawing.Point(150, 724)
-$btnExportProfile.Size = New-Object System.Drawing.Size(130, 28)
-$btnExportProfile.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 85, 125)
-$btnExportProfile.ForeColor = [System.Drawing.Color]::White
-$btnExportProfile.FlatStyle = "Flat"
-$btnExportProfile.Anchor = 'Bottom, Left'
-$btnExportProfile.AccessibleName = "FooterButton"
-$btnExportProfile.Font = Get-UltixFittedFont -Control $btnExportProfile -Role "FooterButton"
-$btnExportProfile.Add_MouseEnter({ Show-Description "Exports your active Registry tweaks, Start Menu layout, DNS/DoH profile, Quantum Scheduler, Power & Display settings, USB Guard, SRP locks, Services, and Hardware locks into a portable JSON snapshot." })
-$btnExportProfile.Add_MouseLeave({ Restore-Log })
-$btnExportProfile.Add_Click({ Export-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) })
-$btnImportProfile = New-Object System.Windows.Forms.Button
-$btnImportProfile.Text = "[ Import Profile ]"
-$btnImportProfile.UseMnemonic = $false
-$btnImportProfile.Location = New-Object System.Drawing.Point(290, 724)
-$btnImportProfile.Size = New-Object System.Drawing.Size(130, 28)
-$btnImportProfile.BackColor = [System.Drawing.Color]::FromArgb(255, 135, 50, 50)
-$btnImportProfile.ForeColor = [System.Drawing.Color]::White
-$btnImportProfile.FlatStyle = "Flat"
-$btnImportProfile.Anchor = 'Bottom, Left'
-$btnImportProfile.AccessibleName = "FooterButton"
-$btnImportProfile.Font = Get-UltixFittedFont -Control $btnImportProfile -Role "FooterButton"
-$btnImportProfile.Add_MouseEnter({ Show-Description "Imports and enforces a previously saved WinUltix JSON configuration snapshot on this machine." })
-$btnImportProfile.Add_MouseLeave({ Restore-Log })
-$btnImportProfile.Add_Click({ Import-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) })
+$btnExportProfile = New-UltixButton -Parent $global:form -X 150 -Y 724 -Width 130 -Height 28 -RGB @(45, 85, 125) `
+-Anchor 'Bottom, Left' -Role "FooterButton" `
+-Text "[ Export Profile ]" `
+-Description "Exports your active Registry tweaks, Start Menu layout, DNS/DoH profile, Quantum Scheduler, Power & Display settings, USB Guard, SRP locks, Services, and Hardware locks into a portable JSON snapshot." `
+-OnClick { Export-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) }
+$btnImportProfile = New-UltixButton -Parent $global:form -X 290 -Y 724 -Width 130 -Height 28 -RGB @(135, 50, 50) `
+-Anchor 'Bottom, Left' -Role "FooterButton" `
+-Text "[ Import Profile ]" `
+-Description "Imports and enforces a previously saved WinUltix JSON configuration snapshot on this machine." `
+-OnClick { Import-WinUltixProfile -ControlsToDisable @($btnExportProfile, $btnImportProfile, $global:tabControl) }
 $logCtxMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $miLogCopy = $logCtxMenu.Items.Add("Copy Selected Text   [Ctrl+C]")
 $miLogCopy.Add_Click({
@@ -20751,15 +22455,11 @@ $miLogExport.Enabled = ($global:infoBox.TextLength -gt 0)
 }.GetNewClosure())
 $global:infoBox.ContextMenuStrip = $logCtxMenu
 $global:form.Controls.AddRange(@(
-$global:btnExpertConsole, $global:btnFontDec, $global:btnFontInc, $btnClearLog, $btnExportLog, $global:progBar,
-$btnCredits, $btnExportProfile, $btnImportProfile,
-$global:descBox, $global:tabControl, $global:infoBox
+$global:progBar, $global:descBox, $global:tabControl, $global:infoBox
 ))
 foreach ($tab in $global:tabControl.TabPages) {
 foreach ($ctrl in $tab.Controls) {
-if ($ctrl -is [System.Windows.Forms.Button]) {
-$ctrl.Add_MouseLeave({ Restore-Log })
-} elseif ($ctrl -is [System.Windows.Forms.Label]) {
+if ($ctrl -is [System.Windows.Forms.Label]) {
 $ctrl.UseMnemonic = $false
 if ($ctrl.ForeColor -eq [System.Drawing.Color]::DarkGray -and $ctrl.Font.Bold) {
 $ctrl.AccessibleName = "SectionHeader"
@@ -20770,7 +22470,7 @@ $ctrl.Font = Get-UltixFont -Role "SectionHeader"
 }
 $global:form.Add_Shown({
 try {
-$ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\WinUltix_Splash_Close")
+$ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\WinUltix_Splash_Close_$PID")
 [void]$ev.Set()
 $ev.Dispose()
 } catch { }
@@ -20788,6 +22488,7 @@ try { if ($null -ne $task.Runspace) { $task.Runspace.Close(); $task.Runspace.Dis
 }
 $global:UltixActiveTasks.Clear()
 }
+try { [WinUltix.DpcDriverProfiler]::Stop() } catch { }
 try { [WinUltix.ExpertConsole]::Shutdown() } catch { }
 if ($null -ne $logCtxMenu) { $logCtxMenu.Dispose() }
 $global:form.Dispose()

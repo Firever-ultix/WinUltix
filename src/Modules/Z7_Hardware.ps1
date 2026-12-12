@@ -5,126 +5,6 @@
 # Z7_Hardware: CPU, timer & storage tuners (Topology-Aware Affinity Lasso, CPPC Unhider + Dead Man's Switch, Quantum Scheduler Matrix, 0.5ms TSC Timer, NVMe/PCIe ASPM & MMAgent locks, JSON Snapshotter, and Hardware Tab UI).
 # ==========================================
 
-# Cached physical core masks and CPU topology profile from kernel32!GetLogicalProcessorInformationEx
-$script:UltixCoreMasks   = $null
-$script:UltixCpuTopology = $null
-
-function Get-UltixPhysicalCoreMasks {
-    if ($null -eq $script:UltixCoreMasks) {
-        $cores = @([WinUltix.CpuTopology]::GetProcessorCores())
-        if ($cores.Count -gt 0) {
-            $script:UltixCoreMasks = @($cores | ForEach-Object { [int64]$_.Mask })
-        } else {
-            $lpCount = [Environment]::ProcessorCount
-            $fallback = [System.Collections.Generic.List[int64]]::new()
-            for ($i = 0; $i -lt $lpCount; $i += 2) {
-                $m = ([int64]1 -shl $i)
-                if (($i + 1) -lt $lpCount) { $m = $m -bor ([int64]1 -shl ($i + 1)) }
-                $fallback.Add($m)
-            }
-            $script:UltixCoreMasks = @($fallback)
-        }
-    }
-    return $script:UltixCoreMasks
-}
-
-# ------------------------------------------
-# Z7: SHARED HARDWARE & TOPOLOGY HELPERS
-# ------------------------------------------
-function Get-CPUTopologyProfile {
-    if ($null -ne $script:UltixCpuTopology) {
-        return $script:UltixCpuTopology
-    }
-
-    $nativeCores  = @([WinUltix.CpuTopology]::GetProcessorCores())
-    $nativeCaches = @([WinUltix.CpuTopology]::GetL3Caches())
-
-    $logical = [int][Environment]::ProcessorCount
-    $cores   = if ($nativeCores.Count -gt 0) { $nativeCores.Count } else { [math]::Max(1, [int]($logical / 2)) }
-    $smt     = ($logical -gt $cores)
-
-    # Read CPU name directly from kernel hardware registry (<0.1ms) instead of slow Win32_Processor WMI query (~1500ms)
-    $name = (Get-ItemProperty -LiteralPath "HKLM:\HARDWARE\Description\System\CentralProcessor\0" -Name "ProcessorNameString" -ErrorAction SilentlyContinue).ProcessorNameString
-    if ([string]::IsNullOrWhiteSpace($name)) { $name = "Unknown CPU" }
-
-    $profileResult = $null
-
-    # Case 1: Intel Hybrid Architecture (P+E / LP-E Cores detected via EfficiencyClass)
-    if ($nativeCores.Count -ge 6) {
-        $effClasses = @($nativeCores | Select-Object -ExpandProperty EfficiencyClass -Unique | Sort-Object)
-        if ($effClasses.Count -gt 1) {
-            $maxEff = $effClasses[$effClasses.Count - 1]
-            [int64]$eCoreMask = 0
-            $eCoreCount = 0
-            foreach ($c in $nativeCores) {
-                if ($c.EfficiencyClass -lt $maxEff) {
-                    $eCoreMask = $eCoreMask -bor $c.Mask
-                    $eCoreCount++
-                }
-            }
-            if ($eCoreMask -gt 0) {
-                $profileResult = [PSCustomObject]@{
-                    IsSupported = $true
-                    Mask        = [System.IntPtr]$eCoreMask
-                    Label       = "Intel Hybrid ($eCoreCount E-Cores)"
-                    CoreDesc    = "E-Core Cluster (Mask: 0x$($eCoreMask.ToString('X')))"
-                    SmtEnabled  = $smt
-                }
-            }
-        }
-    }
-
-    # Case 2: AMD 8-Core Single-CCD (e.g., 9800X3D, 7800X3D, 5800X3D, 9700X) -> Lock background apps to Cores 0-1
-    if ($null -eq $profileResult -and $name -match "AMD" -and $cores -eq 8) {
-        [int64]$c01Mask = if ($nativeCores.Count -ge 2) {
-            $nativeCores[0].Mask -bor $nativeCores[1].Mask
-        } elseif ($smt) { 15 } else { 3 }
-        $desc = if ($smt) { "Cores 0-1 (Threads 0-3)" } else { "Cores 0-1 (No SMT)" }
-        $profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$c01Mask; Label = "AMD 8C Single-CCD"; CoreDesc = $desc; SmtEnabled = $smt }
-    }
-
-    # Case 3: AMD Dual-CCD (12C/16C, e.g., 7900X3D, 7950X3D, 9950X3D) -> Inspect L3 Cache domains to protect 3D V-Cache CCD
-    if ($null -eq $profileResult -and $name -match "AMD" -and $cores -gt 8 -and $logical -ge 12) {
-        if ($nativeCaches.Count -ge 2) {
-            $sortedL3 = @($nativeCaches | Sort-Object SizeBytes)
-            $smallestL3 = $sortedL3[0]
-            $largestL3  = $sortedL3[$sortedL3.Count - 1]
-            $isAsymmetricX3D = ($largestL3.SizeBytes -gt $smallestL3.SizeBytes)
-
-            $targetDomain = if ($isAsymmetricX3D) { $smallestL3 } else { $nativeCaches[$nativeCaches.Count - 1] }
-            $tailMask = [WinUltix.CpuTopology]::GetTailThreadsMask($targetDomain.Mask, 4)
-            if ($tailMask -eq 0) { $tailMask = $targetDomain.Mask }
-            $l3MB = [math]::Round($targetDomain.SizeBytes / 1MB, 0)
-            $labelStr = if ($isAsymmetricX3D) { "AMD Dual-CCD X3D" } else { "AMD Dual-CCD" }
-            $profileResult = [PSCustomObject]@{
-                IsSupported = $true
-                Mask        = [System.IntPtr]$tailMask
-                Label       = $labelStr
-                CoreDesc    = "Secondary CCD (${l3MB}MB L3 Tail, Mask: 0x$($tailMask.ToString('X')))"
-                SmtEnabled  = $smt
-            }
-        } else {
-            $shift = [math]::Max(0, ($logical - 4))
-            $maskVal = [int64]15 -shl $shift
-            $profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$maskVal; Label = "AMD Dual-CCD"; CoreDesc = "CCD1 Tail (Threads $shift-$($logical - 1))"; SmtEnabled = $smt }
-        }
-    }
-
-    # Case 4: Standard Multi-Core (6+ Core CPUs) -> Isolate background apps to the last 4 threads
-    if ($null -eq $profileResult -and $cores -ge 6 -and $logical -ge 8) {
-        $shift = [math]::Max(0, ($logical - 4))
-        $maskVal = [int64]15 -shl $shift
-        $profileResult = [PSCustomObject]@{ IsSupported = $true; Mask = [System.IntPtr]$maskVal; Label = "Multi-Core CPU"; CoreDesc = "Tail Threads ($shift-$($logical - 1))"; SmtEnabled = $smt }
-    }
-
-    if ($null -eq $profileResult) {
-        $profileResult = [PSCustomObject]@{ IsSupported = $false; Mask = [System.IntPtr]15; Label = "Standard (<6C - Lasso Off)"; CoreDesc = "N/A"; SmtEnabled = $smt }
-    }
-
-    $script:UltixCpuTopology = $profileResult
-    return $script:UltixCpuTopology
-}
-
 # ------------------------------------------
 # Z7: CPU, TIMER & STORAGE TUNERS AUDITS
 # ------------------------------------------
@@ -165,12 +45,15 @@ function Get-HardwareState_Affinity {
     $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
     try {
         foreach ($p in $allProcs) {
-            $pName = "$($p.ProcessName).exe"
+            if ($null -eq $p) { continue }
+            $rawName = $null
+            try { $rawName = $p.ProcessName } catch { continue }
+            if ([string]::IsNullOrWhiteSpace($rawName)) { continue }
+            $pName = "$rawName.exe"
             if (-not $liveProcsGrouped.ContainsKey($pName)) {
-                $liveProcsGrouped[$pName] = $p
-            } else {
-                $p.Dispose()
+                $liveProcsGrouped[$pName] = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
             }
+            [void]$liveProcsGrouped[$pName].Add($p)
         }
 
         $configPath = "HKCU:\Software\WinUltix\AffinityLasso"
@@ -200,14 +83,30 @@ function Get-HardwareState_Affinity {
 
         foreach ($app in $combinedMap.Values) {
             $procName   = $app -replace '\.exe$', ''
-            $activeProc = $liveProcsGrouped[$app]
+            $procGroup  = $liveProcsGrouped[$app]
             $isDetected = $savedSet.Contains($app)
 
-            if ($null -ne $activeProc) {
-                $procPath = [WinUltix.NativeMethods]::GetProcessExecutablePath([int]$activeProc.Id)
+            if ($null -ne $procGroup -and $procGroup.Count -gt 0) {
+                $activeProc = $null
+                $procPath   = $null
+                foreach ($candProc in $procGroup) {
+                    $candPath = $null
+                    try {
+                        $candPath = [WinUltix.NativeMethods]::GetProcessExecutablePath([int]$candProc.Id)
+                    } catch {
+                        $candPath = $null
+                    }
+                    if (-not [string]::IsNullOrWhiteSpace($candPath)) {
+                        $activeProc = $candProc
+                        $procPath   = $candPath
+                        break
+                    }
+                }
+
                 if ([string]::IsNullOrWhiteSpace($procPath)) {
                     if ($isDetected) {
-                        $procPath = "[Protected Process]"
+                        $activeProc = $procGroup[0]
+                        $procPath   = "[Protected Process]"
                     } else {
                         continue
                     }
@@ -217,7 +116,7 @@ function Get-HardwareState_Affinity {
                 try { $priority = $activeProc.PriorityClass.ToString() } catch { $priority = "Protected" }
 
                 $isLockedNow = $false
-                try { $isLockedNow = ($activeProc.ProcessorAffinity.ToInt64() -eq $targetMask.ToInt64()) } catch { }
+                try { $isLockedNow = ($activeProc.ProcessorAffinity.ToInt64() -eq $targetMask.ToInt64()) } catch { $isLockedNow = $false }
 
                 $statusTag = if ($isLockedNow) { "[LOCKED]  " } else { "[RUNNING] " }
                 $listRunning.Add([PSCustomObject]@{
@@ -248,7 +147,7 @@ function Get-HardwareState_Affinity {
 
         return @(($listRunning | Sort-Object UIDisplayName) + ($listSaved | Sort-Object UIDisplayName) + ($listTemplate | Sort-Object UIDisplayName))
     } finally {
-        foreach ($p in $liveProcsGrouped.Values) {
+        foreach ($p in $allProcs) {
             if ($null -ne $p) { $p.Dispose() }
         }
     }
@@ -298,7 +197,7 @@ function Get-HardwareState_CPPC {
     $results = [System.Collections.Generic.List[PSCustomObject]]::new()
     foreach ($rule in $rules) {
         $isDetected = $true
-        $val = (Get-ItemProperty -Path $rule.Path -Name $rule.Name -ErrorAction SilentlyContinue).$($rule.Name)
+        $val = (Get-ItemProperty -LiteralPath $rule.Path -Name $rule.Name -ErrorAction SilentlyContinue).$($rule.Name)
         if ($null -ne $val -and $val -eq $rule.Expected) { $isDetected = $false }
 
         $results.Add([PSCustomObject]@{
@@ -312,33 +211,36 @@ function Get-HardwareState_CPPC {
 }
 
 function Get-UltixBcdTimerFlags {
-    $present  = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    $bcdLines = @(bcdedit.exe /enum "{current}" /v 2>$null)
-    $enumOk   = ($LASTEXITCODE -eq 0 -and $bcdLines.Count -gt 0)
-    if (-not $enumOk) {
-        return [PSCustomObject]@{ EnumOk = $false; Present = $present }
-    }
+    $present        = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $bcdLines       = @(bcdedit.exe /enum "{current}" /v 2>$null)
+    $enumOk         = ($LASTEXITCODE -eq 0 -and $bcdLines.Count -gt 0)
+    $bcdText        = if ($enumOk) { $bcdLines -join "`n" } else { "" }
+    $disableDynTick = $false
+    $usePlatClock   = $false
 
-    $bcdText     = $bcdLines -join "`n"
-    $bcdElemBase = $null
-    if ($bcdText -match '(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})') {
-        $candBase = "HKLM:\BCD00000000\Objects\$($matches[1])\Elements"
-        if (Test-Path -LiteralPath $candBase) {
-            $bcdElemBase = $candBase
+    if ($enumOk) {
+        # BCD element names are never localized by bcdedit.exe; evaluate boolean tokens via locale-aware negation
+        $bcdNegPattern = '^(?i)(No|False|0|Nie|Nein|Non|Nee|Nej|Ei|Nao|N\u00e3o|Ne|Off|Hayir|Hay\u0131r|\u041d\u0435\u0442|\u041d\u0456|\u3044\u3044\u3048|\u5426|\uc544\ub2c8\uc624|\uc544\ub2c8\uc694)$'
+
+        if ($bcdText -match '(?im)^\s*disabledynamictick\s+(\S+)') {
+            [void]$present.Add("disabledynamictick")
+            $disableDynTick = ($matches[1].Trim() -notmatch $bcdNegPattern)
+        }
+        if ($bcdText -match '(?im)^\s*useplatformclock\s+(\S+)') {
+            [void]$present.Add("useplatformclock")
+            $usePlatClock = ($matches[1].Trim() -notmatch $bcdNegPattern)
+        }
+        if ($bcdText -match '(?im)^\s*useplatformtick\s+\S') {
+            [void]$present.Add("useplatformtick")
         }
     }
 
-    if ($null -ne $bcdElemBase) {
-        if (Test-Path -LiteralPath "$bcdElemBase\250000f0") { [void]$present.Add("disabledynamictick") }
-        if (Test-Path -LiteralPath "$bcdElemBase\250000c2") { [void]$present.Add("useplatformclock") }
-    } else {
-        if ($bcdText -match '(?im)^\s*disabledynamictick\s+\S') { [void]$present.Add("disabledynamictick") }
-        if ($bcdText -match '(?im)^\s*useplatformclock\s+\S')   { [void]$present.Add("useplatformclock") }
+    return [PSCustomObject]@{
+        EnumOk             = $enumOk
+        Present            = $present
+        DisableDynamicTick = $disableDynTick
+        UsePlatformClock   = $usePlatClock
     }
-
-    if ($bcdText -match '(?im)^\s*useplatformtick\s+\S') { [void]$present.Add("useplatformtick") }
-
-    return [PSCustomObject]@{ EnumOk = $true; Present = $present }
 }
 
 function Get-HardwareState_Timer {
@@ -382,31 +284,9 @@ function Get-HardwareState_Timer {
         })
     }
 
-    $bcdVerbose = (bcdedit.exe /enum "{current}" /v 2>$null) -join " "
-    $dynTickOpt   = $false
-    $platClockOpt = $true
-
-    if ($bcdVerbose -match '(\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\})') {
-        $bcdElemBase = "HKLM:\BCD00000000\Objects\$($matches[1])\Elements"
-        if (Test-Path -LiteralPath $bcdElemBase) {
-            # 250000f0 = disabledynamictick (REG_BINARY: 01 = Yes, 00 = No)
-            [byte[]]$dynBytes = (Get-ItemProperty -LiteralPath "$bcdElemBase\250000f0" -Name "Element" -ErrorAction SilentlyContinue).Element
-            if ($null -ne $dynBytes -and $dynBytes.Length -ge 1) {
-                $dynTickOpt = ($dynBytes[0] -eq 1)
-            }
-            # 250000c2 = useplatformclock (REG_BINARY: 01 = Yes, 00/Absent = No)
-            [byte[]]$platBytes = (Get-ItemProperty -LiteralPath "$bcdElemBase\250000c2" -Name "Element" -ErrorAction SilentlyContinue).Element
-            if ($null -ne $platBytes -and $platBytes.Length -ge 1 -and $platBytes[0] -eq 1) {
-                $platClockOpt = $false
-            }
-        } else {
-            $dynTickOpt   = ($bcdVerbose -match "(?i)disabledynamictick\s+(Yes|True|1)")
-            $platClockOpt = (-not ($bcdVerbose -match "(?i)useplatformclock\s+(Yes|True|1)"))
-        }
-    } else {
-        $dynTickOpt   = ($bcdVerbose -match "(?i)disabledynamictick\s+(Yes|True|1)")
-        $platClockOpt = (-not ($bcdVerbose -match "(?i)useplatformclock\s+(Yes|True|1)"))
-    }
+    $bcdState     = Get-UltixBcdTimerFlags
+    $dynTickOpt   = ($bcdState.EnumOk -and $bcdState.DisableDynamicTick)
+    $platClockOpt = ($bcdState.EnumOk -and -not $bcdState.UsePlatformClock)
 
     $results.Add([PSCustomObject]@{
         UIDisplayName = "Disable Dynamic Tick (Power Saving)"
@@ -443,6 +323,7 @@ function Get-HardwareState_NVMe {
     $results.Add([PSCustomObject]@{
         UIDisplayName = "PCIe ASPM Global Bus Lock (DisableASPM)"
         IsOptimized   = $isAspmOpt
+        State         = if ($isAspmOpt) { "Optimized" } else { "Unoptimized" }
         Note          = "[REBOOT REQUIRED] Disables PCIe Active State Power Management (L0s/L1/L1.2) globally. Eliminates GPU & NVMe link wake-up micro-stutters on desktop PCs."
         ActionData    = @{ Type="Reg"; Path=$pciPath; Name="DisableASPM"; Val=1 }
     })
@@ -453,18 +334,33 @@ function Get-HardwareState_NVMe {
     $results.Add([PSCustomObject]@{
         UIDisplayName = "StorNVMe APST Driver Lock (IdlePowerMode)"
         IsOptimized   = $isNvmeIdleOpt
+        State         = if ($isNvmeIdleOpt) { "Optimized" } else { "Unoptimized" }
         Note          = "[REBOOT REQUIRED] Sets StorNVMe IdlePowerMode=0 to block NVMe APST sleep transitions (D3hot), preventing asset-streaming hitches when drives wake up."
         ActionData    = @{ Type="Reg"; Path=$nvmePath; Name="IdlePowerMode"; Val=0 }
     })
 
     $sysMainStart = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain" -Name "Start" -ErrorAction SilentlyContinue).Start
     $mmAgent = Get-MMAgent -ErrorAction SilentlyContinue
-    # When SysMain is disabled (Start=4), Memory Compression is inactive at the kernel level and Get-MMAgent returns $null
-    $isMemOpt = if ($null -ne $mmAgent) { ($mmAgent.MemoryCompression -eq $false) } else { ($sysMainStart -eq 4) }
+    if ($null -ne $mmAgent) {
+        $isMemOpt = ($mmAgent.MemoryCompression -eq $false)
+        $mmState  = if ($isMemOpt) { "Optimized" } else { "Unoptimized" }
+        $mmNote   = "[LIVE / NO REBOOT] Disables Windows Memory Compression (MMAgent). Eliminates background compression CPU overhead & DPC spikes on 32GB+ RAM systems."
+    } elseif ($sysMainStart -eq 4) {
+        # Never assume Optimized when SysMain is disabled (Start=4): Get-MMAgent cannot query persisted state without unlocking SysMain
+        $isMemOpt = $false
+        $mmState  = "SysMainDisabled"
+        $mmNote   = "[SYSMAIN DISABLED] SysMain (Start=4) is disabled, so Get-MMAgent cannot query live MemoryCompression state. Apply/Restore temporarily unlocks SysMain, verifies MMAgent before re-locking, and restores Start=4."
+    } else {
+        $isMemOpt = $false
+        $mmState  = "Unavailable"
+        $mmNote   = "[UNAVAILABLE] Get-MMAgent returned no data. Verify that the SysMain service and CIM provider are healthy."
+    }
+
     $results.Add([PSCustomObject]@{
         UIDisplayName = "System Memory Compression (MMAgent)"
         IsOptimized   = $isMemOpt
-        Note          = "[LIVE / NO REBOOT] Disables Windows Memory Compression (MMAgent). Eliminates background compression CPU overhead & DPC spikes on 32GB+ RAM systems."
+        State         = $mmState
+        Note          = $mmNote
         ActionData    = @{ Type="MMAgent" }
     })
 
@@ -491,7 +387,7 @@ function Set-AppAffinity {
         try {
             Set-UltixRegValue -Path $configPath -Name $exeName -Value 1 -Type DWord -Module "Z7_Hardware"
         } catch {
-            Write-GUI "    [!] Failed to save Affinity roster entry for ${exeName}: $($_.Exception.Message)"
+            Write-GUI "    [ERROR] Failed to save Affinity roster entry for ${exeName}: $($_.Exception.Message)"
         }
 
         if ($Execute) {
@@ -519,7 +415,7 @@ function Set-AppAffinity {
                                     } else {
                                         $denied++
                                         $lastErr = $_.Exception.Message
-                                        Write-GUI "    [!] Access denied: PID $($p.Id) ($exeName) - $lastErr"
+                                        Write-GUI "    [ERROR] Access denied: PID $($p.Id) ($exeName) - $lastErr"
                                     }
                                 }
                             }
@@ -527,7 +423,7 @@ function Set-AppAffinity {
                                 throw "Access denied for all $denied/$($procs.Count) instance(s) of $exeName ($lastErr)"
                             }
                             if ($denied -gt 0) {
-                                Write-GUI "    [!] Partial lock for ${exeName}: $locked locked, $denied access denied."
+                                Write-GUI "    [ERROR] Partial lock for ${exeName}: $locked locked, $denied access denied."
                                 return "Locked $locked/$($procs.Count) instance(s) of $exeName to $maskHex ($denied denied)"
                             }
                             if ($locked -eq 0 -and $exited -gt 0) {
@@ -536,7 +432,7 @@ function Set-AppAffinity {
                             return "Locked $locked instance(s) of $exeName to $maskHex"
                         } -SuccessOutput "Locked $($procs.Count) instance(s) of $exeName to $maskHex" -Module "Z7_Hardware")
                     } catch {
-                        Write-GUI "    [!] Failed to lock ${exeName}: $($_.Exception.Message)"
+                        Write-GUI "    [ERROR] Failed to lock ${exeName}: $($_.Exception.Message)"
                     }
                 } finally {
                     foreach ($p in $procs) { if ($null -ne $p) { $p.Dispose() } }
@@ -654,7 +550,7 @@ function Invoke-ApplyCPPC {
         Write-GUI " -> Unlocking Visibility: $($rule.UIDisplayName)"
         try {
             Set-UltixRegValue -Path $rule.Path -Name $rule.Name -Value $rule.Expected -Type DWord -Module "Z7_Hardware"
-        } catch { Write-GUI "    [!] Failed to unhide: $($rule.UIDisplayName) ($($_.Exception.Message))" }
+        } catch { Write-GUI "    [ERROR] Failed to unhide: $($rule.UIDisplayName) ($($_.Exception.Message))" }
     }
 }
 
@@ -819,7 +715,7 @@ function Invoke-ApplyTimerTweaks {
                 if ($cmdArgs[0] -eq "useplatformclock" -and $cmdArgs[1] -eq "no") {
                     if ($null -eq $bcdState) { $bcdState = Get-UltixBcdTimerFlags }
                     if ($bcdState.EnumOk -and -not $bcdState.Present.Contains("useplatformclock")) {
-                        Write-GUI "    [OK] BCD value 'useplatformclock' is already absent (TSC active)."
+                        Write-GUI "    [SKIPPED] BCD value 'useplatformclock' is already absent (TSC active)."
                     } else {
                         $ec = Invoke-UltixExe -FilePath "bcdedit.exe" -Arguments @("/deletevalue", "{current}", "useplatformclock") -Module "Z7_Hardware"
                         if ($ec -ne 0) {
@@ -846,7 +742,7 @@ function Invoke-ApplyTimerTweaks {
             }
         } catch {
             $failedCount++
-            Write-GUI "    [!] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))"
+            Write-GUI "    [ERROR] Failed to apply: $($item.UIDisplayName) ($($_.Exception.Message))"
         }
     }
 
@@ -859,6 +755,71 @@ function Invoke-ApplyTimerTweaks {
     }
 }
 
+function Set-UltixMemoryCompression {
+    param(
+        [Parameter(Mandatory=$true)][ValidateSet('Enable', 'Disable')][string]$Mode,
+        [string]$Module = "Z7_Hardware"
+    )
+
+    $enable        = ($Mode -eq 'Enable')
+    $cmdText       = if ($enable) { "Enable-MMAgent -MemoryCompression" } else { "Disable-MMAgent -MemoryCompression" }
+    $successOut    = if ($enable) { "Restored System Memory Compression" } else { "Disabled System Memory Compression" }
+    $opTag         = if ($enable) { "revert" } else { "apply" }
+    $verifiedLabel = if ($enable) { "Enabled" } else { "Disabled" }
+    $mmAction      = if ($enable) {
+        { Enable-MMAgent -MemoryCompression -ErrorAction Stop }
+    } else {
+        { Disable-MMAgent -MemoryCompression -ErrorAction Stop }
+    }
+
+    $smReg                 = "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain"
+    $smStart               = (Get-ItemProperty -LiteralPath $smReg -Name "Start" -ErrorAction SilentlyContinue).Start
+    $smTemporarilyUnlocked = $false
+    $verifiedState         = $null
+    $actionError           = $null
+    $relockError           = $null
+
+    try {
+        if ($smStart -eq 4) {
+            Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 3 -Module $Module
+            $smTemporarilyUnlocked = $true
+        }
+
+        [void](Invoke-UltixStep -Command $cmdText -Action $mmAction -SuccessOutput $successOut -Module $Module)
+
+        $mmPost = Get-MMAgent -ErrorAction SilentlyContinue
+        if ($null -eq $mmPost -or $mmPost.MemoryCompression -ne $enable) {
+            $mmStateDesc = if ($null -eq $mmPost) { "Get-MMAgent returned null" } else { "MemoryCompression=$($mmPost.MemoryCompression)" }
+            throw "Post-$opTag MMAgent verification failed ($mmStateDesc)"
+        }
+
+        $verifiedState = $verifiedLabel
+        if ($smTemporarilyUnlocked) {
+            Write-GUI "    [OK] Verified MMAgent MemoryCompression = $enable before re-locking SysMain (Start=4)."
+        }
+    } catch {
+        $actionError = $_.Exception.Message
+    } finally {
+        if ($smTemporarilyUnlocked) {
+            # Lock Start=4 BEFORE stopping service to prevent SCM trigger-start respawn race
+            try {
+                Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 4 -Module $Module
+                [void](Stop-UltixService -ServiceName "SysMain" -Module $Module)
+            } catch {
+                $relockError = $_.Exception.Message
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Success            = ([string]::IsNullOrEmpty($actionError) -and [string]::IsNullOrEmpty($relockError))
+        VerifiedState      = $verifiedState
+        WasSysMainUnlocked = $smTemporarilyUnlocked
+        ActionError        = $actionError
+        RelockError        = $relockError
+    }
+}
+
 function Invoke-ApplyNVMeTweaks {
     param(
         [array]$SelectedItems,
@@ -866,12 +827,13 @@ function Invoke-ApplyNVMeTweaks {
     )
     if ($SelectedItems.Count -eq 0) {
         Write-GUI " -> No I/O or Memory modifications selected."
-        if ($PassThru.IsPresent) { return [PSCustomObject]@{ Applied = 0; Failed = 0 } }
+        if ($PassThru.IsPresent) { return [PSCustomObject]@{ Applied = 0; Failed = 0; MmVerified = $null } }
         return
     }
 
     $appliedCount = 0
     $failedCount  = 0
+    $mmVerified   = $null
 
     foreach ($item in $SelectedItems) {
         $data = $item.ActionData
@@ -883,39 +845,29 @@ function Invoke-ApplyNVMeTweaks {
                 Set-UltixRebootRequired -Reason "PCIe/NVMe"
                 $appliedCount++
             } elseif ($data.Type -eq "MMAgent") {
-                $smReg   = "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain"
-                $smStart = (Get-ItemProperty -LiteralPath $smReg -Name "Start" -ErrorAction SilentlyContinue).Start
-                $smTemporarilyUnlocked = $false
-                try {
-                    if ($smStart -eq 4) {
-                        Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 3 -Module "Z7_Hardware"
-                        $smTemporarilyUnlocked = $true
-                    }
-                    [void](Invoke-UltixStep -Command "Disable-MMAgent -MemoryCompression" -Action {
-                        Disable-MMAgent -MemoryCompression -ErrorAction Stop
-                    } -SuccessOutput "Disabled System Memory Compression" -Module "Z7_Hardware")
+                $mmRes = Set-UltixMemoryCompression -Mode Disable -Module "Z7_Hardware"
+                if (-not [string]::IsNullOrEmpty($mmRes.RelockError)) {
+                    Write-GUI "    [ERROR] Failed to re-lock SysMain after MMAgent update: $($mmRes.RelockError)"
+                }
+                if (-not [string]::IsNullOrEmpty($mmRes.ActionError)) {
+                    throw $mmRes.ActionError
+                }
+                $mmVerified = $mmRes.VerifiedState
+                if (-not [string]::IsNullOrEmpty($mmRes.RelockError)) {
+                    $failedCount++
+                } else {
                     $appliedCount++
-                } finally {
-                    if ($smTemporarilyUnlocked) {
-                        # Lock Start=4 BEFORE stopping service to prevent SCM trigger-start respawn race
-                        try {
-                            Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 4 -Module "Z7_Hardware"
-                            [void](Stop-UltixService -ServiceName "SysMain" -Module "Z7_Hardware")
-                        } catch {
-                            Write-GUI "    [!] Failed to re-lock SysMain after MMAgent update: $($_.Exception.Message)"
-                        }
-                    }
                 }
             }
         } catch {
             $failedCount++
-            Write-GUI "    [!] Failed to apply: $($item.UIDisplayName)"
+            Write-GUI "    [ERROR] Failed to apply: $($item.UIDisplayName)"
             Write-GUI "    [DEBUG] $($_.Exception.Message)"
         }
     }
 
     if ($PassThru.IsPresent) {
-        return [PSCustomObject]@{ Applied = $appliedCount; Failed = $failedCount }
+        return [PSCustomObject]@{ Applied = $appliedCount; Failed = $failedCount; MmVerified = $mmVerified }
     }
 }
 
@@ -1021,7 +973,7 @@ function Import-UltixHardwareSnapshot {
                     $netApplied++
                 } catch {
                     $netFailed++
-                    Write-GUI "    [!] Failed to enforce Global TCP RSS: $($_.Exception.Message)"
+                    Write-GUI "    [ERROR] Failed to enforce Global TCP RSS: $($_.Exception.Message)"
                 }
             }
             if ($gNet -match "RSC") {
@@ -1032,12 +984,12 @@ function Import-UltixHardwareSnapshot {
                     $netApplied++
                 } catch {
                     $netFailed++
-                    Write-GUI "    [!] Failed to enforce Global TCP RSC: $($_.Exception.Message)"
+                    Write-GUI "    [ERROR] Failed to enforce Global TCP RSC: $($_.Exception.Message)"
                 }
             }
         }
         if ($netFailed -gt 0) {
-            Write-GUI " -> [!] Global TCP RSS/RSC offload profile completed with $netFailed error(s) ($netApplied applied)."
+            Write-GUI " -> [ERROR] Global TCP RSS/RSC offload profile completed with $netFailed error(s) ($netApplied applied)."
         } elseif ($netApplied -gt 0) {
             Write-GUI " -> Enforced Global TCP RSS/RSC offload profile."
         }
@@ -1049,18 +1001,20 @@ function Import-UltixHardwareSnapshot {
 # ------------------------------------------
 function Show-AffinityModal {
     param ([string]$Title, [string]$Description)
-    
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(850, 720); $modal.MinimumSize = New-Object System.Drawing.Size(850, 720); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-    $fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-    $fTip       = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Italic); [void]$localFonts.Add($fTip)
+    $modal = New-UltixModalDialog -Title $Title -Width 850 -Height 755 -MinWidth 850 -MinHeight 755 -BorderStyle "Sizable" `
+        -EngineeringNote "'Save Roster' stores your preset in HKCU\Software\WinUltix\AffinityLasso. You can instantly apply it before gaming using the 'Pre-Flight' desktop shortcut." `
+        -EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 62
 
-    $lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(650, 40); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
-    
+    $lblDesc = New-Object System.Windows.Forms.Label
+    $lblDesc.Text = $Description
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 15)
+    $lblDesc.Size = New-Object System.Drawing.Size(650, 40)
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.Anchor = 'Top, Left, Right'
+
     $btnRefresh = New-UltixButton -Parent $modal -Text "Refresh List" -X 700 -Y 15 -Width 115 -Height 35 -RGB @(60, 100, 150)
     $btnRefresh.Anchor = 'Top, Right'
 
@@ -1070,7 +1024,7 @@ function Show-AffinityModal {
     $listView.BackColor = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
     $listView.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
     $listView.BorderStyle = "FixedSingle"
-    $listView.Font = $fList
+    $listView.Font = Get-UltixFont -Role "GridMono"
     $listView.Anchor = 'Top, Bottom, Left, Right'
     $listView.View = [System.Windows.Forms.View]::Details
     $listView.CheckBoxes = $true
@@ -1117,12 +1071,28 @@ function Show-AffinityModal {
     &$refreshData
     $btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
 
-    $txtCustom = New-Object System.Windows.Forms.TextBox; $txtCustom.Location = New-Object System.Drawing.Point(15, 555); $txtCustom.Size = New-Object System.Drawing.Size(250, 25); $txtCustom.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45); $txtCustom.ForeColor = [System.Drawing.Color]::White; $txtCustom.BorderStyle = "FixedSingle"; $txtCustom.Font = $fDesc; $txtCustom.Anchor = 'Bottom, Left'
+    $txtCustom = New-Object System.Windows.Forms.TextBox
+    $txtCustom.Location = New-Object System.Drawing.Point(15, 555)
+    $txtCustom.Size = New-Object System.Drawing.Size(250, 26)
+    $txtCustom.BackColor = [System.Drawing.Color]::FromArgb(255, 38, 40, 45)
+    $txtCustom.ForeColor = [System.Drawing.Color]::White
+    $txtCustom.BorderStyle = "FixedSingle"
+    $txtCustom.Font = Get-UltixFont -Role "ModalInput"
+    $txtCustom.Anchor = 'Bottom, Left'
     $btnAddExe = New-UltixButton -Parent $modal -Text "+ Add Custom .exe" -X 275 -Y 553 -Width 155 -Height 30 -RGB @(60, 60, 60)
     $btnAddExe.Anchor = 'Bottom, Left'
     $btnAddExe.Add_Click({
-        $exe = $txtCustom.Text.Trim()
-        if ($exe -ne "" -and $exe -match "\.exe$") {
+        $exe          = $txtCustom.Text.Trim()
+        $invalidChars = [System.IO.Path]::GetInvalidFileNameChars()
+        $hasInvalid   = ($exe.IndexOfAny($invalidChars) -ge 0) -or ($exe -match '[\\/:]')
+        $baseName     = if ($exe.Length -gt 4) { $exe.Substring(0, $exe.Length - 4) } else { "" }
+        $isValidExe   = (-not [string]::IsNullOrWhiteSpace($exe)) -and
+                        ($exe -match '(?i)\.exe$') -and
+                        (-not [string]::IsNullOrWhiteSpace($baseName)) -and
+                        ($baseName -notmatch '^\.+$') -and
+                        (-not $hasInvalid)
+
+        if ($isValidExe) {
             $configPath = "HKCU:\Software\WinUltix\AffinityLasso"
             try {
                 Set-UltixRegValue -Path $configPath -Name $exe -Value 1 -Type DWord -Module "Z7_Hardware"
@@ -1130,9 +1100,11 @@ function Show-AffinityModal {
                 &$refreshData
             } catch {
                 Write-GUI "    [!] Failed to add custom Affinity target '${exe}': $($_.Exception.Message)"
-                [System.Windows.Forms.MessageBox]::Show("Failed to save custom executable:`r`n$($_.Exception.Message)", "Registry Write Error", "OK", "Error")
+                [void]([System.Windows.Forms.MessageBox]::Show("Failed to save custom executable:`r`n$($_.Exception.Message)", "Registry Write Error", "OK", "Error"))
             }
-        } else { [System.Windows.Forms.MessageBox]::Show("Process must end with .exe", "Invalid Input") }
+        } else {
+            [void]([System.Windows.Forms.MessageBox]::Show("Enter a valid executable filename only (e.g. 'Discord.exe').`r`nMust end with .exe and cannot contain path separators (\, /, :) or invalid filename characters.", "Invalid Input", "OK", "Warning"))
+        }
     }.GetNewClosure())
 
     $btnDelExe = New-UltixButton -Parent $modal -Text "- Remove Selected" -X 438 -Y 553 -Width 165 -Height 30 -RGB @(100, 60, 60)
@@ -1194,52 +1166,45 @@ function Show-AffinityModal {
     $btnClose.DialogResult = "Cancel"
     $modal.CancelButton = $btnClose
 
-    $lblTip = New-Object System.Windows.Forms.Label
-    $lblTip.Text = "INFO: 'Save Roster' stores your preset in the registry. You can instantly apply it later before gaming using the 'Pre-Flight' desktop shortcut."
-    $lblTip.Location = New-Object System.Drawing.Point(15, 640)
-    $lblTip.Size = New-Object System.Drawing.Size(800, 25)
-    $lblTip.Font = $fTip
-    $lblTip.ForeColor = [System.Drawing.Color]::DarkGray
-    $lblTip.Anchor = 'Bottom, Left'
-
-    $modal.Controls.AddRange(@($lblDesc, $listView, $txtCustom, $lblTip))
+    $modal.Controls.AddRange(@($lblDesc, $listView, $txtCustom))
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void]$modal.ShowOwnedDialog()
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
     }
 }
 
 function Show-CPPCModal {
     param ([string]$Title, [string]$Description)
-    
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(680, 495); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.MinimumSize = New-Object System.Drawing.Size(680, 495)
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-    $fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-    $fNote      = New-Object System.Drawing.Font("Segoe UI", 9.0); [void]$localFonts.Add($fNote)
+    $modal = New-UltixModalDialog -Title $Title -Width 700 -Height 520 -MinWidth 700 -MinHeight 520 -BorderStyle "Sizable" `
+        -EngineeringNote "Click any CPPC setting above to inspect its hardware effect." `
+        -EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 84 -EngineeringNoteY 334
 
-    $lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(630, 40); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
-    
-    $chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 60); $chkList.Size = New-Object System.Drawing.Size(630, 258); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
+    $lblDesc = New-Object System.Windows.Forms.Label
+    $lblDesc.Text = $Description
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+    $lblDesc.Size = New-Object System.Drawing.Size(654, 38)
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.Anchor = 'Top, Left, Right'
 
-    $lblItemNote = New-Object System.Windows.Forms.Label
-    $lblItemNote.Location = New-Object System.Drawing.Point(15, 326)
-    $lblItemNote.Size = New-Object System.Drawing.Size(630, 66)
-    $lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
-    $lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-    $lblItemNote.Font = $fNote
-    $lblItemNote.BorderStyle = "FixedSingle"
-    $lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
-    $lblItemNote.Text = "Click any CPPC setting above to inspect its hardware effect."
-    $lblItemNote.Anchor = 'Bottom, Left, Right'
-    
-    $localData = New-Object System.Collections.ArrayList
+    $chkList = New-Object System.Windows.Forms.CheckedListBox
+    $chkList.Location = New-Object System.Drawing.Point(15, 56)
+    $chkList.Size = New-Object System.Drawing.Size(654, 270)
+    $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+    $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+    $chkList.BorderStyle = "FixedSingle"
+    $chkList.Font = Get-UltixFont -Role "GridMono"
+    $chkList.CheckOnClick = $false
+    $chkList.HorizontalScrollbar = $true
+    $chkList.Anchor = 'Top, Bottom, Left, Right'
+
+    $lblItemNote   = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
+    $localData     = New-Object System.Collections.ArrayList
+    $asyncControls = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
+    $uiState       = @{ PrevIdx = -1; ActiveMode = "" }
 
     $chkList.Add_SelectedIndexChanged({
         if ($chkList.SelectedIndex -ge 0 -and $chkList.SelectedIndex -lt $localData.Count) {
@@ -1247,106 +1212,178 @@ function Show-CPPCModal {
         }
     }.GetNewClosure())
 
-    $refreshData = ({
-        $prevIdx = $chkList.SelectedIndex
-        $chkList.Items.Clear(); $localData.Clear()
-        $auditData = Get-HardwareState_CPPC
-        foreach ($item in $auditData) {
-            [void]$localData.Add($item)
-            if (-not $item.IsDetected) {
-                [void]$chkList.Items.Add("[ UNHIDDEN ] " + $item.UIDisplayName, $false)
-            } else {
-                [void]$chkList.Items.Add("[ HIDDEN ]   " + $item.UIDisplayName, $true)
+    $renderAuditData = ({
+        param([array]$AuditData, [int]$PreferredIndex = -1)
+        if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+        $chkList.BeginUpdate()
+        try {
+            $chkList.Items.Clear()
+            $localData.Clear()
+            foreach ($item in $AuditData) {
+                if ($null -eq $item) { continue }
+                [void]$localData.Add($item)
+                if (-not $item.IsDetected) {
+                    [void]$chkList.Items.Add("[ UNHIDDEN ] " + $item.UIDisplayName, $false)
+                } else {
+                    [void]$chkList.Items.Add("[ HIDDEN ]   " + $item.UIDisplayName, $true)
+                }
             }
+        } finally {
+            $chkList.EndUpdate()
         }
         if ($localData.Count -gt 0) {
-            $targetIdx = if ($prevIdx -ge 0 -and $prevIdx -lt $localData.Count) { $prevIdx } else { 0 }
+            $targetIdx = if ($PreferredIndex -ge 0 -and $PreferredIndex -lt $localData.Count) { $PreferredIndex } else { 0 }
             $chkList.SelectedIndex = $targetIdx
             $lblItemNote.Text = [string]$localData[$targetIdx].Note
+        } else {
+            $lblItemNote.Text = "No CPPC power settings returned by powercfg.exe."
         }
     }.GetNewClosure())
-    &$refreshData 
 
-    $btnUnhide = New-UltixButton -Parent $modal -Text "Unhide Checked" -X 15 -Y 400 -Width 150 -Height 38 -RGB @(60, 100, 150)
+    $refreshData = ({
+        if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+        $uiState.PrevIdx = $chkList.SelectedIndex
+        $chkList.Items.Clear()
+        $localData.Clear()
+        [void]$chkList.Items.Add("[ SCANNING ] Querying active CPPC powercfg values...", $false)
+        $lblItemNote.Text = "Querying active power plan (EPP, Idle Demote, Idle Promote) in background thread..."
+
+        Invoke-AsyncTask -ScriptBlock {
+            return @(Get-HardwareState_CPPC)
+        } -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $auditData = @($output | Where-Object { $null -ne $_ })
+            & $renderAuditData $auditData $uiState.PrevIdx
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $chkList.Items.Clear()
+            [void]$chkList.Items.Add("[ ERROR ] Failed to query CPPC state.", $false)
+            $lblItemNote.Text = "[ERROR] CPPC audit failed: $errText"
+            Write-GUI "    [ERROR] CPPC background audit failed: $errText"
+        }
+    }.GetNewClosure())
+
+    $runCppcModeAsync = ({
+        param([string]$Mode)
+        if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+        $uiState.PrevIdx    = $chkList.SelectedIndex
+        $uiState.ActiveMode = $Mode
+        $lblItemNote.Text   = "Executing CPPC $Mode (powercfg.exe + failsafe task) in background thread..."
+
+        Invoke-AsyncTask -ScriptBlock {
+            param([string]$TargetMode)
+            [void](Set-UltixCPPCState -Mode $TargetMode)
+            return [PSCustomObject]@{
+                AuditData = @(Get-HardwareState_CPPC)
+            }
+        } -Arguments @($Mode) -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+            $auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+            & $renderAuditData $auditData $uiState.PrevIdx
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $lblItemNote.Text = "[ERROR] CPPC $($uiState.ActiveMode) failed: $errText"
+            Write-GUI "    [ERROR] CPPC $($uiState.ActiveMode) background task failed: $errText"
+            [void]([System.Windows.Forms.MessageBox]::Show("CPPC $($uiState.ActiveMode) failed:`r`n$errText", "CPPC Error", "OK", "Error"))
+        }
+    }.GetNewClosure())
+
+    $btnUnhide = New-UltixButton -Parent $modal -Text "Unhide Checked" -X 15 -Y 428 -Width 155 -Height 38 -RGB @(60, 100, 150)
     $btnUnhide.Anchor = 'Bottom, Left'
     $btnUnhide.Add_Click({
         $toUnhide = @()
         for ($i = 0; $i -lt $chkList.Items.Count; $i++) {
-            if ($chkList.GetItemChecked($i)) { $toUnhide += $localData[$i] }
+            if ($i -lt $localData.Count -and $chkList.GetItemChecked($i)) { $toUnhide += $localData[$i] }
         }
         if ($toUnhide.Count -gt 0) { Invoke-ApplyCPPC -SelectedItems $toUnhide }
-        &$refreshData 
+        &$refreshData
     }.GetNewClosure())
 
-    $btnEngage = New-UltixButton -Parent $modal -Text "ENGAGE Max CPPC" -X 173 -Y 400 -Width 175 -Height 38 -RGB @(150, 60, 60)
+    $btnEngage = New-UltixButton -Parent $modal -Text "ENGAGE Max CPPC" -X 178 -Y 428 -Width 180 -Height 38 -RGB @(150, 60, 60)
     $btnEngage.Anchor = 'Bottom, Left'
     $btnEngage.Add_Click({
-        Set-UltixCPPCState -Mode 'Engage'
-        &$refreshData
+        & $runCppcModeAsync 'Engage'
     }.GetNewClosure())
 
-    $btnRelease = New-UltixButton -Parent $modal -Text "RELEASE CPPC" -X 356 -Y 400 -Width 150 -Height 38 -RGB @(150, 100, 60)
+    $btnRelease = New-UltixButton -Parent $modal -Text "RELEASE CPPC" -X 366 -Y 428 -Width 155 -Height 38 -RGB @(150, 100, 60)
     $btnRelease.Anchor = 'Bottom, Left'
     $btnRelease.Add_Click({
-        Set-UltixCPPCState -Mode 'Release'
-        &$refreshData
+        & $runCppcModeAsync 'Release'
     }.GetNewClosure())
 
-    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 514 -Y 400 -Width 131 -Height 38 -RGB @(60, 60, 60)
+    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 529 -Y 428 -Width 140 -Height 38 -RGB @(60, 60, 60)
     $btnClose.Anchor = 'Bottom, Left'
     $btnClose.DialogResult = "Cancel"
     $modal.CancelButton = $btnClose
 
-    $modal.Controls.AddRange(@($lblDesc, $chkList, $lblItemNote))
+    [void]$asyncControls.AddRange([System.Windows.Forms.Control[]]@($chkList, $btnUnhide, $btnEngage, $btnRelease))
+    [void]$chkList.Items.Add("[ SCANNING ] Querying active CPPC powercfg values...", $false)
+
+    $modal.Add_Shown({ &$refreshData }.GetNewClosure())
+    $modal.Controls.AddRange(@($lblDesc, $chkList))
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void]$modal.ShowOwnedDialog()
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
     }
 }
 
 function Show-TimerModal {
     param ([string]$Title, [string]$Description)
-    
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(760, 485); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.MinimumSize = New-Object System.Drawing.Size(760, 485)
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-    $fWarn      = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fWarn)
-    $fTimer     = New-Object System.Drawing.Font("Consolas", 10, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fTimer)
-    $fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-    $fNote      = New-Object System.Drawing.Font("Segoe UI", 9.0); [void]$localFonts.Add($fNote)
+    $modal = New-UltixModalDialog -Title $Title -Width 760 -Height 495 -MinWidth 760 -MinHeight 495 -BorderStyle "Sizable" `
+        -EngineeringNote "Click any timer rule above to inspect its kernel/BCD effect." `
+        -EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 82 -EngineeringNoteY 272
 
-    $lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(710, 38); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
-    
-    $lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] BCD modifications require a system reboot to lock the TSC hardware timer."; $lblWarning.Location = New-Object System.Drawing.Point(15, 55); $lblWarning.Size = New-Object System.Drawing.Size(710, 20); $lblWarning.Font = $fWarn; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
+    $lblDesc = New-Object System.Windows.Forms.Label
+    $lblDesc.Text = $Description
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+    $lblDesc.Size = New-Object System.Drawing.Size(714, 38)
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.Anchor = 'Top, Left, Right'
+
+    $lblWarning = New-Object System.Windows.Forms.Label
+    $lblWarning.Text = "[!] BCD modifications require a system reboot to lock the TSC hardware timer."
+    $lblWarning.UseMnemonic = $false
+    $lblWarning.Location = New-Object System.Drawing.Point(15, 53)
+    $lblWarning.Size = New-Object System.Drawing.Size(714, 20)
+    $lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+    $lblWarning.ForeColor = [System.Drawing.Color]::Orange
+    $lblWarning.Anchor = 'Top, Left, Right'
 
     $lblCurrentTimer = New-Object System.Windows.Forms.Label
+    $lblCurrentTimer.UseMnemonic = $false
     $lblCurrentTimer.Location = New-Object System.Drawing.Point(15, 412)
-    $lblCurrentTimer.Size = New-Object System.Drawing.Size(710, 20)
-    $lblCurrentTimer.Font = $fTimer
+    $lblCurrentTimer.Size = New-Object System.Drawing.Size(714, 22)
+    $lblCurrentTimer.Font = Get-UltixFont -Role "ModalMonoBold"
     $lblCurrentTimer.ForeColor = [System.Drawing.Color]::Yellow
     $lblCurrentTimer.Anchor = 'Bottom, Left, Right'
 
-    $chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 80); $chkList.Size = New-Object System.Drawing.Size(710, 196); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
+    $chkList = New-Object System.Windows.Forms.CheckedListBox
+    $chkList.Location = New-Object System.Drawing.Point(15, 78)
+    $chkList.Size = New-Object System.Drawing.Size(714, 188)
+    $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+    $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+    $chkList.BorderStyle = "FixedSingle"
+    $chkList.Font = Get-UltixFont -Role "GridMono"
+    $chkList.CheckOnClick = $false
+    $chkList.HorizontalScrollbar = $true
+    $chkList.Anchor = 'Top, Bottom, Left, Right'
 
-    $lblItemNote = New-Object System.Windows.Forms.Label
-    $lblItemNote.Location = New-Object System.Drawing.Point(15, 284)
-    $lblItemNote.Size = New-Object System.Drawing.Size(710, 68)
-    $lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
-    $lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-    $lblItemNote.Font = $fNote
-    $lblItemNote.BorderStyle = "FixedSingle"
-    $lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
-    $lblItemNote.Text = "Click any timer rule above to inspect its kernel/BCD effect."
-    $lblItemNote.Anchor = 'Bottom, Left, Right'
-    
-    $localData = New-Object System.Collections.ArrayList
+    $lblItemNote   = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
+    $localData     = New-Object System.Collections.ArrayList
     $testLockState = @{ IsLocked = $false }
+    $asyncControls = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
+    $uiState       = @{ PrevIdx = -1 }
 
     $chkList.Add_SelectedIndexChanged({
         if ($chkList.SelectedIndex -ge 0 -and $chkList.SelectedIndex -lt $localData.Count) {
@@ -1369,23 +1406,59 @@ function Show-TimerModal {
         }
     }.GetNewClosure())
 
-    $refreshData = ({
-        $prevIdx = $chkList.SelectedIndex
-        $chkList.Items.Clear(); $localData.Clear()
-        $auditData = Get-HardwareState_Timer
-        foreach ($item in $auditData) {
-            [void]$localData.Add($item)
-            if ($item.IsOptimized) { [void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName, $false) } 
-            else { [void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName, $true) }
+    $renderAuditData = ({
+        param([array]$AuditData, [int]$PreferredIndex = -1)
+        if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+        $chkList.BeginUpdate()
+        try {
+            $chkList.Items.Clear()
+            $localData.Clear()
+            foreach ($item in $AuditData) {
+                if ($null -eq $item) { continue }
+                [void]$localData.Add($item)
+                if ($item.IsOptimized) { [void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName, $false) }
+                else { [void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName, $true) }
+            }
+        } finally {
+            $chkList.EndUpdate()
         }
         if ($localData.Count -gt 0) {
-            $targetIdx = if ($prevIdx -ge 0 -and $prevIdx -lt $localData.Count) { $prevIdx } else { 0 }
+            $targetIdx = if ($PreferredIndex -ge 0 -and $PreferredIndex -lt $localData.Count) { $PreferredIndex } else { 0 }
             $chkList.SelectedIndex = $targetIdx
             $lblItemNote.Text = [string]$localData[$targetIdx].Note
+        } else {
+            $lblItemNote.Text = "No timer rules returned by audit scanner."
         }
         &$updateTimerLabel $lblCurrentTimer
     }.GetNewClosure())
-    &$refreshData
+
+    $refreshData = ({
+        if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+        $uiState.PrevIdx = $chkList.SelectedIndex
+        $chkList.Items.Clear()
+        $localData.Clear()
+        [void]$chkList.Items.Add("[ SCANNING ] Querying BCD, HPET & kernel timer state...", $false)
+        $lblItemNote.Text = "Auditing BCD timer flags (bcdedit.exe) and ACPI HPET state in background thread..."
+
+        Invoke-AsyncTask -ScriptBlock {
+            return @(Get-HardwareState_Timer)
+        } -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $auditData = @($output | Where-Object { $null -ne $_ })
+            & $renderAuditData $auditData $uiState.PrevIdx
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $chkList.Items.Clear()
+            [void]$chkList.Items.Add("[ ERROR ] Failed to query Timer/BCD state.", $false)
+            $lblItemNote.Text = "[ERROR] Timer audit failed: $errText"
+            Write-GUI "    [ERROR] Timer background audit failed: $errText"
+        }
+    }.GetNewClosure())
+
+    &$updateTimerLabel $lblCurrentTimer
 
     $timerPoll = New-Object System.Windows.Forms.Timer
     $timerPoll.Interval = 500
@@ -1409,122 +1482,192 @@ function Show-TimerModal {
     $btnEngage.Add_Click({
         $applyQueue = @()
         for ($i = 0; $i -lt $chkList.Items.Count; $i++) {
-            if ($chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
+            if ($i -lt $localData.Count -and $chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
         }
-        if ($applyQueue.Count -gt 0) {
-            $res = Invoke-ApplyTimerTweaks -SelectedItems $applyQueue -PassThru
-            if ($res.Failed -gt 0) {
-                [System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) timer rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Action Completed With Errors", "OK", "Warning")
-            } elseif ($res.Applied -gt 0) {
-                [System.Windows.Forms.MessageBox]::Show("Hardware timers optimized. Reboot required for BCD changes.", "Action Completed", "OK", "Information")
-            } else {
-                [System.Windows.Forms.MessageBox]::Show("Selected timer settings are already in the target state.", "No Changes Needed", "OK", "Information")
+        if ($applyQueue.Count -eq 0) {
+            &$refreshData
+            return
+        }
+
+        $uiState.PrevIdx = $chkList.SelectedIndex
+        $lblItemNote.Text = "Applying timer, BCD (bcdedit.exe) and HPET (pnputil.exe) rules in background thread..."
+
+        Invoke-AsyncTask -ScriptBlock {
+            param([array]$Queue)
+            $res = Invoke-ApplyTimerTweaks -SelectedItems $Queue -PassThru
+            return [PSCustomObject]@{
+                Result    = $res
+                AuditData = @(Get-HardwareState_Timer)
             }
+        } -Arguments @(, [object[]]$applyQueue) -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+            $res       = if ($null -ne $payload) { $payload.Result } else { $null }
+            $auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+            & $renderAuditData $auditData $uiState.PrevIdx
+
+            if ($null -ne $res -and $res.Failed -gt 0) {
+                [void]([System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) timer rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Action Completed With Errors", "OK", "Warning"))
+            } elseif ($null -ne $res -and $res.Applied -gt 0) {
+                [void]([System.Windows.Forms.MessageBox]::Show("Hardware timers optimized. Reboot required for BCD changes.", "Action Completed", "OK", "Information"))
+            } else {
+                [void]([System.Windows.Forms.MessageBox]::Show("Selected timer settings are already in the target state.", "No Changes Needed", "OK", "Information"))
+            }
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $lblItemNote.Text = "[ERROR] Timer apply failed: $errText"
+            Write-GUI "    [ERROR] Timer apply background task failed: $errText"
+            [void]([System.Windows.Forms.MessageBox]::Show("Failed to apply timer settings:`r`n$errText", "Timer Apply Error", "OK", "Error"))
         }
-        &$refreshData
     }.GetNewClosure())
 
     $btnRevert = New-UltixButton -Parent $modal -Text "Restore Defaults" -X 208 -Y 362 -Width 155 -Height 38 -RGB @(100, 100, 100)
     $btnRevert.Anchor = 'Bottom, Left'
     $btnRevert.Add_Click({
-        $revertErrors = [System.Collections.Generic.List[string]]::new()
-        $didChange    = $false
+        $uiState.PrevIdx = $chkList.SelectedIndex
+        $lblItemNote.Text = "Restoring default OS timer flags (bcdedit.exe) and HPET (pnputil.exe) in background thread..."
 
-        $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel"
-        try {
-            $hadReg = ($null -ne (Get-ItemProperty -LiteralPath $regPath -Name "GlobalTimerResolutionRequests" -ErrorAction SilentlyContinue).GlobalTimerResolutionRequests)
-            Remove-UltixRegItem -Path $regPath -Name "GlobalTimerResolutionRequests" -IgnoreMissing -Module "Z7_Hardware"
-            if ($hadReg) { $didChange = $true }
-        } catch {
-            $revertErrors.Add("GlobalTimerResolutionRequests: $($_.Exception.Message)")
-            Write-GUI "    [!] Failed to remove GlobalTimerResolutionRequests: $($_.Exception.Message)"
-        }
+        Invoke-AsyncTask -ScriptBlock {
+            $revertErrors = [System.Collections.Generic.List[string]]::new()
+            $didChange    = $false
 
-        $bcdState = Get-UltixBcdTimerFlags
-        foreach ($flag in @("disabledynamictick", "useplatformclock", "useplatformtick")) {
-            if ($bcdState.EnumOk -and -not $bcdState.Present.Contains($flag)) {
-                continue
-            }
+            $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel"
             try {
-                $ec = Invoke-UltixExe -FilePath "bcdedit.exe" -Arguments @("/deletevalue", "{current}", $flag) -Module "Z7_Hardware"
-                if ($ec -ne 0) {
-                    $revertErrors.Add("BCD ($flag): Exit $ec")
-                    Write-GUI "    [!] bcdedit /deletevalue $flag failed (Exit: $ec)"
-                } else {
-                    $didChange = $true
-                }
+                $hadReg = ($null -ne (Get-ItemProperty -LiteralPath $regPath -Name "GlobalTimerResolutionRequests" -ErrorAction SilentlyContinue).GlobalTimerResolutionRequests)
+                Remove-UltixRegItem -Path $regPath -Name "GlobalTimerResolutionRequests" -IgnoreMissing -Module "Z7_Hardware"
+                if ($hadReg) { $didChange = $true }
             } catch {
-                $revertErrors.Add("BCD ($flag): $($_.Exception.Message)")
-                Write-GUI "    [!] bcdedit /deletevalue $flag launch failed: $($_.Exception.Message)"
+                $revertErrors.Add("GlobalTimerResolutionRequests: $($_.Exception.Message)")
+                Write-GUI "    [!] Failed to remove GlobalTimerResolutionRequests: $($_.Exception.Message)"
             }
-        }
 
-        $hpetRoot = "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\PNP0103"
-        if (Test-Path -LiteralPath $hpetRoot) {
-            $hpetSubs = @(Get-ChildItem -LiteralPath $hpetRoot -ErrorAction SilentlyContinue)
-            try {
-                foreach ($sub in $hpetSubs) {
-                    $hpetId = "ACPI\PNP0103\$($sub.PSChildName)"
-                    if ([WinUltix.PnpTree]::IsDeviceDisabled($hpetId)) {
-                        try {
-                            $ec = Invoke-UltixExe -FilePath "pnputil.exe" -Arguments @("/enable-device", "$hpetId") -Module "Z7_Hardware"
-                            if ($ec -ne 0 -and $ec -ne 3010) {
-                                $revertErrors.Add("HPET ($hpetId): pnputil Exit $ec")
-                                Write-GUI "    [!] pnputil /enable-device $hpetId failed (Exit: $ec)"
-                            } else {
-                                $didChange = $true
+            $bcdState = Get-UltixBcdTimerFlags
+            foreach ($flag in @("disabledynamictick", "useplatformclock", "useplatformtick")) {
+                if ($bcdState.EnumOk -and -not $bcdState.Present.Contains($flag)) {
+                    continue
+                }
+                try {
+                    $ec = Invoke-UltixExe -FilePath "bcdedit.exe" -Arguments @("/deletevalue", "{current}", $flag) -Module "Z7_Hardware"
+                    if ($ec -ne 0) {
+                        $revertErrors.Add("BCD ($flag): Exit $ec")
+                        Write-GUI "    [!] bcdedit /deletevalue $flag failed (Exit: $ec)"
+                    } else {
+                        $didChange = $true
+                    }
+                } catch {
+                    $revertErrors.Add("BCD ($flag): $($_.Exception.Message)")
+                    Write-GUI "    [!] bcdedit /deletevalue $flag launch failed: $($_.Exception.Message)"
+                }
+            }
+
+            $hpetRoot = "HKLM:\SYSTEM\CurrentControlSet\Enum\ACPI\PNP0103"
+            if (Test-Path -LiteralPath $hpetRoot) {
+                $hpetSubs = @(Get-ChildItem -LiteralPath $hpetRoot -ErrorAction SilentlyContinue)
+                try {
+                    foreach ($sub in $hpetSubs) {
+                        $hpetId = "ACPI\PNP0103\$($sub.PSChildName)"
+                        if ([WinUltix.PnpTree]::IsDeviceDisabled($hpetId)) {
+                            try {
+                                $ec = Invoke-UltixExe -FilePath "pnputil.exe" -Arguments @("/enable-device", "$hpetId") -Module "Z7_Hardware"
+                                if ($ec -ne 0 -and $ec -ne 3010) {
+                                    $revertErrors.Add("HPET ($hpetId): pnputil Exit $ec")
+                                    Write-GUI "    [!] pnputil /enable-device $hpetId failed (Exit: $ec)"
+                                } else {
+                                    $didChange = $true
+                                }
+                            } catch {
+                                $revertErrors.Add("HPET ($hpetId): $($_.Exception.Message)")
+                                Write-GUI "    [!] pnputil /enable-device $hpetId launch failed: $($_.Exception.Message)"
                             }
-                        } catch {
-                            $revertErrors.Add("HPET ($hpetId): $($_.Exception.Message)")
-                            Write-GUI "    [!] pnputil /enable-device $hpetId launch failed: $($_.Exception.Message)"
                         }
                     }
-                }
-            } finally {
-                foreach ($sub in $hpetSubs) {
-                    if ($null -ne $sub -and $sub -is [System.IDisposable]) { $sub.Dispose() }
+                } finally {
+                    foreach ($sub in $hpetSubs) {
+                        if ($null -ne $sub -and $sub -is [System.IDisposable]) { $sub.Dispose() }
+                    }
                 }
             }
-        }
 
-        if ($didChange) {
-            Set-UltixRebootRequired -Reason "BCD/Timer"
-        }
-
-        if ($revertErrors.Count -eq 0) {
             if ($didChange) {
-                Write-GUI " -> Reverted Timer Subsystem & BCD flags to OS defaults."
-                [System.Windows.Forms.MessageBox]::Show("Default OS timer mechanisms and BCD values restored. HPET enabled. Reboot required.", "Revert Completed", "OK", "Information")
-            } else {
-                Write-GUI " -> Timer Subsystem & BCD flags are already at OS defaults."
-                [System.Windows.Forms.MessageBox]::Show("Timer subsystem and BCD flags are already at OS defaults. No changes were needed.", "Already At Defaults", "OK", "Information")
+                Set-UltixRebootRequired -Reason "BCD/Timer"
             }
-        } else {
-            Write-GUI " -> [!] Timer Revert completed with $($revertErrors.Count) error(s): $($revertErrors -join '; ')"
-            [System.Windows.Forms.MessageBox]::Show("Timer revert finished with $($revertErrors.Count) error(s):`r`n`r`n$($revertErrors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning")
+
+            if ($revertErrors.Count -eq 0) {
+                if ($didChange) {
+                    Write-GUI " -> Reverted Timer Subsystem & BCD flags to OS defaults."
+                } else {
+                    Write-GUI " -> [SKIPPED] Timer Subsystem & BCD flags are already at OS defaults."
+                }
+            } else {
+                Write-GUI " -> [!] Timer Revert completed with $($revertErrors.Count) error(s): $($revertErrors -join '; ')"
+            }
+
+            return [PSCustomObject]@{
+                Errors    = @($revertErrors)
+                DidChange = $didChange
+                AuditData = @(Get-HardwareState_Timer)
+            }
+        } -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+            $errors    = if ($null -ne $payload -and $null -ne $payload.Errors) { @($payload.Errors) } else { @() }
+            $didChange = if ($null -ne $payload) { [bool]$payload.DidChange } else { $false }
+            $auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+            & $renderAuditData $auditData $uiState.PrevIdx
+
+            if ($errors.Count -eq 0) {
+                if ($didChange) {
+                    [void]([System.Windows.Forms.MessageBox]::Show("Default OS timer mechanisms and BCD values restored. HPET enabled. Reboot required.", "Revert Completed", "OK", "Information"))
+                } else {
+                    [void]([System.Windows.Forms.MessageBox]::Show("Timer subsystem and BCD flags are already at OS defaults. No changes were needed.", "Already At Defaults", "OK", "Information"))
+                }
+            } else {
+                [void]([System.Windows.Forms.MessageBox]::Show("Timer revert finished with $($errors.Count) error(s):`r`n`r`n$($errors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning"))
+            }
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $lblItemNote.Text = "[ERROR] Timer revert failed: $errText"
+            Write-GUI "    [ERROR] Timer revert background task failed: $errText"
+            [void]([System.Windows.Forms.MessageBox]::Show("Failed to restore default timer settings:`r`n$errText", "Timer Revert Error", "OK", "Error"))
         }
-        &$refreshData
     }.GetNewClosure())
 
     $btnTestPulse = New-UltixButton -Parent $modal -Text "Test 0.5ms Lock" -X 371 -Y 362 -Width 155 -Height 38 -RGB @(45, 110, 65)
     $btnTestPulse.Anchor = 'Bottom, Left'
     $btnTestPulse.Add_Click({
-        if (-not $testLockState.IsLocked) {
-            Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$true)" -Action {
-                [void][WinUltix.NtDll]::SetTimerResolution(5000, $true)
-            } -SuccessOutput "Engaged 0.5ms (5000 x 100ns) kernel timer lock" -Module "Z7_Hardware"
-            $testLockState.IsLocked = $true
-            $this.Text = "Stop 0.5ms Test"
-            $this.BackColor = [System.Drawing.Color]::FromArgb(255, 160, 90, 40)
-            Write-GUI " -> Engaged live NtSetTimerResolution(5000) 0.5ms kernel clock test."
-        } else {
-            Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$false)" -Action {
-                [void][WinUltix.NtDll]::SetTimerResolution(5000, $false)
-            } -SuccessOutput "Released 0.5ms kernel timer lock" -Module "Z7_Hardware"
-            $testLockState.IsLocked = $false
-            $this.Text = "Test 0.5ms Lock"
-            $this.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 110, 65)
-            Write-GUI " -> Released 0.5ms kernel clock test lock."
+        try {
+            if (-not $testLockState.IsLocked) {
+                [void](Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$true)" -Action {
+                    $ntStatus = [WinUltix.NtDll]::SetTimerResolution(5000, $true)
+                    if ($ntStatus -ne 0) {
+                        throw ("NtSetTimerResolution(5000, true) failed (NTSTATUS: 0x{0:X8})" -f $ntStatus)
+                    }
+                } -SuccessOutput "Engaged 0.5ms (5000 x 100ns) kernel timer lock" -Module "Z7_Hardware")
+                $testLockState.IsLocked = $true
+                $this.Text = "Stop 0.5ms Test"
+                $this.BackColor = [System.Drawing.Color]::FromArgb(255, 160, 90, 40)
+                Write-GUI " -> Engaged live NtSetTimerResolution(5000) 0.5ms kernel clock test."
+            } else {
+                [void](Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$false)" -Action {
+                    $ntStatus = [WinUltix.NtDll]::SetTimerResolution(5000, $false)
+                    if ($ntStatus -ne 0) {
+                        throw ("NtSetTimerResolution(5000, false) failed (NTSTATUS: 0x{0:X8})" -f $ntStatus)
+                    }
+                } -SuccessOutput "Released 0.5ms kernel timer lock" -Module "Z7_Hardware")
+                $testLockState.IsLocked = $false
+                $this.Text = "Test 0.5ms Lock"
+                $this.BackColor = [System.Drawing.Color]::FromArgb(255, 45, 110, 65)
+                Write-GUI " -> Released 0.5ms kernel clock test lock."
+            }
+        } catch {
+            Write-GUI "    [ERROR] 0.5ms timer test toggle failed: $($_.Exception.Message)"
+            [void]([System.Windows.Forms.MessageBox]::Show("Failed to toggle 0.5ms kernel timer resolution:`r`n$($_.Exception.Message)", "Timer Resolution Error", "OK", "Error"))
         }
         &$updateTimerLabel $lblCurrentTimer
     }.GetNewClosure())
@@ -1533,19 +1676,26 @@ function Show-TimerModal {
     $btnRefresh.Anchor = 'Bottom, Left'
     $btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
 
-    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 637 -Y 362 -Width 88 -Height 38 -RGB @(60, 60, 60)
+    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 637 -Y 362 -Width 92 -Height 38 -RGB @(60, 60, 60)
     $btnClose.Anchor = 'Bottom, Left'
     $btnClose.DialogResult = "Cancel"
     $modal.CancelButton = $btnClose
 
-    $modal.Controls.AddRange(@($lblDesc, $lblWarning, $chkList, $lblItemNote, $lblCurrentTimer))
+    [void]$asyncControls.AddRange([System.Windows.Forms.Control[]]@($chkList, $btnEngage, $btnRevert, $btnRefresh))
+    [void]$chkList.Items.Add("[ SCANNING ] Querying BCD, HPET & kernel timer state...", $false)
+
+    $modal.Add_Shown({ &$refreshData }.GetNewClosure())
+    $modal.Controls.AddRange(@($lblDesc, $lblWarning, $chkList, $lblCurrentTimer))
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void]$modal.ShowOwnedDialog()
     } finally {
         if ($testLockState.IsLocked) {
             try {
                 [void](Invoke-UltixStep -Command "[WinUltix.NtDll]::SetTimerResolution(5000, `$false)" -Action {
-                    [void][WinUltix.NtDll]::SetTimerResolution(5000, $false)
+                    $ntStatus = [WinUltix.NtDll]::SetTimerResolution(5000, $false)
+                    if ($ntStatus -ne 0) {
+                        throw ("NtSetTimerResolution(5000, false) failed (NTSTATUS: 0x{0:X8})" -f $ntStatus)
+                    }
                 } -SuccessOutput "Released 0.5ms kernel timer lock on modal close" -Module "Z7_Hardware")
                 Write-GUI " -> Released 0.5ms kernel clock test lock (Modal closed)."
             } catch {
@@ -1555,42 +1705,50 @@ function Show-TimerModal {
         $timerPoll.Stop()
         $timerPoll.Dispose()
         $modal.Dispose()
-        foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
     }
 }
 
 function Show-NVMeModal {
     param ([string]$Title, [string]$Description)
-    
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = $Title; $modal.Size = New-Object System.Drawing.Size(680, 440); $modal.StartPosition = "CenterParent"; $modal.FormBorderStyle = "Sizable"; $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30); $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.MinimumSize = New-Object System.Drawing.Size(680, 440)
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fDesc      = New-Object System.Drawing.Font("Segoe UI", 10); [void]$localFonts.Add($fDesc)
-    $fWarn      = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fWarn)
-    $fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-    $fNote      = New-Object System.Drawing.Font("Segoe UI", 9.0); [void]$localFonts.Add($fNote)
+    $modal = New-UltixModalDialog -Title $Title -Width 680 -Height 460 -MinWidth 680 -MinHeight 460 -BorderStyle "Sizable" `
+        -EngineeringNote "Click any I/O or memory rule above to inspect its hardware effect." `
+        -EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 92 -EngineeringNoteY 258
 
-    $lblDesc = New-Object System.Windows.Forms.Label; $lblDesc.Text = $Description; $lblDesc.Location = New-Object System.Drawing.Point(15, 15); $lblDesc.Size = New-Object System.Drawing.Size(630, 38); $lblDesc.Font = $fDesc; $lblDesc.Anchor = 'Top, Left, Right'
+    $lblDesc = New-Object System.Windows.Forms.Label
+    $lblDesc.Text = $Description
+    $lblDesc.UseMnemonic = $false
+    $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
+    $lblDesc.Size = New-Object System.Drawing.Size(634, 38)
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
+    $lblDesc.Anchor = 'Top, Left, Right'
 
-    $lblWarning = New-Object System.Windows.Forms.Label; $lblWarning.Text = "[!] System reboot is strictly required to apply PCI bus and NVMe driver changes."; $lblWarning.Location = New-Object System.Drawing.Point(15, 55); $lblWarning.Size = New-Object System.Drawing.Size(630, 20); $lblWarning.Font = $fWarn; $lblWarning.ForeColor = [System.Drawing.Color]::Orange; $lblWarning.Anchor = 'Top, Left, Right'
+    $lblWarning = New-Object System.Windows.Forms.Label
+    $lblWarning.Text = "[!] System reboot is strictly required to apply PCI bus and NVMe driver changes."
+    $lblWarning.UseMnemonic = $false
+    $lblWarning.Location = New-Object System.Drawing.Point(15, 52)
+    $lblWarning.Size = New-Object System.Drawing.Size(634, 20)
+    $lblWarning.Font = Get-UltixFont -Role "ModalLabel"
+    $lblWarning.ForeColor = [System.Drawing.Color]::Orange
+    $lblWarning.Anchor = 'Top, Left, Right'
 
-    $chkList = New-Object System.Windows.Forms.CheckedListBox; $chkList.Location = New-Object System.Drawing.Point(15, 80); $chkList.Size = New-Object System.Drawing.Size(630, 162); $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38); $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245); $chkList.BorderStyle = "FixedSingle"; $chkList.Font = $fList; $chkList.CheckOnClick = $false; $chkList.HorizontalScrollbar = $true; $chkList.Anchor = 'Top, Bottom, Left, Right'
+    $chkList = New-Object System.Windows.Forms.CheckedListBox
+    $chkList.Location = New-Object System.Drawing.Point(15, 76)
+    $chkList.Size = New-Object System.Drawing.Size(634, 174)
+    $chkList.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
+    $chkList.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
+    $chkList.BorderStyle = "FixedSingle"
+    $chkList.Font = Get-UltixFont -Role "GridMono"
+    $chkList.CheckOnClick = $false
+    $chkList.HorizontalScrollbar = $true
+    $chkList.Anchor = 'Top, Bottom, Left, Right'
 
-    $lblItemNote = New-Object System.Windows.Forms.Label
-    $lblItemNote.Location = New-Object System.Drawing.Point(15, 250)
-    $lblItemNote.Size = New-Object System.Drawing.Size(630, 72)
-    $lblItemNote.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 22, 25)
-    $lblItemNote.ForeColor = [System.Drawing.Color]::FromArgb(255, 195, 215, 235)
-    $lblItemNote.Font = $fNote
-    $lblItemNote.BorderStyle = "FixedSingle"
-    $lblItemNote.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 4)
-    $lblItemNote.Text = "Click any I/O or memory rule above to inspect its hardware effect."
-    $lblItemNote.Anchor = 'Bottom, Left, Right'
-    
-    $localData = New-Object System.Collections.ArrayList
+    $lblItemNote    = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
+    $localData      = New-Object System.Collections.ArrayList
+    $mmSessionState = @{ Verified = $null }
+    $asyncControls  = [System.Collections.Generic.List[System.Windows.Forms.Control]]::new()
+    $uiState        = @{ PrevIdx = -1 }
 
     $chkList.Add_SelectedIndexChanged({
         if ($chkList.SelectedIndex -ge 0 -and $chkList.SelectedIndex -lt $localData.Count) {
@@ -1598,67 +1756,131 @@ function Show-NVMeModal {
         }
     }.GetNewClosure())
 
-    $refreshData = ({
-        $prevIdx = $chkList.SelectedIndex
-        $modal.UseWaitCursor = $true
-        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
+    $renderAuditData = ({
+        param([array]$AuditData, [int]$PreferredIndex = -1)
+        if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+        $chkList.BeginUpdate()
         try {
-            $chkList.BeginUpdate()
-            $chkList.Items.Clear(); $localData.Clear()
-            $auditData = Get-HardwareState_NVMe
-            foreach ($item in $auditData) {
+            $chkList.Items.Clear()
+            $localData.Clear()
+            foreach ($item in $AuditData) {
+                if ($null -eq $item) { continue }
                 [void]$localData.Add($item)
-                if ($item.IsOptimized) { [void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName, $false) } 
-                else { [void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName, $true) }
-            }
-            $chkList.EndUpdate()
-            if ($localData.Count -gt 0) {
-                $targetIdx = if ($prevIdx -ge 0 -and $prevIdx -lt $localData.Count) { $prevIdx } else { 0 }
-                $chkList.SelectedIndex = $targetIdx
-                $lblItemNote.Text = [string]$localData[$targetIdx].Note
+                if ($item.State -eq "SysMainDisabled") {
+                    if ($mmSessionState.Verified -eq "Enabled") {
+                        [void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName + " [SysMain OFF]", $false)
+                    } elseif ($mmSessionState.Verified -eq "Disabled") {
+                        [void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName + " [SysMain OFF]", $false)
+                    } else {
+                        [void]$chkList.Items.Add("[ SYSMAIN OFF ] " + $item.UIDisplayName, $false)
+                    }
+                } elseif ($item.State -eq "Unavailable") {
+                    [void]$chkList.Items.Add("[ UNAVAILABLE ] " + $item.UIDisplayName, $false)
+                } elseif ($item.IsOptimized) {
+                    [void]$chkList.Items.Add("[ OPTIMIZED ]   " + $item.UIDisplayName, $false)
+                } else {
+                    [void]$chkList.Items.Add("[ UNOPTIMIZED ] " + $item.UIDisplayName, $true)
+                }
             }
         } finally {
-            $modal.UseWaitCursor = $false
-            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+            $chkList.EndUpdate()
+        }
+        if ($localData.Count -gt 0) {
+            $targetIdx = if ($PreferredIndex -ge 0 -and $PreferredIndex -lt $localData.Count) { $PreferredIndex } else { 0 }
+            $chkList.SelectedIndex = $targetIdx
+            $lblItemNote.Text = [string]$localData[$targetIdx].Note
+        } else {
+            $lblItemNote.Text = "No I/O or memory rules returned by audit scanner."
         }
     }.GetNewClosure())
-    &$refreshData 
 
-    $btnEngage = New-UltixButton -Parent $modal -Text "Disable Power States" -X 15 -Y 332 -Width 195 -Height 38 -RGB @(150, 60, 60)
+    $refreshData = ({
+        if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+        $uiState.PrevIdx = $chkList.SelectedIndex
+        $chkList.Items.Clear()
+        $localData.Clear()
+        [void]$chkList.Items.Add("[ SCANNING ] Querying PCIe ASPM, StorNVMe & MMAgent state...", $false)
+        $lblItemNote.Text = "Auditing PCIe ASPM, StorNVMe APST and MMAgent compression in background thread..."
+
+        Invoke-AsyncTask -ScriptBlock {
+            return @(Get-HardwareState_NVMe)
+        } -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $auditData = @($output | Where-Object { $null -ne $_ })
+            & $renderAuditData $auditData $uiState.PrevIdx
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $chkList.Items.Clear()
+            [void]$chkList.Items.Add("[ ERROR ] Failed to query I/O & MMAgent state.", $false)
+            $lblItemNote.Text = "[ERROR] NVMe/MMAgent audit failed: $errText"
+            Write-GUI "    [ERROR] NVMe/MMAgent background audit failed: $errText"
+        }
+    }.GetNewClosure())
+
+    $btnEngage = New-UltixButton -Parent $modal -Text "Disable Power States" -X 15 -Y 360 -Width 195 -Height 38 -RGB @(150, 60, 60)
     $btnEngage.Anchor = 'Bottom, Left'
     $btnEngage.Add_Click({
         $applyQueue = @()
         for ($i = 0; $i -lt $chkList.Items.Count; $i++) {
-            if ($chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
+            if ($i -lt $localData.Count -and $chkList.GetItemChecked($i)) { $applyQueue += $localData[$i] }
         }
-        if ($applyQueue.Count -gt 0) {
-            $modal.UseWaitCursor = $true
-            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
-            $res = $null
-            try {
-                $res = Invoke-ApplyNVMeTweaks -SelectedItems $applyQueue -PassThru
-            } finally {
-                $modal.UseWaitCursor = $false
-                [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
+        if ($applyQueue.Count -eq 0) {
+            &$refreshData
+            return
+        }
+
+        $uiState.PrevIdx = $chkList.SelectedIndex
+        $lblItemNote.Text = "Applying PCIe ASPM, StorNVMe APST and MMAgent settings in background thread..."
+
+        Invoke-AsyncTask -ScriptBlock {
+            param([array]$Queue)
+            $res = Invoke-ApplyNVMeTweaks -SelectedItems $Queue -PassThru
+            return [PSCustomObject]@{
+                Result    = $res
+                AuditData = @(Get-HardwareState_NVMe)
             }
+        } -Arguments @(, [object[]]$applyQueue) -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $payload   = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+            $res       = if ($null -ne $payload) { $payload.Result } else { $null }
+            $auditData = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+
+            if ($null -ne $res -and -not [string]::IsNullOrWhiteSpace($res.MmVerified)) {
+                $mmSessionState.Verified = $res.MmVerified
+            }
+            & $renderAuditData $auditData $uiState.PrevIdx
+
             if ($null -ne $res -and $res.Failed -gt 0) {
-                [System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) I/O or Memory rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Optimization Completed With Errors", "OK", "Warning")
+                [void]([System.Windows.Forms.MessageBox]::Show("Applied $($res.Applied) I/O or Memory rule(s), but $($res.Failed) failed.`r`nCheck the WinUltix log / Expert Console for details.", "Optimization Completed With Errors", "OK", "Warning"))
             } else {
-                [System.Windows.Forms.MessageBox]::Show("Selected I/O and Memory optimizations applied.`nReboot is required for PCIe/NVMe bus changes.", "Optimization Completed", "OK", "Information")
+                [void]([System.Windows.Forms.MessageBox]::Show("Selected I/O and Memory optimizations applied.`r`nReboot is required for PCIe/NVMe bus changes.", "Optimization Completed", "OK", "Information"))
             }
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $lblItemNote.Text = "[ERROR] NVMe/MMAgent apply failed: $errText"
+            Write-GUI "    [ERROR] NVMe/MMAgent apply background task failed: $errText"
+            [void]([System.Windows.Forms.MessageBox]::Show("Failed to apply I/O and Memory optimizations:`r`n$errText", "Optimization Error", "OK", "Error"))
         }
-        &$refreshData
     }.GetNewClosure())
 
-    $btnRevert = New-UltixButton -Parent $modal -Text "Restore OS Defaults" -X 218 -Y 332 -Width 185 -Height 38 -RGB @(100, 100, 100)
+    $btnRevert = New-UltixButton -Parent $modal -Text "Restore OS Defaults" -X 218 -Y 360 -Width 185 -Height 38 -RGB @(100, 100, 100)
     $btnRevert.Anchor = 'Bottom, Left'
     $btnRevert.Add_Click({
-        $revertErrors = [System.Collections.Generic.List[string]]::new()
-        $busChanged   = $false
+        $uiState.PrevIdx = $chkList.SelectedIndex
+        $lblItemNote.Text = "Restoring default PCIe ASPM, StorNVMe APST and MMAgent settings in background thread..."
 
-        $modal.UseWaitCursor = $true
-        [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::WaitCursor
-        try {
+        Invoke-AsyncTask -ScriptBlock {
+            $revertErrors          = [System.Collections.Generic.List[string]]::new()
+            $busChanged            = $false
+            $smTemporarilyUnlocked = $false
+            $mmVerified            = $null
+
             $pciPath = "HKLM:\SYSTEM\CurrentControlSet\Services\PCI\Parameters"
             try {
                 $hadAspm = ($null -ne (Get-ItemProperty -LiteralPath $pciPath -Name "DisableASPM" -ErrorAction SilentlyContinue).DisableASPM)
@@ -1679,66 +1901,85 @@ function Show-NVMeModal {
                 Write-GUI "    [!] Failed to remove StorNVMe IdlePowerMode: $($_.Exception.Message)"
             }
 
-            $smReg   = "HKLM:\SYSTEM\CurrentControlSet\Services\SysMain"
-            $smStart = (Get-ItemProperty -LiteralPath $smReg -Name "Start" -ErrorAction SilentlyContinue).Start
-            $smTemporarilyUnlocked = $false
-            try {
-                if ($smStart -eq 4) {
-                    Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 3 -Module "Z7_Hardware"
-                    $smTemporarilyUnlocked = $true
-                }
-                [void](Invoke-UltixStep -Command "Enable-MMAgent -MemoryCompression" -Action {
-                    Enable-MMAgent -MemoryCompression -ErrorAction Stop
-                } -SuccessOutput "Restored System Memory Compression" -Module "Z7_Hardware")
-            } catch {
-                $revertErrors.Add("MMAgent: $($_.Exception.Message)")
-                Write-GUI "    [!] Failed to restore System Memory Compression (MMAgent): $($_.Exception.Message)"
-            } finally {
-                if ($smTemporarilyUnlocked) {
-                    # Lock Start=4 BEFORE stopping service to prevent SCM trigger-start respawn race
-                    try {
-                        Set-ProtectedServiceStart -ServiceName "SysMain" -StartValue 4 -Module "Z7_Hardware"
-                        [void](Stop-UltixService -ServiceName "SysMain" -Module "Z7_Hardware")
-                    } catch {
-                        $revertErrors.Add("SysMain re-lock: $($_.Exception.Message)")
-                        Write-GUI "    [!] Failed to re-lock SysMain after MMAgent revert: $($_.Exception.Message)"
-                    }
-                }
+            $mmRes = Set-UltixMemoryCompression -Mode Enable -Module "Z7_Hardware"
+            $smTemporarilyUnlocked = $mmRes.WasSysMainUnlocked
+            if (-not [string]::IsNullOrEmpty($mmRes.ActionError)) {
+                $revertErrors.Add("MMAgent: $($mmRes.ActionError)")
+                Write-GUI "    [!] Failed to restore System Memory Compression (MMAgent): $($mmRes.ActionError)"
+            } else {
+                $mmVerified = $mmRes.VerifiedState
             }
-        } finally {
-            $modal.UseWaitCursor = $false
-            [System.Windows.Forms.Cursor]::Current = [System.Windows.Forms.Cursors]::Default
-        }
+            if (-not [string]::IsNullOrEmpty($mmRes.RelockError)) {
+                $revertErrors.Add("SysMain re-lock: $($mmRes.RelockError)")
+                Write-GUI "    [!] Failed to re-lock SysMain after MMAgent revert: $($mmRes.RelockError)"
+            }
 
-        if ($busChanged) {
-            Set-UltixRebootRequired -Reason "PCIe/NVMe"
-        }
+            if ($busChanged) {
+                Set-UltixRebootRequired -Reason "PCIe/NVMe"
+            }
 
-        if ($revertErrors.Count -eq 0) {
-            Write-GUI " -> Restored default PCI ASPM, StorNVMe APST, and MMAgent settings."
-            [System.Windows.Forms.MessageBox]::Show("Standard PCI/NVMe drivers and Memory Compression restored. Reboot is required to apply bus changes.", "Revert Completed", "OK", "Information")
-        } else {
-            Write-GUI " -> [!] I/O & Memory Revert completed with $($revertErrors.Count) error(s): $($revertErrors -join '; ')"
-            [System.Windows.Forms.MessageBox]::Show("Revert finished with $($revertErrors.Count) error(s):`r`n`r`n$($revertErrors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning")
+            if ($revertErrors.Count -eq 0) {
+                Write-GUI " -> Restored default PCI ASPM, StorNVMe APST, and MMAgent settings."
+            } else {
+                Write-GUI " -> [!] I/O & Memory Revert completed with $($revertErrors.Count) error(s): $($revertErrors -join '; ')"
+            }
+
+            return [PSCustomObject]@{
+                Errors             = @($revertErrors)
+                MmVerified         = $mmVerified
+                WasSysMainUnlocked = $smTemporarilyUnlocked
+                AuditData          = @(Get-HardwareState_NVMe)
+            }
+        } -ControlsToDisable $asyncControls.ToArray() -OnComplete {
+            param($output)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $payload    = @($output | Where-Object { $null -ne $_ }) | Select-Object -Last 1
+            $errors     = if ($null -ne $payload -and $null -ne $payload.Errors) { @($payload.Errors) } else { @() }
+            $smUnlocked = if ($null -ne $payload) { [bool]$payload.WasSysMainUnlocked } else { $false }
+            $auditData  = if ($null -ne $payload -and $null -ne $payload.AuditData) { @($payload.AuditData) } else { @() }
+
+            if ($null -ne $payload -and -not [string]::IsNullOrWhiteSpace($payload.MmVerified)) {
+                $mmSessionState.Verified = $payload.MmVerified
+            }
+            & $renderAuditData $auditData $uiState.PrevIdx
+
+            if ($errors.Count -eq 0) {
+                $mmSuffix = if ($smUnlocked) { "`r`nNote: SysMain was re-locked (Start=4), so Memory Compression stays dormant until SysMain is re-enabled." } else { "" }
+                [void]([System.Windows.Forms.MessageBox]::Show("Standard PCI/NVMe drivers and Memory Compression restored. Reboot is required to apply bus changes.$mmSuffix", "Revert Completed", "OK", "Information"))
+            } else {
+                [void]([System.Windows.Forms.MessageBox]::Show("Revert finished with $($errors.Count) error(s):`r`n`r`n$($errors -join "`r`n")`r`n`r`nCheck the WinUltix log / Expert Console for details.", "Revert Completed With Errors", "OK", "Warning"))
+            }
+        } -OnError {
+            param($err)
+            if ($modal.IsDisposed -or $chkList.IsDisposed) { return }
+            $errText = if ($err -is [System.Exception]) { $err.Message } elseif ($null -ne $err) { [string]$err } else { "Unknown error" }
+            $lblItemNote.Text = "[ERROR] NVMe/MMAgent revert failed: $errText"
+            Write-GUI "    [ERROR] NVMe/MMAgent revert background task failed: $errText"
+            [void]([System.Windows.Forms.MessageBox]::Show("Failed to restore default I/O and Memory settings:`r`n$errText", "Revert Error", "OK", "Error"))
         }
+    }.GetNewClosure())
+
+    $btnRefresh = New-UltixButton -Parent $modal -Text "Refresh Audit" -X 411 -Y 360 -Width 135 -Height 38 -RGB @(60, 100, 150)
+    $btnRefresh.Anchor = 'Bottom, Left'
+    $btnRefresh.Add_Click({
+        $mmSessionState.Verified = $null
         &$refreshData
     }.GetNewClosure())
 
-    $btnRefresh = New-UltixButton -Parent $modal -Text "Refresh Audit" -X 411 -Y 332 -Width 135 -Height 38 -RGB @(60, 100, 150)
-    $btnRefresh.Anchor = 'Bottom, Left'
-    $btnRefresh.Add_Click({ &$refreshData }.GetNewClosure())
-
-    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 554 -Y 332 -Width 91 -Height 38 -RGB @(60, 60, 60)
+    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 554 -Y 360 -Width 95 -Height 38 -RGB @(60, 60, 60)
     $btnClose.Anchor = 'Bottom, Left'
     $btnClose.DialogResult = "Cancel"
     $modal.CancelButton = $btnClose
 
-    $modal.Controls.AddRange(@($lblDesc, $chkList, $lblItemNote, $lblWarning))
+    [void]$asyncControls.AddRange([System.Windows.Forms.Control[]]@($chkList, $btnEngage, $btnRevert, $btnRefresh))
+    [void]$chkList.Items.Add("[ SCANNING ] Querying PCIe ASPM, StorNVMe & MMAgent state...", $false)
+
+    $modal.Add_Shown({ &$refreshData }.GetNewClosure())
+    $modal.Controls.AddRange(@($lblDesc, $lblWarning, $chkList))
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void]$modal.ShowOwnedDialog()
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
     }
 }
 
@@ -1784,35 +2025,26 @@ function Get-QuantumSchedulerInfo {
 }
 
 function Show-QuantumSchedulerModal {
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = "WinUltix - Quantum Scheduler Matrix (Win32PrioritySeparation)"
-    $modal.Size = New-Object System.Drawing.Size(760, 520)
-    $modal.MinimumSize = New-Object System.Drawing.Size(760, 520)
-    $modal.StartPosition = "CenterParent"
-    $modal.FormBorderStyle = "FixedDialog"
-    $modal.MaximizeBox = $false
-    $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 30, 30, 30)
-    $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
-
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fDesc      = New-Object System.Drawing.Font("Segoe UI", 9.5); [void]$localFonts.Add($fDesc)
-    $fTelemetry = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold); [void]$localFonts.Add($fTelemetry)
-    $fList      = New-Object System.Drawing.Font("Consolas", 10.5); [void]$localFonts.Add($fList)
-    $fDetail    = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Italic); [void]$localFonts.Add($fDetail)
+    $modal = New-UltixModalDialog -Title "WinUltix - Quantum Scheduler Matrix (Win32PrioritySeparation)" `
+        -Width 760 -Height 520 -MinWidth 760 -MinHeight 520 -BorderStyle "FixedDialog" `
+        -EngineeringNote "Select a quantum profile above to inspect its scheduler behavior." `
+        -EngineeringNoteTitle "ENGINEERING NOTE" -EngineeringNotePosition "Bottom" -EngineeringNoteHeight 96 -EngineeringNoteY 315
 
     $lblDesc = New-Object System.Windows.Forms.Label
     $lblDesc.Text = "Modifies HKLM\...\PriorityControl\Win32PrioritySeparation. The Windows kernel (PsChangeQuantumTable) applies changes INSTANTLY in real time without a reboot, allowing live A/B testing in games."
+    $lblDesc.UseMnemonic = $false
     $lblDesc.Location = New-Object System.Drawing.Point(15, 12)
-    $lblDesc.Size = New-Object System.Drawing.Size(715, 38)
-    $lblDesc.Font = $fDesc
+    $lblDesc.Size = New-Object System.Drawing.Size(714, 38)
+    $lblDesc.ForeColor = [System.Drawing.Color]::FromArgb(255, 220, 225, 232)
+    $lblDesc.Font = Get-UltixFont -Role "ModalDesc"
 
     $lblTelemetry = New-Object System.Windows.Forms.Label
+    $lblTelemetry.UseMnemonic = $false
     $lblTelemetry.Location = New-Object System.Drawing.Point(15, 55)
-    $lblTelemetry.Size = New-Object System.Drawing.Size(715, 72)
+    $lblTelemetry.Size = New-Object System.Drawing.Size(714, 72)
     $lblTelemetry.BackColor = [System.Drawing.Color]::FromArgb(255, 20, 20, 20)
     $lblTelemetry.ForeColor = [System.Drawing.Color]::LightGreen
-    $lblTelemetry.Font = $fTelemetry
+    $lblTelemetry.Font = Get-UltixFont -Role "ModalMonoBold"
     $lblTelemetry.BorderStyle = "FixedSingle"
     $lblTelemetry.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 6)
 
@@ -1826,18 +2058,14 @@ function Show-QuantumSchedulerModal {
 
     $listBox = New-Object System.Windows.Forms.ListBox
     $listBox.Location = New-Object System.Drawing.Point(15, 140)
-    $listBox.Size = New-Object System.Drawing.Size(715, 165)
+    $listBox.Size = New-Object System.Drawing.Size(714, 165)
     $listBox.BackColor = [System.Drawing.Color]::FromArgb(255, 32, 34, 38)
     $listBox.ForeColor = [System.Drawing.Color]::FromArgb(255, 235, 240, 245)
     $listBox.BorderStyle = "FixedSingle"
-    $listBox.Font = $fList
+    $listBox.Font = Get-UltixFont -Role "GridMono"
     foreach ($p in $profiles) { [void]$listBox.Items.Add($p.Name) }
 
-    $lblDetail = New-Object System.Windows.Forms.Label
-    $lblDetail.Location = New-Object System.Drawing.Point(15, 315)
-    $lblDetail.Size = New-Object System.Drawing.Size(715, 45)
-    $lblDetail.ForeColor = [System.Drawing.Color]::Silver
-    $lblDetail.Font = $fDetail
+    $lblDetail = $modal.UltixNotePanel.Controls[$modal.UltixNotePanel.Controls.Count - 1]
 
     $refreshInfo = ({
         $info = Get-QuantumSchedulerInfo
@@ -1854,7 +2082,7 @@ function Show-QuantumSchedulerModal {
 
     $listBox.Add_SelectedIndexChanged({
         if ($listBox.SelectedIndex -ge 0) {
-            $lblDetail.Text = "Engineering Note: " + $profiles[$listBox.SelectedIndex].Desc
+            $lblDetail.Text = $profiles[$listBox.SelectedIndex].Desc
         }
     }.GetNewClosure())
 
@@ -1887,16 +2115,15 @@ function Show-QuantumSchedulerModal {
         &$refreshInfo
     }.GetNewClosure())
 
-    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 610 -Y 425 -Width 120 -Height 38 -RGB @(60, 60, 60)
+    $btnClose = New-UltixButton -Parent $modal -Text "Close" -X 609 -Y 425 -Width 120 -Height 38 -RGB @(60, 60, 60)
     $btnClose.DialogResult = "Cancel"
     $modal.CancelButton = $btnClose
 
-    $modal.Controls.AddRange(@($lblDesc, $lblTelemetry, $listBox, $lblDetail))
+    $modal.Controls.AddRange(@($lblDesc, $lblTelemetry, $listBox))
     try {
-        [void]$modal.ShowDialog($global:form)
+        [void]$modal.ShowOwnedDialog()
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) { if ($null -ne $f) { $f.Dispose() } }
     }
 }
 

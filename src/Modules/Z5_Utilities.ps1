@@ -1,9 +1,59 @@
-﻿# ==========================================
+# ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # Z5_UTILITIES.PS1 - SECURITY, PRIVACY & CONTROL MODULE
 # Z5_Utilities: Security & Control module. Privacy & UWP AppPrivacy, Boot & UEFI WPBT block, 4-Layer USB Storage & BadUSB/DMA Perimeter Guard, Dual-Layer SRP+IFEO Execution Locks, Hardened DNS + Native DoH Enforcer, and classic Win32 applets.
 # ==========================================
+
+# ------------------------------------------
+# Z5: PRIVACY & SYSTEM BOOT REGISTRY AUDITS
+# ------------------------------------------
+function Get-RegState_Privacy {
+    $rules = @()
+    $rules += @{ UIDisplayName = "Privacy: Suppress UX Experience Reporting (Telemetry)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\ExperienceReporting"; Name = "SuppressExperienceReporting"; Expected = 1; Default = 0; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Privacy: Block OS Telemetry & Data Collection"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"; Name = "AllowTelemetry"; Expected = 0; Default = 3; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Privacy: Disable App Advertising ID"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; Name = "Enabled"; Expected = 0; Default = 1; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Privacy: Disable Timeline & Activity History tracking"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\System"; Name = "PublishUserActivities"; Expected = 0; Default = 1; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Privacy: Disable Tailored Experiences"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Privacy"; Name = "TailoredExperiencesWithDiagnosticDataEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Privacy: Disable Cloud Speech Recognition"; Path = "HKCU:\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy"; Name = "HasAccepted"; Expected = 0; Default = 1; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Privacy: Restrict Implicit Ink/Text Collection"; Path = "HKCU:\Software\Microsoft\InputPersonalization"; Name = "RestrictImplicitInkCollection"; Expected = 1; Default = 0; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Background Apps: Block UWP apps from running globally (Optional)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications"; Name = "GlobalUserDisabled"; Expected = 1; Default = 0; Type = "DWord"; OptIn = $true }
+    
+    $uwpBlocks = @("LetAppsRunInBackground", "LetAppsAccessSync", "LetAppsActivateWithVoice", "LetAppsAccessCallHistory", "LetAppsAccessPhone", "LetAppsAccessMessaging", "LetAppsAccessEmail", "LetAppsAccessContacts", "LetAppsAccessDocuments", "LetAppsAccessDownloads", "LetAppsAccessMusic", "LetAppsAccessPictures", "LetAppsAccessVideos", "LetAppsAccessFileSystem", "LetAppsAccessLocation", "LetAppsAccessMotion", "LetAppsAccessTrustedDevices", "LetAppsSyncWithDevices", "LetAppsAccessDiagnostics", "LetAppsAccessTasks", "LetAppsAccessCalendar")
+    foreach ($app in $uwpBlocks) { $rules += @{ UIDisplayName = "UWP Permissions: Block $app"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = $app; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord" } }
+
+    $uwpOptInBlocks = @("LetAppsAccessIdentity", "LetAppsAccessAccountInfo", "LetAppsAccessBluetooth", "LetAppsAccessRadios", "LetAppsAccessNotifications")
+    foreach ($optApp in $uwpOptInBlocks) { $rules += @{ UIDisplayName = "UWP Permissions: Block $optApp (Optional - May affect Xbox/BT apps)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = $optApp; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true } }
+
+    $rules += @{ UIDisplayName = "UWP Permissions: Block LetAppsAccessCamera (Warning: Blocks Webcams globally)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = "LetAppsAccessCamera"; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true }
+    $rules += @{ UIDisplayName = "UWP Permissions: Block LetAppsAccessMicrophone (Warning: Blocks Mics globally)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\AppPrivacy"; Name = "LetAppsAccessMicrophone"; Expected = 2; Default = "DELETE_VALUE"; Type = "DWord"; OptIn = $true }
+
+    $rules += @{ UIDisplayName = "Edge: Disable Startup Boost (Background Process)"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "StartupBoostEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+    $rules += @{ UIDisplayName = "Edge: Disable Background Mode"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Edge"; Name = "BackgroundModeEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+    
+    $cdm = "HKCU:\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+    $cdmKeys = @("OemPreInstalledAppsEnabled", "PreInstalledAppsEnabled", "SilentInstalledAppsEnabled", "ContentDeliveryAllowed", "FeatureManagementEnabled", "PreInstalledAppsEverEnabled", "SoftLandingEnabled", "SubscribedContentEnabled", "SystemPaneSuggestionsEnabled", "SubscribedContent-310093Enabled", "SubscribedContent-338388Enabled", "SubscribedContent-338389Enabled", "SubscribedContent-338393Enabled", "SubscribedContent-353694Enabled", "SubscribedContent-353696Enabled")
+    foreach ($k in $cdmKeys) { $rules += @{ UIDisplayName = "Junk Blocker: Disable Content Delivery ($k)"; Path = $cdm; Name = $k; Expected = 0; Default = 1; Type = "DWord" } }
+    
+    return Invoke-RegistryAudit -Rules $rules
+}
+
+function Get-RegState_SystemBoot {
+    $ramKB = [WinUltix.NativeMethods]::GetTotalPhysicalMemoryKB()
+
+    $rules = @(
+        @{ UIDisplayName = "Boot: Disable Fast Startup (Prevents kernel hibernation bugs)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"; Name = "HiberbootEnabled"; Expected = 0; Default = 1; Type = "DWord" }
+        @{ UIDisplayName = "Boot: Disable Explorer Startup Delay (Instant Desktop Load)"; Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Serialize"; Name = "StartupDelayInMSec"; Expected = 0; Default = "DELETE_KEY"; Type = "DWord" }
+        @{ UIDisplayName = "Kernel: Consolidate SvcHost Processes (Dynamic RAM Threshold)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control"; Name = "SvcHostSplitThresholdInKB"; Expected = $ramKB; Default = 3670016; ValidValues = @($ramKB, ($ramKB + 1048576)); Type = "DWord" }
+        @{ UIDisplayName = "Security: Block BIOS/UEFI Software Injections (WPBT)"; Path = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager"; Name = "DisableWpbtExecution"; Expected = 1; Default = 0; Type = "DWord" }
+        @{ UIDisplayName = "System: Block OneDrive File Sync Integration"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive"; Name = "DisableFileSyncNGSC"; Expected = 1; Default = 0; Type = "DWord" }
+        @{ UIDisplayName = "System: Block OneDrive Network Traffic Pre-Sign-In"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\OneDrive"; Name = "PreventNetworkTrafficPreUserSignIn"; Expected = 1; Default = 0; Type = "DWord" }
+        @{ UIDisplayName = "Security: Disable Remote Desktop (RDP) access"; Path = "HKLM:\System\CurrentControlSet\Control\Terminal Server"; Name = "fDenyTSConnections"; Expected = 1; Default = 0; Type = "DWord"; OptIn = $true }
+        @{ UIDisplayName = "System: Disable Insider Preview Builds"; Path = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PreviewBuilds"; Name = "AllowBuildPreview"; Expected = 0; Default = 1; Type = "DWord" }
+        @{ UIDisplayName = "Boot: Enable Verbose Status Messages"; Path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"; Name = "verbosestatus"; Expected = 1; Default = 0; Type = "DWord" }
+    )
+    return Invoke-RegistryAudit -Rules $rules
+}
 
 # ------------------------------------------
 # Z5: USB MASS STORAGE, WPD/MTP & BADUSB / DMA PERIMETER GUARD
@@ -80,11 +130,6 @@ function Invoke-ApplyUsbSecurity {
         $storPolKey = "HKLM:\SYSTEM\CurrentControlSet\Control\StorageDevicePolicies"
         $fveKey     = "HKLM:\SOFTWARE\Policies\Microsoft\FVE"
         $pwrKey     = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power"
-
-        $logLine = {
-            param([string]$Msg)
-            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-        }
 
         $verb           = if ($Op -eq 'Apply') { "Enforcing" } else { "Reverting" }
         $total          = [math]::Max(1, $Items.Count)
@@ -195,7 +240,7 @@ function Invoke-ApplyUsbSecurity {
                 $succeededCount++
             } catch {
                 $errorCount++
-                & $logLine "    [ERROR] Failed on USB Security Layer '$layer' ($($item.UIDisplayName)): $($_.Exception.Message)"
+                Write-GUI "    [ERROR] Failed on USB Security Layer '$layer' ($($item.UIDisplayName)): $($_.Exception.Message)"
             }
         }
 
@@ -210,12 +255,360 @@ function Invoke-ApplyUsbSecurity {
     } -OnComplete ({
         param($taskOut)
         Update-Progress 0
-        $res      = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixUsbResult").Count -gt 0 }) | Select-Object -Last 1
+        $trail    = if ($null -eq $UltixSync) { "`n" } else { "" }
+        $res      = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixUsbResult"
         $errCount = if ($null -ne $res) { [int]$res.ErrorCount } else { 0 }
+
         if ($errCount -gt 0) {
-            Write-GUI " -> [!] USB Perimeter Security configuration finished with $errCount error(s) ($Operation).`n"
+            Write-GUI " -> [!] USB Perimeter Security configuration finished with $errCount error(s) ($Operation).$trail"
         } else {
-            Write-GUI " -> USB Perimeter Security configuration completed ($Operation).`n"
+            Write-GUI " -> USB Perimeter Security configuration completed ($Operation).$trail"
+        }
+    }.GetNewClosure())
+}
+
+# ------------------------------------------
+# Z5: SRP & IFEO (DUAL-LAYER EXECUTION LOCKS)
+# ------------------------------------------
+function Get-DeterministicSrpGuid {
+    param([Parameter(Mandatory=$true)][string]$InputString)
+    $md5 = [System.Security.Cryptography.MD5]::Create()
+    try {
+        $hashBytes = $md5.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($InputString.ToLowerInvariant()))
+        return "{" + ([guid]::new($hashBytes)).ToString().ToUpper() + "}"
+    } finally {
+        if ($null -ne $md5) { $md5.Dispose() }
+    }
+}
+
+function Get-RegState_SRP {
+    $targets = @(
+        @{ UIDisplayName = "SRP+IFEO Lock: Windows Widgets (Widgets.exe)"; TargetPath = "$env:ProgramFiles\WindowsApps\MicrosoftWindows.Client.WebExperience*\Dashboard\Widgets.exe"; ExeName = "Widgets.exe"; IsCustom = $false }
+        @{ UIDisplayName = "SRP+IFEO Lock: Compatibility Telemetry (CompatTelRunner.exe)"; TargetPath = "$env:windir\System32\CompatTelRunner.exe"; ExeName = "CompatTelRunner.exe"; IsCustom = $false }
+        @{ UIDisplayName = "SRP+IFEO Lock: Hardware Telemetry (DeviceCensus.exe)"; TargetPath = "$env:windir\System32\DeviceCensus.exe"; ExeName = "DeviceCensus.exe"; IsCustom = $false }
+        @{ UIDisplayName = "SRP+IFEO Lock: GameBar Telemetry (GameBarPresenceWriter.exe)"; TargetPath = "$env:windir\System32\GameBarPresenceWriter.exe"; ExeName = "GameBarPresenceWriter.exe"; IsCustom = $false }
+        @{ UIDisplayName = "SRP+IFEO Lock: Edge Background Updater - Blocks WinGet Edge/WebView2 updates (MicrosoftEdgeUpdate.exe)"; TargetPath = "${env:ProgramFiles(x86)}\Microsoft\EdgeUpdate\MicrosoftEdgeUpdate.exe"; ExeName = "MicrosoftEdgeUpdate.exe"; IsCustom = $false; OptIn = $true }
+    )
+    
+    $customKey = "HKLM:\SOFTWARE\WinUltix\SRP"
+    $customMap = Get-UltixRegValueMap -Path $customKey
+    foreach ($kvp in $customMap.GetEnumerator()) {
+        $customPath = [string]$kvp.Value
+        if (-not [string]::IsNullOrWhiteSpace($kvp.Key) -and -not [string]::IsNullOrWhiteSpace($customPath)) {
+            $exeLeaf = [System.IO.Path]::GetFileName($customPath)
+            $targets += @{ UIDisplayName = "SRP+IFEO Lock (Custom): $($kvp.Key)"; TargetPath = $customPath; ExeName = $exeLeaf; IsCustom = $true }
+        }
+    }
+
+    $results  = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $srpRoot  = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
+    $srpBase  = "$srpRoot\0\Paths"
+    $ifeoBase = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+    
+    $srpRootProps = Get-ItemProperty -LiteralPath $srpRoot -Name "DefaultLevel", "TransparentEnabled" -ErrorAction SilentlyContinue
+    $saferMasterActive = ($null -ne $srpRootProps -and $srpRootProps.DefaultLevel -eq 262144 -and $srpRootProps.TransparentEnabled -eq 1)
+
+    foreach ($target in $targets) {
+        $guid = Get-DeterministicSrpGuid -InputString $target.TargetPath
+        $ruleKey = "$srpBase\$guid"
+        
+        $srpRuleProps = Get-ItemProperty -LiteralPath $ruleKey -Name "SaferFlags", "ItemData" -ErrorAction SilentlyContinue
+        $srpLocked = ($saferMasterActive -and $null -ne $srpRuleProps -and $srpRuleProps.SaferFlags -eq 0)
+
+        $ifeoKey = "$ifeoBase\$($target.ExeName)"
+        $ifeoLocked = $false
+
+        if (Test-Path -LiteralPath $ifeoKey) {
+            $ifeoProps = Get-ItemProperty -LiteralPath $ifeoKey -Name "Debugger", "UseFilter" -ErrorAction SilentlyContinue
+            if ($target.IsCustom -and $target.TargetPath -notmatch '[\*\?]') {
+                $filterSubKey = "$ifeoKey\$guid"
+                $subProps = Get-ItemProperty -LiteralPath $filterSubKey -Name "Debugger", "FilterFullPath" -ErrorAction SilentlyContinue
+                $ifeoLocked = (
+                    ($null -ne $ifeoProps -and $ifeoProps.UseFilter -eq 1 -and $null -ne $subProps -and $subProps.Debugger -match "systray\.exe" -and $subProps.FilterFullPath -eq $target.TargetPath) -or
+                    ($null -ne $ifeoProps -and $ifeoProps.Debugger -match "systray\.exe")
+                )
+            } else {
+                $ifeoLocked = ($null -ne $ifeoProps -and $ifeoProps.Debugger -match "systray\.exe")
+            }
+        }
+
+        $isDetected = -not ($srpLocked -and $ifeoLocked)
+        
+        $results.Add([PSCustomObject]@{
+            UIDisplayName = $target.UIDisplayName
+            IsDetected    = $isDetected
+            OptIn         = [bool]$target.OptIn
+            ActionData    = $target
+        })
+    }
+    return @($results)
+}
+
+function Invoke-ApplySRP {
+    param(
+        [Parameter(Mandatory=$true)][array]$SelectedItems,
+        [ValidateSet('Apply', 'Revert')][string]$Operation = 'Apply',
+        [System.Windows.Forms.Control[]]$ControlsToDisable = @(),
+        [switch]$ClearCustomRosterOnSuccess
+    )
+
+    if ($SelectedItems.Count -eq 0) {
+        Write-GUI " -> No execution locks selected."
+        return
+    }
+
+    Update-Progress 5
+
+    Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($SelectedItems, $Operation, $ClearCustomRosterOnSuccess.IsPresent) -ScriptBlock {
+        param([array]$Items, [string]$Op, [bool]$ClearCustomRoster)
+
+        $total               = $Items.Count
+        $current             = 0
+        $errorCount          = 0
+        $gpUpdateFailed      = $false
+        $customRosterCleared = $false
+
+        $srpRoot  = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Safer\CodeIdentifiers"
+        $srpPaths = "$srpRoot\0\Paths"
+        $ifeoBase = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+        $nullStub = "$env:SystemRoot\System32\systray.exe"
+
+        $getHklmSubKeyNames = {
+            param([string]$PsRegPath)
+            $relPath   = $PsRegPath -replace '^HKLM:\\', ''
+            $parentKey = $null
+            try {
+                $parentKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($relPath, $false)
+                if ($null -eq $parentKey) { return $null }
+                return ,([string[]]$parentKey.GetSubKeyNames())
+            } catch {
+                return $null
+            } finally {
+                if ($null -ne $parentKey) { $parentKey.Dispose() }
+            }
+        }
+
+        if ($Op -eq 'Apply') {
+            $srpSettings = [ordered]@{
+                "AuthenticodeEnabled" = 0
+                "DefaultLevel"        = 262144
+                "TransparentEnabled"  = 1
+                "PolicyScope"         = 0
+            }
+            foreach ($kvp in $srpSettings.GetEnumerator()) {
+                Set-UltixRegValue -Path $srpRoot -Name $kvp.Key -Value $kvp.Value -Type DWord -Module "Z5_Utilities"
+            }
+
+            $exeTypes = [string[]]@("BAT","CMD","COM","EXE","HTA","LNK","MSI","OCX","PIF","REG","SCR","VBS","WSF")
+            Set-UltixRegValue -Path $srpRoot -Name "ExecutableTypes" -Value $exeTypes -Type MultiString -Module "Z5_Utilities"
+
+            foreach ($srpContainer in @("$srpRoot\0", "$srpRoot\262144", $srpPaths)) {
+                if (-not (Test-Path -LiteralPath $srpContainer)) {
+                    [void](Invoke-UltixStep -Command "New-Item -Path '$srpContainer' -Force" -Action {
+                        New-Item -Path $srpContainer -Force -ErrorAction Stop | Out-Null
+                        "Created registry container: $srpContainer"
+                    } -Module "Z5_Utilities")
+                }
+            }
+        }
+
+        $actionVerb    = if ($Op -eq 'Apply') { "Enforcing" } else { "Removing" }
+        $policyChanged = $false
+
+        foreach ($item in $Items) {
+            $current++
+            if ($null -ne $UltixSync) {
+                $UltixSync.Progress = [int](($current / $total) * 75)
+                $UltixSync.Logs.Enqueue(" -> $($actionVerb): $($item.UIDisplayName)")
+            } else {
+                Update-Progress ([int](($current / $total) * 75))
+                Write-GUI " -> $($actionVerb): $($item.UIDisplayName)"
+            }
+
+            $target       = $item.ActionData
+            $guid         = Get-DeterministicSrpGuid -InputString $target.TargetPath
+            $ruleKey      = "$srpPaths\$guid"
+            $ifeoKey      = "$ifeoBase\$($target.ExeName)"
+            $filterSubKey = "$ifeoKey\$guid"
+
+            try {
+                if ($Op -eq 'Apply') {
+                    $srpSubNames = & $getHklmSubKeyNames $srpPaths
+                    if ($null -ne $srpSubNames) {
+                        foreach ($subChild in $srpSubNames) {
+                            $subPath      = Join-Path -Path $srpPaths -ChildPath $subChild
+                            $existingData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
+                            if ($existingData -eq $target.TargetPath -and $subChild -ne $guid) {
+                                Remove-UltixRegItem -Path $subPath -IgnoreMissing -Module "Z5_Utilities"
+                            }
+                        }
+                    }
+
+                    Set-UltixRegValue -Path $ruleKey -Name "Description" -Value "WinUltix SRP Lockdown" -Type String -Module "Z5_Utilities"
+                    Set-UltixRegValue -Path $ruleKey -Name "ItemData" -Value $target.TargetPath -Type String -Module "Z5_Utilities"
+                    Set-UltixRegValue -Path $ruleKey -Name "SaferFlags" -Value 0 -Type DWord -Module "Z5_Utilities"
+
+                    if ($target.IsCustom -and $target.TargetPath -notmatch '[\*\?]') {
+                        # Scoped kernel filter (FilterFullPath) so custom .exe blocks do not collide with other apps sharing the same filename
+                        Set-UltixRegValue -Path $ifeoKey -Name "UseFilter" -Value 1 -Type DWord -Module "Z5_Utilities"
+                        Set-UltixRegValue -Path $ifeoKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z5_Utilities"
+                        Set-UltixRegValue -Path $filterSubKey -Name "FilterFullPath" -Value $target.TargetPath -Type String -Module "Z5_Utilities"
+                        Set-UltixRegValue -Path $filterSubKey -Name "Debugger" -Value $nullStub -Type String -Module "Z5_Utilities"
+                        Set-UltixRegValue -Path $filterSubKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z5_Utilities"
+                    } else {
+                        # Global kernel image lock (intercepts wildcard paths such as WindowsApps\...\Widgets.exe across updates)
+                        Remove-UltixRegItem -Path $ifeoKey -Name "UseFilter" -IgnoreMissing -Module "Z5_Utilities"
+                        Set-UltixRegValue -Path $ifeoKey -Name "Debugger" -Value $nullStub -Type String -Module "Z5_Utilities"
+                        Set-UltixRegValue -Path $ifeoKey -Name "WinUltixManaged" -Value 1 -Type DWord -Module "Z5_Utilities"
+                    }
+
+                    $procName = [System.IO.Path]::GetFileNameWithoutExtension($target.ExeName)
+                    $killRes  = Stop-UltixProcess -Name $procName -Module "Z5_Utilities" -PassThru
+                    if ($killRes.Killed -gt 0) {
+                        Write-GUI "    [OK] Flushed active process ($procName) from memory."
+                    }
+                    if ($killRes.Failed -gt 0) {
+                        Write-GUI "    [!] Active process ($procName) could not be terminated ($($killRes.Failed) denied); lock will apply on next launch."
+                    }
+                    $policyChanged = $true
+                } else {
+                    $itemRemoved = $false
+
+                    $srpSubNames = & $getHklmSubKeyNames $srpPaths
+                    if ($null -ne $srpSubNames) {
+                        foreach ($subChild in $srpSubNames) {
+                            $subPath  = Join-Path -Path $srpPaths -ChildPath $subChild
+                            $itemData = (Get-ItemProperty -LiteralPath $subPath -Name "ItemData" -ErrorAction SilentlyContinue).ItemData
+                            if ($subChild -eq $guid -or $itemData -eq $target.TargetPath) {
+                                Remove-UltixRegItem -Path $subPath -Module "Z5_Utilities"
+                                $itemRemoved   = $true
+                                $policyChanged = $true
+                            }
+                        }
+                    }
+
+                    if (Test-Path -LiteralPath $ifeoKey) {
+                        if (Test-Path -LiteralPath $filterSubKey) {
+                            Remove-UltixRegItem -Path $filterSubKey -IgnoreMissing -Module "Z5_Utilities"
+                            $itemRemoved   = $true
+                            $policyChanged = $true
+                        }
+
+                        $isManaged = (Get-ItemProperty -LiteralPath $ifeoKey -Name "WinUltixManaged" -ErrorAction SilentlyContinue).WinUltixManaged
+                        $dbgVal    = (Get-ItemProperty -LiteralPath $ifeoKey -Name "Debugger" -ErrorAction SilentlyContinue).Debugger
+                        if ($isManaged -eq 1 -or $dbgVal -match "systray\.exe") {
+                            if (-not $target.IsCustom -or $dbgVal -match "systray\.exe") {
+                                Remove-UltixRegItem -Path $ifeoKey -Name "Debugger" -IgnoreMissing -Module "Z5_Utilities"
+                            }
+                            $remainingSubNames = & $getHklmSubKeyNames $ifeoKey
+                            $remSubCount       = if ($null -ne $remainingSubNames) { $remainingSubNames.Count } else { -1 }
+
+                            if ($remSubCount -eq 0) {
+                                Remove-UltixRegItem -Path $ifeoKey -Name "UseFilter" -IgnoreMissing -Module "Z5_Utilities"
+                                Remove-UltixRegItem -Path $ifeoKey -Name "WinUltixManaged" -IgnoreMissing -Module "Z5_Utilities"
+                            }
+
+                            $remainingProps = Get-UltixRegValueMap -Path $ifeoKey
+                            if ($remSubCount -eq 0 -and $remainingProps.Count -eq 0) {
+                                Remove-UltixRegItem -Path $ifeoKey -IgnoreMissing -Module "Z5_Utilities"
+                            }
+                            $itemRemoved   = $true
+                            $policyChanged = $true
+                        }
+                    }
+
+                    if ($itemRemoved) {
+                        Write-GUI "    [OK] SRP & IFEO restriction rules purged from registry."
+                    } else {
+                        Write-GUI "    [SKIPPED] No active SRP/IFEO lock found for this target (already unlocked)."
+                    }
+                }
+            } catch {
+                $errorCount++
+                Write-GUI "    [ERROR] Failed to modify execution lock ($($item.UIDisplayName)): $($_.Exception.Message)"
+            }
+        }
+
+        if ($Op -eq 'Revert' -and (Test-Path -LiteralPath $srpPaths)) {
+            $remainingSrpNames = & $getHklmSubKeyNames $srpPaths
+            if ($null -ne $remainingSrpNames -and $remainingSrpNames.Count -eq 0) {
+                try {
+                    Remove-UltixRegItem -Path $srpRoot -IgnoreMissing -Module "Z5_Utilities"
+                } catch {
+                    $errorCount++
+                    Write-GUI "    [ERROR] Failed to remove empty Safer root key: $($_.Exception.Message)"
+                }
+            }
+        }
+
+        if ($Op -eq 'Revert' -and $ClearCustomRoster) {
+            if ($errorCount -eq 0) {
+                $customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
+                if (Test-Path -LiteralPath $customSrpKey) {
+                    try {
+                        Remove-UltixRegItem -Path $customSrpKey -IgnoreMissing -Module "Z5_Utilities"
+                        $customRosterCleared = $true
+                    } catch {
+                        $errorCount++
+                        Write-GUI "    [ERROR] Failed to purge custom SRP roster ($customSrpKey): $($_.Exception.Message)"
+                    }
+                }
+            } else {
+                Write-GUI "    [!] Retained custom SRP roster (HKLM:\SOFTWARE\WinUltix\SRP) because $errorCount revert error(s) occurred."
+            }
+        }
+
+        $exitCode = $null
+        if ($policyChanged) {
+            Write-GUI " -> Refreshing Safer API policy tokens (gpupdate.exe /force in background)..."
+            if ($null -ne $UltixSync) { $UltixSync.Progress = 85 }
+            try {
+                $exitCode = Invoke-UltixExe -FilePath "gpupdate.exe" -Arguments @("/force") -Module "Z5_Utilities"
+                if ($exitCode -ne 0) {
+                    $gpUpdateFailed = $true
+                    $errorCount++
+                    Write-GUI "    [ERROR] gpupdate.exe /force failed (ExitCode: $exitCode). Safer API tokens may require sign-out or reboot."
+                }
+            } catch {
+                $gpUpdateFailed = $true
+                $errorCount++
+                Write-GUI "    [ERROR] Failed to execute gpupdate.exe /force: $($_.Exception.Message)"
+            }
+        }
+
+        if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+        return [PSCustomObject]@{
+            UltixSrpResult      = $true
+            PolicyChanged       = $policyChanged
+            ExitCode            = $exitCode
+            GpUpdateFailed      = $gpUpdateFailed
+            ErrorCount          = $errorCount
+            CustomRosterCleared = $customRosterCleared
+            Operation           = $Op
+        }
+    } -OnComplete ({
+        param($taskOut)
+        Update-Progress 0
+        $res = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixSrpResult"
+        if ($null -ne $res) {
+            if ($res.PolicyChanged -and -not $res.GpUpdateFailed -and $res.ExitCode -eq 0) {
+                Write-GUI "    [OK] Kernel IFEO and AuthZ policy tokens updated (ExitCode: $($res.ExitCode))."
+            }
+            if ($res.CustomRosterCleared) {
+                Write-GUI "    [OK] Custom SRP+IFEO tracking roster (HKLM:\SOFTWARE\WinUltix\SRP) purged."
+            }
+            if ($res.ErrorCount -gt 0) {
+                Write-GUI " -> [!] Execution lock operation finished with $($res.ErrorCount) error(s) ($Operation)."
+            } elseif ($res.PolicyChanged) {
+                Write-GUI " -> Execution lock operation completed ($Operation)."
+            } else {
+                Write-GUI " -> [SKIPPED] Execution lock operation finished ($Operation - no active locks changed)."
+            }
+        } else {
+            Write-GUI " -> Execution lock operation completed ($Operation)."
+        }
+        if ($null -eq $UltixSync) {
+            Write-GUI ""
         }
     }.GetNewClosure())
 }
@@ -237,11 +630,6 @@ function Set-CustomDNS {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($Provider, $EnableDoH, $EnableIPv6) -ScriptBlock {
         param([string]$TargetProvider, [bool]$UseDoH, [bool]$UseIPv6)
 
-        $logLine = {
-            param([string]$Msg)
-            if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue($Msg) } else { Write-GUI $Msg }
-        }
-
         $normIp = {
             param([string]$Addr)
             $parsed = $null
@@ -253,7 +641,7 @@ function Set-CustomDNS {
         $isDhcp     = ($TargetProvider -eq "Default (DHCP)")
         $cfg        = if (-not $isDhcp -and $dnsCatalog.Contains($TargetProvider)) { $dnsCatalog[$TargetProvider] } else { $null }
         if (-not $isDhcp -and $null -eq $cfg) {
-            & $logLine " [ERROR] Unknown DNS provider profile '$TargetProvider'. Aborting without changes."
+            Write-GUI " [ERROR] Unknown DNS provider profile '$TargetProvider'. Aborting without changes."
             if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
             return [PSCustomObject]@{
                 UltixDnsResult     = $true
@@ -273,7 +661,7 @@ function Set-CustomDNS {
         # Canonical Zero-WMI routed NIC discovery shared with Update-DNSLabel & Export/Import-WinUltixProfile
         $routedAdapters = @(Get-UltixActiveNetworkAdapters)
         if ($routedAdapters.Count -eq 0) {
-            & $logLine " [ERROR] No active network adapters with a default gateway found. DNS changes aborted."
+            Write-GUI " [ERROR] No active network adapters with a default gateway found. DNS changes aborted."
             if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
             return [PSCustomObject]@{
                 UltixDnsResult     = $true
@@ -317,7 +705,7 @@ function Set-CustomDNS {
             } catch {
                 $dohErrors++
                 $totalErrors++
-                & $logLine " [ERROR] Failed to query existing DnsClient DoH server table: $($_.Exception.Message)"
+                Write-GUI " [ERROR] Failed to query existing DnsClient DoH server table: $($_.Exception.Message)"
             }
         }
 
@@ -344,7 +732,7 @@ function Set-CustomDNS {
                 } catch {
                     $nicErrCount++
                     $dohErrors++
-                    & $logLine " [ERROR] [$ifName]: Failed to clear previous DoH interface settings ($dohRoot): $($_.Exception.Message)"
+                    Write-GUI " [ERROR] [$ifName]: Failed to clear previous DoH interface settings ($dohRoot): $($_.Exception.Message)"
                 }
             }
 
@@ -353,11 +741,11 @@ function Set-CustomDNS {
                     [void](Invoke-UltixStep -Command "Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses" -Action {
                         Set-DnsClientServerAddress -InterfaceIndex $ifIndex -ResetServerAddresses -ErrorAction Stop
                     } -SuccessOutput "Reset DNS to DHCP on [$ifName]" -Module "Z5_Utilities")
-                    & $logLine " -> [$ifName]: Reverted IPv4/IPv6 DNS to DHCP and cleared DoH locks."
+                    Write-GUI " -> [$ifName]: Reverted IPv4/IPv6 DNS to DHCP and cleared DoH locks."
                 } catch {
                     $nicErrCount++
                     $ipv4Errors++
-                    & $logLine " [ERROR] [$ifName]: Failed to reset DNS to DHCP: $($_.Exception.Message)"
+                    Write-GUI " [ERROR] [$ifName]: Failed to reset DNS to DHCP: $($_.Exception.Message)"
                 }
 
                 if ($nicErrCount -eq 0) {
@@ -382,7 +770,7 @@ function Set-CustomDNS {
                 } catch {
                     $nicErrCount++
                     $ipv6Errors++
-                    & $logLine " [ERROR] [$ifName]: Failed to clear live static IPv6 DNS in NSI: $($_.Exception.Message)"
+                    Write-GUI " [ERROR] [$ifName]: Failed to clear live static IPv6 DNS in NSI: $($_.Exception.Message)"
                 }
             }
 
@@ -394,7 +782,7 @@ function Set-CustomDNS {
             } catch {
                 $nicErrCount++
                 $ipv4Errors++
-                & $logLine " [ERROR] [$ifName]: Failed to set IPv4 DNS servers: $($_.Exception.Message)"
+                Write-GUI " [ERROR] [$ifName]: Failed to set IPv4 DNS servers: $($_.Exception.Message)"
             }
 
             if ($UseIPv6 -and $v6List.Count -gt 0) {
@@ -407,11 +795,11 @@ function Set-CustomDNS {
                 } catch {
                     $nicErrCount++
                     $ipv6Errors++
-                    & $logLine " [ERROR] [$ifName]: Failed to set IPv6 DNS servers (IPv6 stack unbound or unavailable): $($_.Exception.Message)"
+                    Write-GUI " [ERROR] [$ifName]: Failed to set IPv6 DNS servers (IPv6 stack unbound or unavailable): $($_.Exception.Message)"
                 }
             } else {
                 if ($UseIPv6 -and $v6List.Count -eq 0) {
-                    & $logLine " [*] [$ifName]: '$TargetProvider' is IPv4-only (no native IPv6 DNS). Cleared static IPv6 override to prevent filter bypass."
+                    Write-GUI " [*] [$ifName]: '$TargetProvider' is IPv4-only (no native IPv6 DNS). Cleared static IPv6 override to prevent filter bypass."
                 }
                 # Fallback: ensure Tcpip6 static NameServer registry value is empty if NSI reset did not reach an unbound IPv6 stack
                 $tcp6IfKey = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$ifGuid"
@@ -423,21 +811,21 @@ function Set-CustomDNS {
                         } catch {
                             $nicErrCount++
                             $ipv6Errors++
-                            & $logLine " [ERROR] [$ifName]: Failed to clear Tcpip6 static NameServer registry fallback: $($_.Exception.Message)"
+                            Write-GUI " [ERROR] [$ifName]: Failed to clear Tcpip6 static NameServer registry fallback: $($_.Exception.Message)"
                         }
                     }
                 }
             }
 
             if ($allServers.Count -gt 0) {
-                & $logLine " -> [$ifName]: Enforced servers: $($allServers -join ', ')"
+                Write-GUI " -> [$ifName]: Enforced servers: $($allServers -join ', ')"
             }
 
             if ($UseDoH) {
                 if ($allServers.Count -eq 0) {
                     $nicErrCount++
                     $dohErrors++
-                    & $logLine " [ERROR] [$ifName]: Skipped DoH activation because no DNS servers were enforced on this adapter."
+                    Write-GUI " [ERROR] [$ifName]: Skipped DoH activation because no DNS servers were enforced on this adapter."
                 } else {
                     $nicDohErrors    = 0
                     $dohAppliedCount = 0
@@ -469,7 +857,7 @@ function Set-CustomDNS {
                                 $nicDohErrors++
                                 $nicErrCount++
                                 $dohErrors++
-                                & $logLine " [ERROR] [$ifName]: Failed to register DoH template via DnsClient cmdlet for ${ip}: $($_.Exception.Message)"
+                                Write-GUI " [ERROR] [$ifName]: Failed to register DoH template via DnsClient cmdlet for ${ip}: $($_.Exception.Message)"
                             }
                         }
 
@@ -481,7 +869,7 @@ function Set-CustomDNS {
                             $nicDohErrors++
                             $nicErrCount++
                             $dohErrors++
-                            & $logLine " [ERROR] [$ifName]: Failed to write DohWellKnownServers template for ${ip}: $($_.Exception.Message)"
+                            Write-GUI " [ERROR] [$ifName]: Failed to write DohWellKnownServers template for ${ip}: $($_.Exception.Message)"
                         }
 
                         $isV6         = ($ip -match ":")
@@ -493,7 +881,7 @@ function Set-CustomDNS {
                             $nicDohErrors++
                             $nicErrCount++
                             $dohErrors++
-                            & $logLine " [ERROR] [$ifName]: Failed to enforce DohFlags for ${ip}: $($_.Exception.Message)"
+                            Write-GUI " [ERROR] [$ifName]: Failed to enforce DohFlags for ${ip}: $($_.Exception.Message)"
                         }
 
                         if (-not $ipDohFailed) {
@@ -503,12 +891,12 @@ function Set-CustomDNS {
 
                     if ($nicDohErrors -eq 0 -and $dohAppliedCount -eq $allServers.Count) {
                         if ($hasDohCmd) {
-                            & $logLine "    [+] Native DoH encryption activated ($($cfg.Template))."
+                            Write-GUI "    [+] Native DoH encryption activated ($($cfg.Template))."
                         } else {
-                            & $logLine "    [*] [$ifName]: Native DoH cmdlets unavailable on this Windows build (Win11+ required); wrote DoH registry policies only."
+                            Write-GUI "    [*] [$ifName]: Native DoH cmdlets unavailable on this Windows build (Win11+ required); wrote DoH registry policies only."
                         }
                     } else {
-                        & $logLine "    [!] Native DoH activation incomplete on [$ifName] ($dohAppliedCount/$($allServers.Count) server(s) configured; $nicDohErrors error(s))."
+                        Write-GUI "    [!] Native DoH activation incomplete on [$ifName] ($dohAppliedCount/$($allServers.Count) server(s) configured; $nicDohErrors error(s))."
                     }
                 }
             }
@@ -528,7 +916,7 @@ function Set-CustomDNS {
         } catch {
             $cacheErrors++
             $totalErrors++
-            & $logLine " [ERROR] Failed to flush DNS resolver cache: $($_.Exception.Message)"
+            Write-GUI " [ERROR] Failed to flush DNS resolver cache: $($_.Exception.Message)"
         }
 
         if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
@@ -548,14 +936,15 @@ function Set-CustomDNS {
     } -OnComplete ({
         param($taskOut)
         Update-Progress 0
-        Update-DNSLabel
-        $res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixDnsResult").Count -gt 0 }) | Select-Object -Last 1
+        if ($null -eq $UltixSync) { Update-DNSLabel }
+        $trail = if ($null -eq $UltixSync) { "`n" } else { "" }
+        $res = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixDnsResult"
         if ($null -eq $res) {
-            Write-GUI " -> [!] DNS configuration finished with an unknown result state.`n"
+            Write-GUI " -> [!] DNS configuration finished with an unknown result state.$trail"
             return
         }
         if ($res.Aborted) {
-            Write-GUI " -> [!] DNS configuration aborted: $($res.AbortReason).`n"
+            Write-GUI " -> [!] DNS configuration aborted: $($res.AbortReason).$trail"
             return
         }
         if ($res.ErrorCount -gt 0) {
@@ -565,9 +954,9 @@ function Set-CustomDNS {
             if ($res.DoHErrors -gt 0)   { $layerParts.Add("DoH: $($res.DoHErrors)") }
             if ($res.CacheErrors -gt 0) { $layerParts.Add("Cache: $($res.CacheErrors)") }
             $breakdown = if ($layerParts.Count -gt 0) { " [$($layerParts -join ', ')]" } else { "" }
-            Write-GUI " -> [!] DNS configuration finished with $($res.ErrorCount) error(s) across $($res.AdapterCount) adapter(s)$breakdown.`n"
+            Write-GUI " -> [!] DNS configuration finished with $($res.ErrorCount) error(s) across $($res.AdapterCount) adapter(s)$breakdown.$trail"
         } else {
-            Write-GUI " -> DNS configuration completed across $($res.ConfiguredAdapters)/$($res.AdapterCount) adapter(s) and resolver cache flushed.`n"
+            Write-GUI " -> DNS configuration completed across $($res.ConfiguredAdapters)/$($res.AdapterCount) adapter(s) and resolver cache flushed.$trail"
         }
     }.GetNewClosure())
 }
@@ -576,52 +965,84 @@ function Set-CustomDNS {
 # Z5: CLASSIC APPLETS
 # ------------------------------------------
 function Start-ClassicNet {
-    Invoke-UltixStep -Command "Start-Process 'ncpa.cpl'" -Action {
-        Start-Process "ncpa.cpl"
-    } -SuccessOutput "Launched Network Connections (ncpa.cpl)" -Module "Z5_Utilities"
+    try {
+        [void](Invoke-UltixStep -Command "Start-Process 'ncpa.cpl'" -Action {
+            Start-Process "ncpa.cpl" -ErrorAction Stop
+        } -SuccessOutput "Launched Network Connections (ncpa.cpl)" -Module "Z5_Utilities")
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Network Connections (ncpa.cpl): $($_.Exception.Message)`n"
+    }
 }
 function Start-ClassicApps {
-    Invoke-UltixStep -Command "Start-Process 'appwiz.cpl'" -Action {
-        Start-Process "appwiz.cpl"
-    } -SuccessOutput "Launched Programs and Features (appwiz.cpl)" -Module "Z5_Utilities"
+    try {
+        [void](Invoke-UltixStep -Command "Start-Process 'appwiz.cpl'" -Action {
+            Start-Process "appwiz.cpl" -ErrorAction Stop
+        } -SuccessOutput "Launched Programs and Features (appwiz.cpl)" -Module "Z5_Utilities")
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Programs and Features (appwiz.cpl): $($_.Exception.Message)`n"
+    }
 }
 function Start-ClassicSound {
-    Invoke-UltixStep -Command "Start-Process 'mmsys.cpl'" -Action {
-        Start-Process "mmsys.cpl"
-    } -SuccessOutput "Launched Sound Properties (mmsys.cpl)" -Module "Z5_Utilities"
+    try {
+        [void](Invoke-UltixStep -Command "Start-Process 'mmsys.cpl'" -Action {
+            Start-Process "mmsys.cpl" -ErrorAction Stop
+        } -SuccessOutput "Launched Sound Properties (mmsys.cpl)" -Module "Z5_Utilities")
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Sound Properties (mmsys.cpl): $($_.Exception.Message)`n"
+    }
 }
 function Start-ClassicPrinters {
     $shellUri = "shell:::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{A8A91A66-3A7D-4424-8D24-04E180695C7A}"
-    Invoke-UltixStep -Command "Start-Process 'explorer.exe' -ArgumentList '$shellUri'" -Action {
-        Start-Process "explorer.exe" -ArgumentList $shellUri
-    } -SuccessOutput "Launched Win32 Devices and Printers" -Module "Z5_Utilities"
+    try {
+        [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe' -ArgumentList '$shellUri'" -Action {
+            Start-Process "explorer.exe" -ArgumentList $shellUri -ErrorAction Stop
+        } -SuccessOutput "Launched Win32 Devices and Printers" -Module "Z5_Utilities")
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Win32 Devices and Printers: $($_.Exception.Message)`n"
+    }
 }
 function Start-ClassicSysProp {
-    Invoke-UltixStep -Command "Start-Process 'SystemPropertiesAdvanced.exe'" -Action {
-        Start-Process "SystemPropertiesAdvanced.exe"
-    } -SuccessOutput "Launched Advanced System Properties" -Module "Z5_Utilities"
+    try {
+        [void](Invoke-UltixStep -Command "Start-Process 'SystemPropertiesAdvanced.exe'" -Action {
+            Start-Process "SystemPropertiesAdvanced.exe" -ErrorAction Stop
+        } -SuccessOutput "Launched Advanced System Properties" -Module "Z5_Utilities")
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Advanced System Properties: $($_.Exception.Message)`n"
+    }
 }
 function Start-ClassicPower {
-    Invoke-UltixStep -Command "Start-Process 'powercfg.cpl'" -Action {
-        Start-Process "powercfg.cpl"
-    } -SuccessOutput "Launched Power Options (powercfg.cpl)" -Module "Z5_Utilities"
+    try {
+        [void](Invoke-UltixStep -Command "Start-Process 'powercfg.cpl'" -Action {
+            Start-Process "powercfg.cpl" -ErrorAction Stop
+        } -SuccessOutput "Launched Power Options (powercfg.cpl)" -Module "Z5_Utilities")
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Power Options (powercfg.cpl): $($_.Exception.Message)`n"
+    }
 }
 function Start-ClassicGpoOrReg {
-    if ([System.IO.File]::Exists("$env:windir\System32\gpedit.msc")) {
-        $gpoPath = "$env:windir\System32\gpedit.msc"
-        Invoke-UltixStep -Command "Start-Process 'mmc.exe' -ArgumentList '`"$gpoPath`"'" -Action {
-            Start-Process "mmc.exe" -ArgumentList "`"$gpoPath`""
-        } -SuccessOutput "Launched Local Group Policy Editor (gpedit.msc)" -Module "Z5_Utilities"
-    } else {
-        Invoke-UltixStep -Command "Start-Process 'regedit.exe'" -Action {
-            Start-Process "regedit.exe"
-        } -SuccessOutput "Launched Registry Editor (regedit.exe)" -Module "Z5_Utilities"
+    try {
+        if ([System.IO.File]::Exists("$env:windir\System32\gpedit.msc")) {
+            $gpoPath = "$env:windir\System32\gpedit.msc"
+            [void](Invoke-UltixStep -Command "Start-Process 'mmc.exe' -ArgumentList '`"$gpoPath`"'" -Action {
+                Start-Process "mmc.exe" -ArgumentList "`"$gpoPath`"" -ErrorAction Stop
+            } -SuccessOutput "Launched Local Group Policy Editor (gpedit.msc)" -Module "Z5_Utilities")
+        } else {
+            [void](Invoke-UltixStep -Command "Start-Process 'regedit.exe'" -Action {
+                Start-Process "regedit.exe" -ErrorAction Stop
+            } -SuccessOutput "Launched Registry Editor (regedit.exe)" -Module "Z5_Utilities")
+        }
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Group Policy / Registry Editor: $($_.Exception.Message)`n"
     }
 }
 function Start-ClassicCompMgmt {
-    Invoke-UltixStep -Command "Start-Process 'compmgmt.msc'" -Action {
-        Start-Process "compmgmt.msc"
-    } -SuccessOutput "Launched Computer Management (compmgmt.msc)" -Module "Z5_Utilities"
+    try {
+        [void](Invoke-UltixStep -Command "Start-Process 'compmgmt.msc'" -Action {
+            Start-Process "compmgmt.msc" -ErrorAction Stop
+        } -SuccessOutput "Launched Computer Management (compmgmt.msc)" -Module "Z5_Utilities")
+    } catch {
+        Write-GUI " -> [ERROR] Failed to launch Computer Management (compmgmt.msc): $($_.Exception.Message)`n"
+    }
 }
 
 # ------------------------------------------
@@ -652,7 +1073,7 @@ function Initialize-Z5UI {
             -ExecutorFunction "Invoke-ApplyRegistry" `
             -ExecutorExtraParams @{
                 CategoryName = $CategoryName
-                RefreshShell = $true
+                Module       = "Z5_Utilities"
             } `
             -ControlsToDisable $allTabButtons.ToArray() `
             -AuditOnly:$AuditOnly.IsPresent `
@@ -724,25 +1145,23 @@ function Initialize-Z5UI {
                     $regKey   = "HKLM:\SOFTWARE\WinUltix\SRP"
                     $valLabel = $exeName
 
-                    if (Test-Path -LiteralPath $regKey) {
-                        $existingProps = Get-ItemProperty -LiteralPath $regKey -ErrorAction SilentlyContinue
-                        if ($null -ne $existingProps) {
-                            $existingNames = @($existingProps.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$' } | Select-Object -ExpandProperty Name)
-                            foreach ($en in $existingNames) {
-                                if ([string]::Equals([string]$existingProps.$en, $fullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
-                                    Write-GUI " -> Custom SRP+IFEO target already registered: $en ($fullPath)`n"
-                                    return
-                                }
+                    $existingMap = Get-UltixRegValueMap -Path $regKey
+                    if ($existingMap.Count -gt 0) {
+                        foreach ($kvp in $existingMap.GetEnumerator()) {
+                            if ([string]::Equals([string]$kvp.Value, $fullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                                Write-GUI " -> Custom SRP+IFEO target already registered: $($kvp.Key) ($fullPath)`n"
+                                return
                             }
-                            if ($existingNames -contains $valLabel) {
-                                $parentFolder = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($fullPath))
-                                $baseAlias    = if (-not [string]::IsNullOrWhiteSpace($parentFolder)) { "$exeName ($parentFolder)" } else { "$exeName #2" }
-                                $valLabel     = $baseAlias
-                                $suffixIdx    = 2
-                                while ($existingNames -contains $valLabel) {
-                                    $valLabel = "$baseAlias #$suffixIdx"
-                                    $suffixIdx++
-                                }
+                        }
+                        $existingNames = @($existingMap.Keys)
+                        if ($existingNames -contains $valLabel) {
+                            $parentFolder = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($fullPath))
+                            $baseAlias    = if (-not [string]::IsNullOrWhiteSpace($parentFolder)) { "$exeName ($parentFolder)" } else { "$exeName #2" }
+                            $valLabel     = $baseAlias
+                            $suffixIdx    = 2
+                            while ($existingNames -contains $valLabel) {
+                                $valLabel = "$baseAlias #$suffixIdx"
+                                $suffixIdx++
                             }
                         }
                     }
@@ -965,20 +1384,22 @@ function Initialize-Z5UI {
     $btnApplyDNS.Add_MouseEnter({
         Show-Description (Format-UltixDnsDescription -Provider ([string]$comboDNS.SelectedItem))
     }.GetNewClosure())
+    $btnApplyDNS.Add_MouseLeave({ Restore-Log })
 
-    $global:lblCurrentDNS = New-Object System.Windows.Forms.Label
-    $global:lblCurrentDNS.Text = "Current DNS: Reading from active route..."
-    $global:lblCurrentDNS.UseMnemonic = $false
-    $global:lblCurrentDNS.Location = New-Object System.Drawing.Point(15, 305)
-    $global:lblCurrentDNS.Size = New-Object System.Drawing.Size(370, 34)
-    $global:lblCurrentDNS.Font = $dnsLabelFont
-    $global:lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
-    $global:lblCurrentDNS.Add_MouseEnter({
+    $lblCurrentDNS = New-Object System.Windows.Forms.Label
+    $lblCurrentDNS.Text = "Current DNS: Reading from active route..."
+    $lblCurrentDNS.UseMnemonic = $false
+    $lblCurrentDNS.Location = New-Object System.Drawing.Point(15, 305)
+    $lblCurrentDNS.Size = New-Object System.Drawing.Size(370, 34)
+    $lblCurrentDNS.Font = $dnsLabelFont
+    $lblCurrentDNS.ForeColor = [System.Drawing.Color]::LightSkyBlue
+    $lblCurrentDNS.Add_MouseEnter({
         if (-not [string]::IsNullOrWhiteSpace($this.AccessibleDescription)) {
             Show-Description $this.AccessibleDescription
         }
     })
-    $global:lblCurrentDNS.Add_MouseLeave({ Restore-Log })
+    $lblCurrentDNS.Add_MouseLeave({ Restore-Log })
+    Register-UltixDnsLabel -Label $lblCurrentDNS
 
     # 6. Classic Windows Control Applets (8 Tools)
     $lblClassic = New-Object System.Windows.Forms.Label
@@ -1040,7 +1461,7 @@ function Initialize-Z5UI {
     ))
 
     $tabSec.Controls.AddRange(@(
-        $lblDNS, $comboDNS, $chkDoH, $chkIPv6, $global:lblCurrentDNS, $lblClassic
+        $lblDNS, $comboDNS, $chkDoH, $chkIPv6, $lblCurrentDNS, $lblClassic
     ))
     $TabControl.Controls.Add($tabSec)
 }

@@ -1,4 +1,4 @@
-﻿# ==========================================
+# ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # Z2_BLOATWARE.PS1 - BLOATWARE & APPS MODULE
@@ -110,34 +110,130 @@ function Set-UltixAppxDeprovisionedLock {
     $deprovPath = "$deprovRoot\$PackageFamilyName"
     if (Test-Path -LiteralPath $deprovPath) { return $true }
 
-    Write-UltixExpertCommand -CommandText "New-Item -Path '$deprovPath' -Force" -Module $Module
     try {
-        New-Item -Path $deprovPath -Force -ErrorAction Stop | Out-Null
-        Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $PackageFamilyName" -ExitCode 0 -Module $Module
+        New-UltixRegKey -Path $deprovPath -EscalateAcl -Module $Module
         return $true
-    } catch [System.UnauthorizedAccessException], [System.Security.SecurityException] {
-        try {
-            if (Test-Path -LiteralPath $deprovRoot) {
-                Grant-UltixRegistryKeyAccess -RegistryPath $deprovRoot
-            } else {
-                Grant-UltixRegistryKeyAccess -RegistryPath "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore"
-            }
-            New-Item -Path $deprovPath -Force -ErrorAction Stop | Out-Null
-            Write-UltixExpertResult -OutputText "Locked Deprovisioned store: $PackageFamilyName (ACL Escalated)" -ExitCode 0 -Module $Module
-            return $true
-        } catch {
-            Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
-            if ($null -ne $UltixSync) {
-                $UltixSync.Logs.Enqueue("    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)")
-            }
-            return $false
-        }
     } catch {
-        Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module $Module
-        if ($null -ne $UltixSync) {
-            $UltixSync.Logs.Enqueue("    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)")
-        }
+        Write-GUI "    [!] Failed to lock Deprovisioned key for ${PackageFamilyName}: $($_.Exception.Message)"
         return $false
+    }
+}
+
+function Remove-UltixProvisionedAppxSafe {
+    param(
+        [Parameter(Mandatory=$true)][string]$PackageName,
+        [string]$DisplayName = "",
+        [string]$Module = "Z2_Bloatware"
+    )
+    $label      = if (-not [string]::IsNullOrWhiteSpace($DisplayName)) { $DisplayName } else { $PackageName }
+    $provPfn    = Resolve-UltixPackageFamilyName -PackageName $PackageName
+    $status     = "Failed"
+    $restartReq = $false
+    $errorMsg   = ""
+    $lockOk     = $false
+
+    try {
+        Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$PackageName'" -Module $Module
+        $provRes = Remove-AppxProvisionedPackage -Online -PackageName $PackageName -ErrorAction Stop
+        Write-UltixExpertResult -OutputText "Deprovisioned base image: $label" -ExitCode 0 -Module $Module
+        if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
+            $restartReq = $true
+            Set-UltixRebootRequired -Reason "Appx Deprovision"
+        }
+        $status = "Removed"
+    } catch {
+        $errorMsg = $_.Exception.Message
+        Write-UltixExpertResult -OutputText $errorMsg -ExitCode 1 -Module $Module
+        if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $errorMsg -match "(?i)0x80070002|0x80070003") {
+            $status = "StubMissing"
+        } else {
+            $status = "Failed"
+        }
+    } finally {
+        if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
+            $lockOk = Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module $Module
+        }
+    }
+
+    return [PSCustomObject]@{
+        Status        = $status
+        RestartNeeded = $restartReq
+        LockApplied   = $lockOk
+        ErrorMessage  = $errorMsg
+    }
+}
+
+function Remove-UltixInstalledAppxSafe {
+    param(
+        [Parameter(Mandatory=$true)][string]$PackageFullName,
+        [string]$DisplayName = "",
+        [string]$PackageFamilyName = "",
+        [string]$Module = "Z2_Bloatware"
+    )
+    $label        = if (-not [string]::IsNullOrWhiteSpace($DisplayName)) { $DisplayName } else { $PackageFullName }
+    $usedFallback = $false
+    $status       = "Failed"
+    $errorMsg     = ""
+
+    try {
+        Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$PackageFullName' -AllUsers" -Module $Module
+        try {
+            Remove-AppxPackage -Package $PackageFullName -AllUsers -ErrorAction Stop
+        } catch {
+            Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module $Module
+            Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$PackageFullName'" -Module $Module
+            Remove-AppxPackage -Package $PackageFullName -ErrorAction Stop
+            $usedFallback = $true
+        }
+
+        $scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
+        Write-UltixExpertResult -OutputText "Removed Appx package: $label ($scopeNote)" -ExitCode 0 -Module $Module
+
+        if (-not [string]::IsNullOrWhiteSpace($PackageFamilyName)) {
+            [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $PackageFamilyName -Module $Module)
+        }
+        $status = "Removed"
+    } catch {
+        $errorMsg = $_.Exception.Message
+        Write-UltixExpertResult -OutputText $errorMsg -ExitCode 1 -Module $Module
+        $status = "Failed"
+    }
+
+    return [PSCustomObject]@{
+        Status       = $status
+        UsedFallback = $usedFallback
+        ErrorMessage = $errorMsg
+    }
+}
+
+function Remove-UltixCapabilitySafe {
+    param(
+        [Parameter(Mandatory=$true)][string]$Name,
+        [string]$Module = "Z2_Bloatware"
+    )
+    $status     = "Failed"
+    $restartReq = $false
+    $errorMsg   = ""
+
+    try {
+        Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$Name'" -Module $Module
+        $capRes = Remove-WindowsCapability -Online -Name $Name -ErrorAction Stop
+        Write-UltixExpertResult -OutputText "Removed FOD capability: $Name" -ExitCode 0 -Module $Module
+        if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
+            $restartReq = $true
+            Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
+        }
+        $status = "Removed"
+    } catch {
+        $errorMsg = $_.Exception.Message
+        Write-UltixExpertResult -OutputText $errorMsg -ExitCode 1 -Module $Module
+        $status = "Failed"
+    }
+
+    return [PSCustomObject]@{
+        Status        = $status
+        RestartNeeded = $restartReq
+        ErrorMessage  = $errorMsg
     }
 }
 
@@ -857,18 +953,7 @@ function Invoke-RemoveOneDrive {
                 Write-UltixExpertResult -OutputText "Directory still present (locked): $TargetDir" -ExitCode 1 -Module "Z2_Bloatware"
             }
 
-            $expProcs = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-            if ($expProcs.Count -eq 0) {
-                try {
-                    [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
-                        Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-                    } -SuccessOutput "Explorer shell restarted" -Module "Z2_Bloatware")
-                } catch {
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to restart explorer.exe: $($_.Exception.Message)") }
-                }
-            } else {
-                foreach ($ep in $expProcs) { if ($null -ne $ep) { $ep.Dispose() } }
-            }
+            Restart-UltixExplorerSafe -Module "Z2_Bloatware"
             return $removedAfterRetry
         }
 
@@ -878,11 +963,34 @@ function Invoke-RemoveOneDrive {
         }
 
         $userProfiles = @(Get-UltixUserProfiles)
-        $loadedHives  = @($userProfiles | Where-Object { $_.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($_.HiveRoot) })
-        if ($loadedHives.Count -eq 0) {
-            $loadedHives = @([PSCustomObject]@{ SID = "CurrentUser"; UserName = $env:USERNAME; LocalPath = $env:USERPROFILE; HiveRoot = "HKCU:"; IsHiveLoaded = $true })
+        $currentSid   = ""
+        $winId        = $null
+        try {
+            $winId = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            if ($null -ne $winId -and $null -ne $winId.User) { $currentSid = $winId.User.Value }
+        } catch {
+            $currentSid = ""
+        } finally {
+            if ($null -ne $winId) { $winId.Dispose() }
         }
 
+        $loadedHives        = [System.Collections.Generic.List[object]]::new()
+        $hasCurrentUserHive = $false
+        foreach ($prof in $userProfiles) {
+            if ($prof.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($prof.HiveRoot)) {
+                $loadedHives.Add($prof)
+                if ($prof.HiveRoot -eq "HKCU:" -or (-not [string]::IsNullOrWhiteSpace($currentSid) -and $prof.SID -eq $currentSid)) {
+                    $hasCurrentUserHive = $true
+                }
+            }
+        }
+        if (-not $hasCurrentUserHive) {
+            $loadedHives.Add([PSCustomObject]@{ SID = "CurrentUser"; UserName = $env:USERNAME; LocalPath = $env:USERPROFILE; HiveRoot = "HKCU:"; IsHiveLoaded = $true })
+        }
+
+        $removedCount = 0
+        $failedCount  = 0
+        $skippedCount = 0
         $registryTargetsToVerify = [System.Collections.Generic.List[string]]::new()
 
         foreach ($item in $Items) {
@@ -895,6 +1003,8 @@ function Invoke-RemoveOneDrive {
             $data = $item.ActionData
             try {
                 if ($data.Type -eq "Core") {
+                    $coreHadIssue = $false
+
                     # 1. Unregister all OneDrive scheduled tasks so they cannot respawn OneDriveSetup/Updater
                     $odTasksFound = @(Get-ScheduledTask -TaskName "*OneDrive*" -ErrorAction SilentlyContinue)
                     if ($odTasksFound.Count -gt 0) {
@@ -908,6 +1018,7 @@ function Invoke-RemoveOneDrive {
                                 $unregOk++
                             } catch {
                                 $unregFail++
+                                $coreHadIssue = $true
                                 if ($null -ne $UltixSync) {
                                     $UltixSync.Logs.Enqueue("    [!] Failed to unregister OneDrive task '$($odTask.TaskName)': $($_.Exception.Message)")
                                 }
@@ -972,23 +1083,28 @@ function Invoke-RemoveOneDrive {
 
                     # 3. Physically eradicate remaining OneDrive.exe binaries across Program Files & user profiles
                     foreach ($dir in ($installDirs | Select-Object -Unique)) {
+                        $needsCoreDirRemoval = $false
                         if ($dir -like "$env:ProgramFiles*" -or $dir -like "${env:ProgramFiles(x86)}*") {
-                            if (Test-Path -LiteralPath $dir) {
-                                [void](Remove-UltixOneDriveDirectory -TargetDir $dir)
-                            }
+                            $needsCoreDirRemoval = (Test-Path -LiteralPath $dir)
                         } elseif ([System.IO.File]::Exists((Join-Path $dir "OneDrive.exe"))) {
-                            [void](Remove-UltixOneDriveDirectory -TargetDir $dir)
+                            $needsCoreDirRemoval = $true
+                        }
+
+                        if ($needsCoreDirRemoval) {
+                            if (-not (Remove-UltixOneDriveDirectory -TargetDir $dir)) {
+                                $coreHadIssue = $true
+                                Set-UltixRebootRequired -Reason "OneDrive Cleanup"
+                                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Folder partially locked (reboot required): $dir") }
+                            }
                         }
                     }
 
-                    # 4. Neutralize Run keys across HKCU, HKLM, and all loaded HKEY_USERS\<SID> hives (including WOW6432Node)
+                    # 4. Neutralize Run keys across HKLM and all deduplicated loaded user hives (including WOW6432Node)
                     $runTargets = [System.Collections.Generic.List[string]]::new()
-                    $runTargets.Add("HKCU:\Software\Microsoft\Windows\CurrentVersion\Run")
                     $runTargets.Add("HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run")
                     $runTargets.Add("HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run")
 
                     $nsRoots = [System.Collections.Generic.List[string]]::new()
-                    $nsRoots.Add("HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace")
 
                     foreach ($prof in $loadedHives) {
                         $runTargets.Add("$($prof.HiveRoot)\Software\Microsoft\Windows\CurrentVersion\Run")
@@ -1013,7 +1129,7 @@ function Invoke-RemoveOneDrive {
                         }
                     }
 
-                    # 5. Sweep residual Explorer\Desktop\NameSpace OneDrive CLSIDs across all loaded hives
+                    # 5. Sweep residual Explorer\Desktop\NameSpace OneDrive CLSIDs across all deduplicated loaded hives
                     $knownNsGuids = @("{018D5C66-4533-4307-9B53-224DE2ED1FE6}", "{04271989-C4D2-430F-9D0E-2A48B44B1A5C}")
                     foreach ($nsPath in ($nsRoots | Select-Object -Unique)) {
                         if (Test-Path -LiteralPath $nsPath) {
@@ -1037,6 +1153,11 @@ function Invoke-RemoveOneDrive {
                         }
                     }
 
+                    if ($coreHadIssue) {
+                        $failedCount++
+                    } else {
+                        $removedCount++
+                    }
                     if ($null -ne $UltixSync) {
                         $UltixSync.Logs.Enqueue("    [+] Core installation payloads, tasks & multi-profile Run/NameSpace hooks neutralized (SystemRoot stub preserved for SFC).")
                     }
@@ -1045,20 +1166,33 @@ function Invoke-RemoveOneDrive {
                     $registryTargetsToVerify.Add([string]$data.Path)
                     if (Test-Path -LiteralPath $data.Path) {
                         Remove-UltixRegItem -Path $data.Path -Module "Z2_Bloatware"
+                        $removedCount++
                         if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Registry key removed: $($data.Path)") }
+                    } else {
+                        $skippedCount++
+                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already absent: $($data.Path)") }
                     }
                 }
                 elseif ($data.Type -eq "Folder") {
                     $targetDir = $data.Path
                     if (-not [string]::IsNullOrWhiteSpace($targetDir) -and (Test-Path -LiteralPath $targetDir)) {
                         if (Remove-UltixOneDriveDirectory -TargetDir $targetDir) {
+                            $removedCount++
                             if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Folder eradicated: $targetDir") }
                         } else {
+                            $failedCount++
+                            Set-UltixRebootRequired -Reason "OneDrive Cleanup"
                             if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Folder partially locked (reboot required): $targetDir") }
                         }
+                    } else {
+                        $skippedCount++
+                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already absent: $targetDir") }
                     }
+                } else {
+                    $skippedCount++
                 }
             } catch {
+                $failedCount++
                 if ($null -ne $UltixSync) {
                     $UltixSync.Logs.Enqueue("    [!] Error purging $($item.UIDisplayName): $($_.Exception.Message)")
                 }
@@ -1069,14 +1203,34 @@ function Invoke-RemoveOneDrive {
         [void](Stop-UltixProcess -Name @("OneDrive", "OneDriveSetup", "OneDriveStandaloneUpdater", "FileCoAuth") -Module "Z2_Bloatware")
         foreach ($regPath in ($registryTargetsToVerify | Select-Object -Unique)) {
             if (-not [string]::IsNullOrWhiteSpace($regPath)) {
-                Remove-UltixRegItem -Path $regPath -IgnoreMissing -Module "Z2_Bloatware"
+                try {
+                    Remove-UltixRegItem -Path $regPath -IgnoreMissing -Module "Z2_Bloatware"
+                } catch {
+                    $failedCount++
+                    if ($null -ne $UltixSync) {
+                        $UltixSync.Logs.Enqueue("    [!] Post-sweep failed for ${regPath}: $($_.Exception.Message)")
+                    }
+                }
             }
         }
         if ($null -ne $UltixSync) { $UltixSync.Progress = 100 }
+
+        return [PSCustomObject]@{
+            UltixZ2Result = $true
+            Removed       = $removedCount
+            Failed        = $failedCount
+            Skipped       = $skippedCount
+        }
     } -OnComplete {
-        param($nullOut)
+        param($resOut)
         Update-Progress 0
-        Write-GUI " -> Selected OneDrive components eliminated.`n"
+        $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+        if ($null -ne $stat) {
+            $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+            Write-GUI " -> ${prefix}OneDrive cleanup finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+        } else {
+            Write-GUI " -> [!] OneDrive cleanup finished (status summary unavailable).`n"
+        }
     }
 }
 
@@ -1093,8 +1247,11 @@ function Invoke-RemoveCapabilities {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$SelectedItems) -ScriptBlock {
         param([array]$Items)
         Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-        $total   = $Items.Count
-        $current = 0
+        $total        = $Items.Count
+        $current      = 0
+        $removedCount = 0
+        $failedCount  = 0
+        $skippedCount = 0
 
         foreach ($item in $Items) {
             $current++
@@ -1102,25 +1259,40 @@ function Invoke-RemoveCapabilities {
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> Removing Capability: $($item.UIDisplayName)")
             }
-            foreach ($cap in $item.ActionData) {
-                try {
-                    Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$($cap.Name)'" -Module "Z2_Bloatware"
-                    $capRes = Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop
-                    Write-UltixExpertResult -OutputText "Removed FOD capability: $($cap.Name)" -ExitCode 0 -Module "Z2_Bloatware"
-                    if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
-                        Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
-                    }
+            $caps = @($item.ActionData | Where-Object { $null -ne $_ -and -not [string]::IsNullOrWhiteSpace($_.Name) })
+            if ($caps.Count -eq 0) {
+                $skippedCount++
+                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already absent / not installed.") }
+                continue
+            }
+            foreach ($cap in $caps) {
+                $capRes = Remove-UltixCapabilitySafe -Name $cap.Name -Module "Z2_Bloatware"
+                if ($capRes.Status -eq "Removed") {
+                    $removedCount++
                     if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Removed FOD: $($cap.Name)") }
-                } catch {
-                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($_.Exception.Message)") }
+                } else {
+                    $failedCount++
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($capRes.ErrorMessage)") }
                 }
             }
         }
+
+        return [PSCustomObject]@{
+            UltixZ2Result = $true
+            Removed       = $removedCount
+            Failed        = $failedCount
+            Skipped       = $skippedCount
+        }
     } -OnComplete {
-        param($nullOut)
+        param($resOut)
         Update-Progress 0
-        Write-GUI " -> System features (FOD) removal completed.`n"
+        $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+        if ($null -ne $stat) {
+            $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+            Write-GUI " -> ${prefix}System features (FOD) removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+        } else {
+            Write-GUI " -> [!] System features (FOD) removal finished (status summary unavailable).`n"
+        }
     }
 }
 
@@ -1139,8 +1311,11 @@ function Invoke-GarbageCollector {
         Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
         # Process Provisioned base packages before Frameworks to avoid leaving broken DISM stubs
         $orderedItems = @($Items | Sort-Object @{ Expression = { if ($_.ActionData.Type -eq "Provisioned") { 0 } else { 1 } } })
-        $total   = $orderedItems.Count
-        $current = 0
+        $total        = $orderedItems.Count
+        $current      = 0
+        $removedCount = 0
+        $failedCount  = 0
+        $skippedCount = 0
 
         foreach ($item in $orderedItems) {
             $current++
@@ -1148,63 +1323,54 @@ function Invoke-GarbageCollector {
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> Cleaning: $($item.UIDisplayName)")
             }
-            try {
-                if ($item.ActionData.Type -eq "Provisioned") {
-                    $provPfn = Resolve-UltixPackageFamilyName -PackageName $item.ActionData.Target
-                    try {
-                        Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($item.ActionData.Target)'" -Module "Z2_Bloatware"
-                        $provRes = Remove-AppxProvisionedPackage -Online -PackageName $item.ActionData.Target -ErrorAction Stop
-                        Write-UltixExpertResult -OutputText "Deprovisioned orphaned base: $($item.ActionData.Target)" -ExitCode 0 -Module "Z2_Bloatware"
-                        if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-                            Set-UltixRebootRequired -Reason "Appx Deprovision"
-                        }
-                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Deprovisioned orphaned base: $($item.ActionData.Target)") }
-                    } catch {
-                        Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                        if ($null -ne $UltixSync) {
-                            if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
-                                $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($item.ActionData.Target) (0x80070002/03) - enforcing Deprovisioned lock.")
-                            } else {
-                                $UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($_.Exception.Message)")
-                            }
-                        }
-                    } finally {
-                        if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-                            [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
-                        }
-                    }
-                } elseif ($item.ActionData.Type -eq "Framework") {
-                    $usedFallback = $false
-                    Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($item.ActionData.Target)' -AllUsers" -Module "Z2_Bloatware"
-                    try {
-                        Remove-AppxPackage -Package $item.ActionData.Target -AllUsers -ErrorAction Stop
-                    } catch {
-                        Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
-                        Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($item.ActionData.Target)'" -Module "Z2_Bloatware"
-                        Remove-AppxPackage -Package $item.ActionData.Target -ErrorAction Stop
-                        $usedFallback = $true
-                    }
-                    $scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
-                    Write-UltixExpertResult -OutputText "Removed orphaned framework: $($item.ActionData.Target) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
+            if ($item.ActionData.Type -eq "Provisioned") {
+                $provRes = Remove-UltixProvisionedAppxSafe -PackageName $item.ActionData.Target -DisplayName $item.ActionData.Target -Module "Z2_Bloatware"
+                if ($provRes.Status -eq "Removed") {
+                    $removedCount++
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [OK] Deprovisioned orphaned base: $($item.ActionData.Target)") }
+                } elseif ($provRes.Status -eq "StubMissing") {
+                    if ($provRes.LockApplied) { $skippedCount++ } else { $failedCount++ }
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($item.ActionData.Target) (0x80070002/03) - enforcing Deprovisioned lock.") }
+                } else {
+                    $failedCount++
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($provRes.ErrorMessage)") }
+                }
+            } elseif ($item.ActionData.Type -eq "Framework") {
+                $appRes = Remove-UltixInstalledAppxSafe -PackageFullName $item.ActionData.Target -DisplayName $item.ActionData.Target -Module "Z2_Bloatware"
+                if ($appRes.Status -eq "Removed") {
+                    $removedCount++
                     if ($null -ne $UltixSync) {
-                        if ($usedFallback) {
+                        if ($appRes.UsedFallback) {
                             $UltixSync.Logs.Enqueue("    [!] Removed orphaned framework (CurrentUser only - AllUsers failed): $($item.ActionData.Target)")
                         } else {
                             $UltixSync.Logs.Enqueue("    [OK] Removed orphaned framework: $($item.ActionData.Target)")
                         }
                     }
+                } else {
+                    $failedCount++
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($appRes.ErrorMessage)") }
                 }
-            } catch {
-                Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                if ($null -ne $UltixSync) {
-                    $UltixSync.Logs.Enqueue("    [!] Error removing $($item.UIDisplayName): $($_.Exception.Message)")
-                }
+            } else {
+                $skippedCount++
             }
         }
+
+        return [PSCustomObject]@{
+            UltixZ2Result = $true
+            Removed       = $removedCount
+            Failed        = $failedCount
+            Skipped       = $skippedCount
+        }
     } -OnComplete {
-        param($nullOut)
+        param($resOut)
         Update-Progress 0
-        Write-GUI " -> Appx Garbage Collector finished its run.`n"
+        $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+        if ($null -ne $stat) {
+            $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+            Write-GUI " -> ${prefix}Appx Garbage Collector finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+        } else {
+            Write-GUI " -> [!] Appx Garbage Collector finished (status summary unavailable).`n"
+        }
     }
 }
 
@@ -1245,7 +1411,34 @@ function Invoke-RemoveBloatware {
             }
         }
 
-        $loadedHives = @(Get-UltixUserProfiles | Where-Object { $_.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($_.HiveRoot) })
+        $currentSid = ""
+        $winId      = $null
+        try {
+            $winId = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            if ($null -ne $winId -and $null -ne $winId.User) { $currentSid = $winId.User.Value }
+        } catch {
+            $currentSid = ""
+        } finally {
+            if ($null -ne $winId) { $winId.Dispose() }
+        }
+
+        $loadedHives        = [System.Collections.Generic.List[object]]::new()
+        $hasCurrentUserHive = $false
+        foreach ($prof in @(Get-UltixUserProfiles)) {
+            if ($prof.IsHiveLoaded -and -not [string]::IsNullOrWhiteSpace($prof.HiveRoot)) {
+                $loadedHives.Add($prof)
+                if ($prof.HiveRoot -eq "HKCU:" -or (-not [string]::IsNullOrWhiteSpace($currentSid) -and $prof.SID -eq $currentSid)) {
+                    $hasCurrentUserHive = $true
+                }
+            }
+        }
+        if (-not $hasCurrentUserHive) {
+            $loadedHives.Add([PSCustomObject]@{ SID = "CurrentUser"; UserName = $env:USERNAME; LocalPath = $env:USERPROFILE; HiveRoot = "HKCU:"; IsHiveLoaded = $true })
+        }
+
+        $removedCount = 0
+        $failedCount  = 0
+        $skippedCount = 0
 
         foreach ($item in $Items) {
             $current++
@@ -1254,23 +1447,30 @@ function Invoke-RemoveBloatware {
                 $UltixSync.Logs.Enqueue(" -> Purging: $($item.UIDisplayName)")
             }
 
-            # Handle Windows Recall & AI Data Analysis (24H2/25H2/26H2) across HKLM, HKCU, and loaded user hives
-            if ($item.ActionData.IsRecall -eq $true -or $item.UIDisplayName -match "(?i)Recall") {
+            $isRecallItem  = ($item.ActionData.IsRecall -eq $true -or $item.UIDisplayName -match "(?i)Recall")
+            $isCopilotItem = ($item.UIDisplayName -match "(?i)Copilot")
+            $provList      = @($item.ActionData.Provisioned)
+            $instList      = @($item.ActionData.Installed)
+
+            # Handle Windows Recall & AI Data Analysis (24H2/25H2/26H2) across HKLM and deduplicated loaded user hives
+            if ($isRecallItem) {
                 if ($null -ne $UltixSync) {
                     $UltixSync.Logs.Enqueue("    [*] Enforcing DisableAIDataAnalysis & TurnOffSavingSnapshots GPO locks...")
                 }
                 $aiPolicies = [System.Collections.Generic.List[string]]::new()
                 $aiPolicies.Add("HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsAI")
-                $aiPolicies.Add("HKCU:\Software\Policies\Microsoft\Windows\WindowsAI")
                 foreach ($h in $loadedHives) {
                     $aiPolicies.Add("$($h.HiveRoot)\Software\Policies\Microsoft\Windows\WindowsAI")
                 }
 
+                $recallPolFailed = $false
                 foreach ($pol in ($aiPolicies | Select-Object -Unique)) {
                     try {
                         Set-UltixRegValue -Path $pol -Name "DisableAIDataAnalysis" -Value 1 -Type DWord -Module "Z2_Bloatware"
                         Set-UltixRegValue -Path $pol -Name "TurnOffSavingSnapshots" -Value 1 -Type DWord -Module "Z2_Bloatware"
                     } catch {
+                        $recallPolFailed = $true
+                        $failedCount++
                         if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to enforce Recall AI policy at ${pol}: $($_.Exception.Message)") }
                     }
                 }
@@ -1283,121 +1483,127 @@ function Invoke-RemoveBloatware {
                         Write-UltixExpertCommand -CommandText "Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -Remove -NoRestart" -Module "Z2_Bloatware"
                         $recallRes = Disable-WindowsOptionalFeature -Online -FeatureName "Recall" -Remove -NoRestart -ErrorAction Stop
                         Write-UltixExpertResult -OutputText "Recall feature disabled and payload removed" -ExitCode 0 -Module "Z2_Bloatware"
-                        if ($null -ne $recallRes -and $recallRes.RestartNeeded) { Set-UltixRebootRequired -Reason "Recall Feature" }
+                        $removedCount++
+                        if ($null -ne $recallRes -and $recallRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $recallRes.RestartNeeded) {
+                            Set-UltixRebootRequired -Reason "Recall Feature"
+                        }
                         if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Windows Recall feature disabled and payload removed.") }
                     } catch {
+                        Write-UltixExpertResult -OutputText "Remove payload failed ($($_.Exception.Message)) -> retrying without -Remove" -ExitCode 1 -Module "Z2_Bloatware"
                         try {
                             Write-UltixExpertCommand -CommandText "Disable-WindowsOptionalFeature -Online -FeatureName 'Recall' -NoRestart" -Module "Z2_Bloatware"
                             $recallRes = Disable-WindowsOptionalFeature -Online -FeatureName "Recall" -NoRestart -ErrorAction Stop
                             Write-UltixExpertResult -OutputText "Recall feature disabled" -ExitCode 0 -Module "Z2_Bloatware"
-                            if ($null -ne $recallRes -and $recallRes.RestartNeeded) { Set-UltixRebootRequired -Reason "Recall Feature" }
+                            $removedCount++
+                            if ($null -ne $recallRes -and $recallRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $recallRes.RestartNeeded) {
+                                Set-UltixRebootRequired -Reason "Recall Feature"
+                            }
                             if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Windows Recall feature disabled.") }
                         } catch {
+                            $failedCount++
                             Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
                             if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] CBS Recall feature modification skipped: $($_.Exception.Message)") }
                         }
                     }
+                } elseif (-not $recallPolFailed -and $provList.Count -eq 0 -and $instList.Count -eq 0) {
+                    $removedCount++
                 }
             }
 
-            # Handle Copilot GPO constraints across HKLM, HKCU, and loaded user hives
-            if ($item.UIDisplayName -match "(?i)Copilot") {
+            # Handle Copilot GPO constraints across HKLM and deduplicated loaded user hives
+            if ($isCopilotItem) {
                 if ($null -ne $UltixSync) {
                     $UltixSync.Logs.Enqueue("    [*] Applying local policy constraints for Windows Copilot...")
                 }
                 $policies = [System.Collections.Generic.List[string]]::new()
                 $policies.Add("HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot")
-                $policies.Add("HKCU:\Software\Policies\Microsoft\Windows\WindowsCopilot")
                 foreach ($h in $loadedHives) {
                     $policies.Add("$($h.HiveRoot)\Software\Policies\Microsoft\Windows\WindowsCopilot")
                 }
 
+                $copilotPolFailed = $false
                 foreach ($pol in ($policies | Select-Object -Unique)) {
                     try {
                         Set-UltixRegValue -Path $pol -Name "TurnOffWindowsCopilot" -Value 1 -Type DWord -Module "Z2_Bloatware"
                     } catch {
+                        $copilotPolFailed = $true
+                        $failedCount++
                         if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] Failed to enforce Copilot policy at ${pol}: $($_.Exception.Message)") }
                     }
                 }
+                if (-not $copilotPolFailed -and $provList.Count -eq 0 -and $instList.Count -eq 0) {
+                    $removedCount++
+                }
+            }
+
+            if (-not $isRecallItem -and -not $isCopilotItem -and $provList.Count -eq 0 -and $instList.Count -eq 0) {
+                $skippedCount++
+                if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [SKIPPED] Already removed / not installed.") }
+                continue
             }
 
             # 1. Process Provisioned Packages FIRST (must run before Remove-AppxPackage -AllUsers so DISM reads intact staged manifests)
-            foreach ($prov in $item.ActionData.Provisioned) {
-                if (-not $provisionedSet.Contains($prov.PackageName)) { continue }
+            foreach ($prov in $provList) {
+                if (-not $provisionedSet.Contains($prov.PackageName)) {
+                    $skippedCount++
+                    continue
+                }
 
-                $provPfn = Resolve-UltixPackageFamilyName -PackageName $prov.PackageName
-                try {
-                    Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($prov.PackageName)'" -Module "Z2_Bloatware"
-                    $provRes = Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop
-                    [void]$provisionedSet.Remove($prov.PackageName)
-                    Write-UltixExpertResult -OutputText "Deprovisioned base image: $($prov.DisplayName)" -ExitCode 0 -Module "Z2_Bloatware"
-                    if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-                        Set-UltixRebootRequired -Reason "Appx Deprovision"
-                    }
+                $provRes = Remove-UltixProvisionedAppxSafe -PackageName $prov.PackageName -DisplayName $prov.DisplayName -Module "Z2_Bloatware"
+                [void]$provisionedSet.Remove($prov.PackageName)
+
+                if ($provRes.Status -eq "Removed") {
+                    $removedCount++
                     if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [+] Deprovisioned base image: $($prov.DisplayName)") }
-                } catch {
-                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    [void]$provisionedSet.Remove($prov.PackageName)
-                    if ($null -ne $UltixSync) {
-                        if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
-                            $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($prov.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.")
-                        } else {
-                            $UltixSync.Logs.Enqueue("    [-] Error deprovisioning $($prov.DisplayName): $($_.Exception.Message)")
-                        }
-                    }
-                } finally {
-                    # Guarantee Deprovisioned\<PFN> lock regardless of DISM failure on a damaged stub
-                    if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
-                    }
+                } elseif ($provRes.Status -eq "StubMissing") {
+                    if ($provRes.LockApplied) { $skippedCount++ } else { $failedCount++ }
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($prov.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.") }
+                } else {
+                    $failedCount++
+                    if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error deprovisioning $($prov.DisplayName): $($provRes.ErrorMessage)") }
                 }
             }
 
             # 2. Process Installed Packages SECOND (AllUsers + explicit CurrentUser fallback)
-            foreach ($pkg in $item.ActionData.Installed) {
-                $pfn          = $pkg.PackageFamilyName
-                $usedFallback = $false
-
-                try {
-                    Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($pkg.PackageFullName)' -AllUsers" -Module "Z2_Bloatware"
-                    try {
-                        Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
-                    } catch {
-                        Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
-                        Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($pkg.PackageFullName)'" -Module "Z2_Bloatware"
-                        Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
-                        $usedFallback = $true
-                    }
-
-                    $scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
-                    Write-UltixExpertResult -OutputText "Removed Appx package: $($pkg.Name) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
-
-                    # Ensure Deprovisioned\<PFN> lock for installed-only packages (e.g., Microsoft.Edge.GameAssist)
-                    if (-not [string]::IsNullOrWhiteSpace($pfn)) {
-                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $pfn -Module "Z2_Bloatware")
-                    }
-
+            foreach ($pkg in $instList) {
+                $appRes = Remove-UltixInstalledAppxSafe -PackageFullName $pkg.PackageFullName -DisplayName $pkg.Name -PackageFamilyName $pkg.PackageFamilyName -Module "Z2_Bloatware"
+                if ($appRes.Status -eq "Removed") {
+                    $removedCount++
                     if ($null -ne $UltixSync) {
-                        if ($usedFallback) {
+                        if ($appRes.UsedFallback) {
                             $UltixSync.Logs.Enqueue("    [!] Removed Appx (CurrentUser only - AllUsers failed): $($pkg.Name)")
                         } else {
                             $UltixSync.Logs.Enqueue("    [+] Removed Appx: $($pkg.Name)")
                         }
                     }
-                } catch {
-                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
+                } else {
                     if ($pkg.Name -match "(?i)Copilot|Recall") {
+                        $skippedCount++
                         if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [!] API uninstallation blocked for $($pkg.Name). Relying on GPO lockdown.") }
                     } else {
-                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error removing $($pkg.Name): $($_.Exception.Message)") }
+                        $failedCount++
+                        if ($null -ne $UltixSync) { $UltixSync.Logs.Enqueue("    [-] Error removing $($pkg.Name): $($appRes.ErrorMessage)") }
                     }
                 }
             }
         }
+
+        return [PSCustomObject]@{
+            UltixZ2Result = $true
+            Removed       = $removedCount
+            Failed        = $failedCount
+            Skipped       = $skippedCount
+        }
     } -OnComplete {
-        param($nullOut)
+        param($resOut)
         Update-Progress 0
-        Write-GUI " -> Aggressive Bloatware Removal completed.`n"
+        $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+        if ($null -ne $stat) {
+            $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+            Write-GUI " -> ${prefix}Aggressive Bloatware Removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+        } else {
+            Write-GUI " -> [!] Aggressive Bloatware Removal finished (status summary unavailable).`n"
+        }
     }
 }
 
@@ -1445,7 +1651,7 @@ function Invoke-RemoveCapabilityStubs {
                 if ($isPermanent) {
                     $permCount++
                     if ($null -ne $UltixSync) {
-                        $UltixSync.Logs.Enqueue("    [*] Skipped permanent/protected CBS package (0x800f0825): $($item.ActionData)")
+                        $UltixSync.Logs.Enqueue("    [SKIPPED] Permanent/protected CBS package (0x800f0825): $($item.ActionData)")
                     }
                 } else {
                     $failedCount++
@@ -1466,7 +1672,8 @@ function Invoke-RemoveCapabilityStubs {
         Update-Progress 0
         $stat = @($resOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("Removed").Count -gt 0 }) | Select-Object -Last 1
         if ($null -ne $stat) {
-            Write-GUI " -> CBS stub purge finished: $($stat.Removed) removed, $($stat.Permanent) permanent/skipped, $($stat.Failed) failed.`n"
+            $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Permanent -gt 0) { "[SKIPPED] " } else { "" }
+            Write-GUI " -> ${prefix}CBS stub purge finished: $($stat.Removed) removed, $($stat.Permanent) permanent/skipped, $($stat.Failed) failed.`n"
         } else {
             Write-GUI " -> CBS capability stub purge completed.`n"
         }
@@ -1492,7 +1699,7 @@ function Show-AppxGrid {
     } -OnComplete ({
         param($output)
         Update-Progress 0
-        [array]$pkgs = @($output | Where-Object { $null -ne $_ })
+        [array]$pkgs = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["PackageFullName"] -and -not [string]::IsNullOrWhiteSpace($_.PackageFullName) })
         if ($pkgs.Count -eq 0) {
             Write-GUI " -> No removable Appx packages found.`n"
             return
@@ -1529,75 +1736,68 @@ function Show-AppxGrid {
                 $provByDisplay[$key].Add($p.PackageName)
             }
 
-            $total   = $Selected.Count
-            $current = 0
+            $total        = $Selected.Count
+            $current      = 0
+            $removedCount = 0
+            $failedCount  = 0
+            $skippedCount = 0
             foreach ($app in $Selected) {
                 $current++
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> Removing Appx: $($app.Name)")
 
                 # 1. Deprovision matching base image entry first (if present)
+                $provHardFailed = $false
                 $dispKey = if (-not [string]::IsNullOrWhiteSpace($app.Name)) { $app.Name.ToLowerInvariant() } else { "" }
                 if (-not [string]::IsNullOrWhiteSpace($dispKey) -and $provByDisplay.ContainsKey($dispKey)) {
                     foreach ($provPkgName in $provByDisplay[$dispKey]) {
-                        $provPfn = Resolve-UltixPackageFamilyName -PackageName $provPkgName
-                        try {
-                            Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$provPkgName'" -Module "Z2_Bloatware"
-                            $provRes = Remove-AppxProvisionedPackage -Online -PackageName $provPkgName -ErrorAction Stop
-                            Write-UltixExpertResult -OutputText "Deprovisioned base image: $($app.Name)" -ExitCode 0 -Module "Z2_Bloatware"
-                            if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-                                Set-UltixRebootRequired -Reason "Appx Deprovision"
-                            }
-                        } catch {
-                            Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                            if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
-                                $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.Name) (0x80070002/03) - enforcing Deprovisioned lock.")
-                            } else {
-                                $UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.Name): $($_.Exception.Message)")
-                            }
-                        } finally {
-                            if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-                                [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
-                            }
+                        $provRes = Remove-UltixProvisionedAppxSafe -PackageName $provPkgName -DisplayName $app.Name -Module "Z2_Bloatware"
+                        if ($provRes.Status -eq "StubMissing") {
+                            $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.Name) (0x80070002/03) - enforcing Deprovisioned lock.")
+                        } elseif ($provRes.Status -eq "Failed") {
+                            $provHardFailed = $true
+                            $UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.Name): $($provRes.ErrorMessage)")
                         }
                     }
                     $provByDisplay.Remove($dispKey)
                 }
 
                 # 2. Remove installed package across all users (with explicit CurrentUser fallback)
-                $usedFallback = $false
-                try {
-                    Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($app.PackageFullName)' -AllUsers" -Module "Z2_Bloatware"
-                    try {
-                        Remove-AppxPackage -Package $app.PackageFullName -AllUsers -ErrorAction Stop
-                    } catch {
-                        Write-UltixExpertResult -OutputText "AllUsers failed ($($_.Exception.Message)) -> retrying CurrentUser" -ExitCode 1 -Module "Z2_Bloatware"
-                        Write-UltixExpertCommand -CommandText "Remove-AppxPackage -Package '$($app.PackageFullName)'" -Module "Z2_Bloatware"
-                        Remove-AppxPackage -Package $app.PackageFullName -ErrorAction Stop
-                        $usedFallback = $true
-                    }
-
-                    $scopeNote = if ($usedFallback) { "CurrentUser fallback" } else { "AllUsers" }
-                    Write-UltixExpertResult -OutputText "Removed Appx package: $($app.Name) ($scopeNote)" -ExitCode 0 -Module "Z2_Bloatware"
-
-                    if (-not [string]::IsNullOrWhiteSpace($app.PackageFamilyName)) {
-                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $app.PackageFamilyName -Module "Z2_Bloatware")
-                    }
-
-                    if ($usedFallback) {
-                        $UltixSync.Logs.Enqueue("    [!] $($app.Name) removed (CurrentUser only - AllUsers failed).")
+                $appRes = Remove-UltixInstalledAppxSafe -PackageFullName $app.PackageFullName -DisplayName $app.Name -PackageFamilyName $app.PackageFamilyName -Module "Z2_Bloatware"
+                if ($appRes.Status -eq "Removed") {
+                    if ($provHardFailed) {
+                        $failedCount++
+                        $UltixSync.Logs.Enqueue("    [!] $($app.Name) removed from user account(s), but base-image deprovisioning failed.")
                     } else {
-                        $UltixSync.Logs.Enqueue("    [OK] $($app.Name) removed and deprovisioned.")
+                        $removedCount++
+                        if ($appRes.UsedFallback) {
+                            $UltixSync.Logs.Enqueue("    [!] $($app.Name) removed (CurrentUser only - AllUsers failed).")
+                        } else {
+                            $UltixSync.Logs.Enqueue("    [OK] $($app.Name) removed and deprovisioned.")
+                        }
                     }
-                } catch {
-                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    $UltixSync.Logs.Enqueue("    [!] Error removing $($app.Name): $($_.Exception.Message)")
+                } else {
+                    $failedCount++
+                    $UltixSync.Logs.Enqueue("    [!] Error removing $($app.Name): $($appRes.ErrorMessage)")
                 }
             }
+
+            return [PSCustomObject]@{
+                UltixZ2Result = $true
+                Removed       = $removedCount
+                Failed        = $failedCount
+                Skipped       = $skippedCount
+            }
         } -OnComplete ({
-            param($nullOut)
+            param($resOut)
             Update-Progress 0
-            Write-GUI " -> Selected Appx removal routine finished.`n"
+            $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+            if ($null -ne $stat) {
+                $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+                Write-GUI " -> ${prefix}Selected Appx removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+            } else {
+                Write-GUI " -> [!] Selected Appx removal finished (status summary unavailable).`n"
+            }
         }.GetNewClosure())
     }.GetNewClosure())
 }
@@ -1619,7 +1819,7 @@ function Show-AppxProvGrid {
     } -OnComplete ({
         param($output)
         Update-Progress 0
-        [array]$pkgs = @($output | Where-Object { $null -ne $_ })
+        [array]$pkgs = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["PackageName"] -and -not [string]::IsNullOrWhiteSpace($_.PackageName) })
         if ($pkgs.Count -eq 0) {
             Write-GUI " -> No provisioned packages found in system image.`n"
             return
@@ -1643,39 +1843,45 @@ function Show-AppxProvGrid {
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$res.Items) -ScriptBlock {
             param([array]$Selected)
             Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-            $total   = $Selected.Count
-            $current = 0
+            $total        = $Selected.Count
+            $current      = 0
+            $removedCount = 0
+            $failedCount  = 0
+            $skippedCount = 0
             foreach ($app in $Selected) {
                 $current++
                 $UltixSync.Progress = [int](($current / $total) * 100)
                 $UltixSync.Logs.Enqueue(" -> Deprovisioning: $($app.DisplayName)")
 
-                $provPfn = Resolve-UltixPackageFamilyName -PackageName $app.PackageName
-                try {
-                    Write-UltixExpertCommand -CommandText "Remove-AppxProvisionedPackage -Online -PackageName '$($app.PackageName)'" -Module "Z2_Bloatware"
-                    $provRes = Remove-AppxProvisionedPackage -Online -PackageName $app.PackageName -ErrorAction Stop
-                    Write-UltixExpertResult -OutputText "$($app.DisplayName) deprovisioned from base image" -ExitCode 0 -Module "Z2_Bloatware"
-                    if ($null -ne $provRes -and $provRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $provRes.RestartNeeded) {
-                        Set-UltixRebootRequired -Reason "Appx Deprovision"
-                    }
+                $provRes = Remove-UltixProvisionedAppxSafe -PackageName $app.PackageName -DisplayName $app.DisplayName -Module "Z2_Bloatware"
+                if ($provRes.Status -eq "Removed") {
+                    $removedCount++
                     $UltixSync.Logs.Enqueue("    [OK] $($app.DisplayName) deprovisioned.")
-                } catch {
-                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    if ($_.Exception.HResult -in @(-2147024894, -2147024893) -or $_.Exception.Message -match "(?i)0x80070002|0x80070003") {
-                        $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.")
-                    } else {
-                        $UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.DisplayName): $($_.Exception.Message)")
-                    }
-                } finally {
-                    if (-not [string]::IsNullOrWhiteSpace($provPfn)) {
-                        [void](Set-UltixAppxDeprovisionedLock -PackageFamilyName $provPfn -Module "Z2_Bloatware")
-                    }
+                } elseif ($provRes.Status -eq "StubMissing") {
+                    if ($provRes.LockApplied) { $skippedCount++ } else { $failedCount++ }
+                    $UltixSync.Logs.Enqueue("    [!] DISM stub missing for $($app.DisplayName) (0x80070002/03) - enforcing Deprovisioned lock.")
+                } else {
+                    $failedCount++
+                    $UltixSync.Logs.Enqueue("    [!] Error deprovisioning $($app.DisplayName): $($provRes.ErrorMessage)")
                 }
             }
+
+            return [PSCustomObject]@{
+                UltixZ2Result = $true
+                Removed       = $removedCount
+                Failed        = $failedCount
+                Skipped       = $skippedCount
+            }
         } -OnComplete ({
-            param($nullOut)
+            param($resOut)
             Update-Progress 0
-            Write-GUI " -> Selected Provisioned packages removed from image.`n"
+            $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+            if ($null -ne $stat) {
+                $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+                Write-GUI " -> ${prefix}Provisioned Appx removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+            } else {
+                Write-GUI " -> [!] Provisioned Appx removal finished (status summary unavailable).`n"
+            }
         }.GetNewClosure())
     }.GetNewClosure())
 }
@@ -1729,7 +1935,7 @@ function Show-CapsGrid {
     } -OnComplete ({
         param($output)
         Update-Progress 0
-        [array]$caps = @($output | Where-Object { $null -ne $_ })
+        [array]$caps = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["Name"] -and -not [string]::IsNullOrWhiteSpace($_.Name) })
         if ($caps.Count -eq 0) {
             Write-GUI " -> No installed Capabilities returned.`n"
             return
@@ -1752,31 +1958,46 @@ function Show-CapsGrid {
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @(,$res.Items) -ScriptBlock {
             param([array]$Selected)
             Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-            $total = $Selected.Count
-            $current = 0
+            $total        = $Selected.Count
+            $current      = 0
+            $removedCount = 0
+            $failedCount  = 0
+            $skippedCount = 0
             foreach ($cap in $Selected) {
                 $current++
                 $UltixSync.Progress = [int](($current / $total) * 100)
-                if ($cap.IsLocked) { continue }
+                if ($cap.IsLocked) {
+                    $skippedCount++
+                    continue
+                }
 
                 $UltixSync.Logs.Enqueue(" -> Removing capability: $($cap.Name)")
-                try {
-                    Write-UltixExpertCommand -CommandText "Remove-WindowsCapability -Online -Name '$($cap.Name)'" -Module "Z2_Bloatware"
-                    $capRes = Remove-WindowsCapability -Online -Name $cap.Name -ErrorAction Stop
-                    Write-UltixExpertResult -OutputText "$($cap.Name) removed" -ExitCode 0 -Module "Z2_Bloatware"
-                    if ($null -ne $capRes -and $capRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $capRes.RestartNeeded) {
-                        Set-UltixRebootRequired -Reason "Windows Capabilities (FOD)"
-                    }
+                $capRes = Remove-UltixCapabilitySafe -Name $cap.Name -Module "Z2_Bloatware"
+                if ($capRes.Status -eq "Removed") {
+                    $removedCount++
                     $UltixSync.Logs.Enqueue("    [OK] $($cap.Name) removed.")
-                } catch {
-                    Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
-                    $UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($_.Exception.Message)")
+                } else {
+                    $failedCount++
+                    $UltixSync.Logs.Enqueue("    [!] Failed to remove $($cap.Name): $($capRes.ErrorMessage)")
                 }
             }
+
+            return [PSCustomObject]@{
+                UltixZ2Result = $true
+                Removed       = $removedCount
+                Failed        = $failedCount
+                Skipped       = $skippedCount
+            }
         } -OnComplete ({
-            param($nullOut)
+            param($resOut)
             Update-Progress 0
-            Write-GUI " -> Capability removal finished.`n"
+            $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+            if ($null -ne $stat) {
+                $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+                Write-GUI " -> ${prefix}Capability removal finished: $($stat.Removed) removed, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+            } else {
+                Write-GUI " -> [!] Capability removal finished (status summary unavailable).`n"
+            }
         }.GetNewClosure())
     }.GetNewClosure())
 }
@@ -1821,7 +2042,7 @@ function Show-OptFeaturesGrid {
     } -OnComplete ({
         param($output)
         Update-Progress 0
-        [array]$feats = @($output | Where-Object { $null -ne $_ })
+        [array]$feats = @($output | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties["FeatureName"] -and -not [string]::IsNullOrWhiteSpace($_.FeatureName) })
         if ($feats.Count -eq 0) {
             Write-GUI " -> No Optional Features returned from DISM.`n"
             return
@@ -1845,25 +2066,34 @@ function Show-OptFeaturesGrid {
         Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($res.Items, $res.Action) -ScriptBlock {
             param([array]$Selected, [string]$Action)
             Unlock-UltixTrustedInstaller -Module "Z2_Bloatware"
-            $total   = $Selected.Count
-            $current = 0
+            $total        = $Selected.Count
+            $current      = 0
+            $removedCount = 0
+            $failedCount  = 0
+            $skippedCount = 0
             foreach ($feat in $Selected) {
                 $current++
                 $UltixSync.Progress = [int](($current / $total) * 100)
-                if ($feat.IsLocked) { continue }
+                if ($feat.IsLocked) {
+                    $skippedCount++
+                    continue
+                }
 
                 if ($feat.RawState -match 'Pending$') {
+                    $skippedCount++
                     Set-UltixRebootRequired -Reason "Optional Features"
                     $UltixSync.Logs.Enqueue("    [!] Skipped $($feat.FeatureName) - CBS reboot pending ($($feat.RawState)).")
                     continue
                 }
 
                 if ($Action -eq "Primary" -and $feat.RawState -match '^Disabled') {
-                    $UltixSync.Logs.Enqueue("    [*] Skipped $($feat.FeatureName) - already $($feat.RawState).")
+                    $skippedCount++
+                    $UltixSync.Logs.Enqueue("    [SKIPPED] $($feat.FeatureName) - already $($feat.RawState).")
                     continue
                 }
                 if ($Action -ne "Primary" -and $feat.RawState -eq "Enabled") {
-                    $UltixSync.Logs.Enqueue("    [*] Skipped $($feat.FeatureName) - already Enabled.")
+                    $skippedCount++
+                    $UltixSync.Logs.Enqueue("    [SKIPPED] $($feat.FeatureName) - already Enabled.")
                     continue
                 }
 
@@ -1873,6 +2103,7 @@ function Show-OptFeaturesGrid {
                         Write-UltixExpertCommand -CommandText "Disable-WindowsOptionalFeature -Online -FeatureName '$($feat.FeatureName)' -NoRestart" -Module "Z2_Bloatware"
                         $featRes = Disable-WindowsOptionalFeature -Online -FeatureName $feat.FeatureName -NoRestart -ErrorAction Stop
                         Write-UltixExpertResult -OutputText "$($feat.FeatureName) disabled" -ExitCode 0 -Module "Z2_Bloatware"
+                        $removedCount++
                         $needsReboot = ($null -ne $featRes -and $featRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $featRes.RestartNeeded)
                         if ($needsReboot) {
                             Set-UltixRebootRequired -Reason "Optional Features"
@@ -1885,6 +2116,7 @@ function Show-OptFeaturesGrid {
                         Write-UltixExpertCommand -CommandText "Enable-WindowsOptionalFeature -Online -FeatureName '$($feat.FeatureName)' -All -NoRestart" -Module "Z2_Bloatware"
                         $featRes = Enable-WindowsOptionalFeature -Online -FeatureName $feat.FeatureName -All -NoRestart -ErrorAction Stop
                         Write-UltixExpertResult -OutputText "$($feat.FeatureName) enabled" -ExitCode 0 -Module "Z2_Bloatware"
+                        $removedCount++
                         $needsReboot = ($null -ne $featRes -and $featRes.PSObject.Properties.Match("RestartNeeded").Count -gt 0 -and $featRes.RestartNeeded)
                         if ($needsReboot) {
                             Set-UltixRebootRequired -Reason "Optional Features"
@@ -1894,6 +2126,7 @@ function Show-OptFeaturesGrid {
                         }
                     }
                 } catch {
+                    $failedCount++
                     Write-UltixExpertResult -OutputText $_.Exception.Message -ExitCode 1 -Module "Z2_Bloatware"
                     $isMissingSrc = ($_.Exception.HResult -in @(-2146498529, -2146498298) -or $_.Exception.Message -match '(?i)0x800f081f|0x800f0906')
                     if ($Action -ne "Primary" -and ($feat.RawState -eq "DisabledWithPayloadRemoved" -or $isMissingSrc)) {
@@ -1903,10 +2136,25 @@ function Show-OptFeaturesGrid {
                     }
                 }
             }
+
+            return [PSCustomObject]@{
+                UltixZ2Result = $true
+                Removed       = $removedCount
+                Failed        = $failedCount
+                Skipped       = $skippedCount
+                Action        = $Action
+            }
         } -OnComplete ({
-            param($nullOut)
+            param($resOut)
             Update-Progress 0
-            Write-GUI " -> Optional Features processing completed.`n"
+            $stat = Get-UltixTaskResult -Output $resOut -MarkerProperty "UltixZ2Result"
+            if ($null -ne $stat) {
+                $prefix = if ($stat.Failed -gt 0) { "[!] " } elseif ($stat.Removed -gt 0) { "[OK] " } elseif ($stat.Skipped -gt 0) { "[SKIPPED] " } else { "" }
+                $verb   = if ($stat.Action -eq "Primary") { "disabled" } else { "enabled" }
+                Write-GUI " -> ${prefix}Optional Features processing finished: $($stat.Removed) $verb, $($stat.Skipped) skipped, $($stat.Failed) failed.`n"
+            } else {
+                Write-GUI " -> [!] Optional Features processing finished (status summary unavailable).`n"
+            }
         }.GetNewClosure())
     }.GetNewClosure())
 }

@@ -1,4 +1,4 @@
-﻿# ==========================================
+# ==========================================
 # WINULTIX - ULTIMATE SYSTEM TOOLKIT
 # https://github.com/Firever-ultix/WinUltix
 # Z6_INTEGRITY.PS1 - SYSTEM INTEGRITY MODULE
@@ -22,6 +22,29 @@ function Confirm-Z6Operation {
     return ($ans -eq [System.Windows.Forms.DialogResult]::Yes)
 }
 
+function Unlock-UltixProtectedDoSvc {
+    param(
+        [int]$TargetStart = 2,
+        [switch]$ForceTargetStart,
+        [switch]$StartService,
+        [string]$Module = "Z6_Integrity"
+    )
+    $sPath = "HKLM:\SYSTEM\CurrentControlSet\Services\dosvc"
+    if (-not (Test-Path -LiteralPath $sPath)) { return $false }
+
+    $curSt     = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
+    $wasLocked = ($curSt -eq 4)
+    $resolved  = if ($null -eq $curSt -or $wasLocked -or $ForceTargetStart.IsPresent) { $TargetStart } else { [int]$curSt }
+
+    Set-ProtectedServiceStart -ServiceName "dosvc" -StartValue $resolved -StartService:$StartService -Module $Module
+
+    if ($wasLocked) {
+        Set-UltixRebootRequired -Reason "Services (TI)"
+        Write-GUI "    [*] Unlocked TI-protected DoSvc from Start=4 -> $resolved (Reboot recommended to finalize SCM state)."
+    }
+    return $wasLocked
+}
+
 # ------------------------------------------
 # Z6: ASYNC EXTERNAL CONSOLE HELPER (REAL EXIT CODE LATCH)
 # ------------------------------------------
@@ -29,7 +52,8 @@ function Start-ExternalConsoleAsync {
     param(
         [Parameter(Mandatory=$true)][string]$Title,
         [Parameter(Mandatory=$true)][string]$CommandChain,
-        [AllowEmptyCollection()][System.Windows.Forms.Control[]]$ControlsToDisable = @()
+        [AllowEmptyCollection()][System.Windows.Forms.Control[]]$ControlsToDisable = @(),
+        [switch]$UnlockTrustedInstaller
     )
 
     $validControls = @($ControlsToDisable | Where-Object { $null -ne $_ })
@@ -37,7 +61,10 @@ function Start-ExternalConsoleAsync {
     Update-Progress 20
 
     Invoke-AsyncTask -ControlsToDisable $validControls -ScriptBlock {
-        param($CmdTitle, $CmdChain)
+        param($CmdTitle, $CmdChain, $NeedUnlockTI)
+        if ($NeedUnlockTI) {
+            [void](Unlock-UltixTrustedInstaller -Module "Z6_Integrity")
+        }
         # /v:on enables delayed expansion (!ERRORLEVEL! / !WUX_ERR! / !WUX_REBOOT!)
         # Separates 3010 (REBOOT_REQUIRED) from hard errors so neither masks the other
         $cbsRebootKey      = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending"
@@ -58,18 +85,20 @@ function Start-ExternalConsoleAsync {
         Write-UltixExpertResult -OutputText "External maintenance console [$CmdTitle] closed (RebootPending=$rebootLatched)" -ExitCode $exitCode -Module "Z6_Integrity"
 
         return [PSCustomObject]@{
-            Title          = $CmdTitle
-            ExitCode       = $exitCode
-            RebootRequired = $rebootLatched
+            UltixExtConsoleResult = $true
+            Title                 = $CmdTitle
+            ExitCode              = $exitCode
+            RebootRequired        = $rebootLatched
         }
-    } -Arguments @($Title, $CommandChain) -OnComplete ({
-        param($res)
+    } -Arguments @($Title, $CommandChain, $UnlockTrustedInstaller.IsPresent) -OnComplete ({
+        param($taskOut)
         Update-Progress 0
+        $res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixExtConsoleResult").Count -gt 0 }) | Select-Object -Last 1
         if ($null -ne $res) {
-            $code = [int]$res.ExitCode
             if ($res.RebootRequired) {
                 Set-UltixRebootRequired -Reason "Servicing/DISM"
             }
+            $code = [int]$res.ExitCode
             if ($code -eq 0) {
                 Write-GUI " -> [$($res.Title)] completed successfully (Exit Code: 0).`n"
             } elseif ($code -eq 3010) {
@@ -116,7 +145,12 @@ function Get-WinSxSState {
     try {
         $proc = [System.Diagnostics.Process]::Start($psi)
         if ($null -ne $proc) {
-            try { $proc.StandardInput.Close() } catch { }
+            try {
+                $proc.StandardInput.Close()
+            } catch {
+                # Stdin pipe may already be closed if dism.exe exited immediately
+                $null = $_
+            }
             $stderrTask = $proc.StandardError.ReadToEndAsync()
 
             $charBuf  = New-Object char[] 1024
@@ -261,8 +295,7 @@ function Optimize-WinSXS {
     }
 
     $cmd = "echo Aggressive WinSxS compression in progress [ResetBase]... & dism /online /cleanup-image /startcomponentcleanup /resetbase & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 set WUX_ERR=!STEP_EC!)"
-    Unlock-UltixTrustedInstaller -Module "Z6_Integrity"
-    Start-ExternalConsoleAsync -Title "WinUltix - WinSxS ResetBase" -CommandChain $cmd -ControlsToDisable $ControlsToDisable
+    Start-ExternalConsoleAsync -Title "WinUltix - WinSxS ResetBase" -CommandChain $cmd -ControlsToDisable $ControlsToDisable -UnlockTrustedInstaller
 }
 
 function Invoke-SystemHealthAudit {
@@ -309,17 +342,19 @@ function Invoke-SystemHealthAudit {
 
         $UltixSync.Progress = 100
         return [PSCustomObject]@{
-            ImageHealthy  = $isHealthy
-            DismExitCode  = [int]$dismExit
-            NtfsDirty     = $isDirty
-            NtfsDirtyCode = [int]$dirtyCode
-            DriveName     = $sysDrive
-            CbsReboot     = $cbsReboot
-            SfcPending    = $sfcPend
+            UltixHealthAuditResult = $true
+            ImageHealthy           = $isHealthy
+            DismExitCode           = [int]$dismExit
+            NtfsDirty              = $isDirty
+            NtfsDirtyCode          = [int]$dirtyCode
+            DriveName              = $sysDrive
+            CbsReboot              = $cbsReboot
+            SfcPending             = $sfcPend
         }
     } -OnComplete ({
-        param($res)
+        param($taskOut)
         Update-Progress 0
+        $res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixHealthAuditResult").Count -gt 0 }) | Select-Object -Last 1
         if ($null -ne $res) {
             if ($res.ImageHealthy) {
                 Write-GUI "  [OK] DISM CheckHealth: No component store corruption detected (CBS Store Clean)."
@@ -360,8 +395,7 @@ function Repair-SystemIntegrity {
     }
 
     $cmd = "echo [1/3] Running Online CheckDisk Scan... & chkdsk $sysDrive /scan & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 (echo [!] Step 1 [ChkDisk] failed with Exit Code !STEP_EC! & if !WUX_ERR! EQU 0 set WUX_ERR=!STEP_EC!)) & echo. & echo [2/3] Running DISM RestoreHealth... & dism /online /cleanup-image /restorehealth & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 (echo [!] Step 2 [DISM] failed with Exit Code !STEP_EC! & if !WUX_ERR! EQU 0 set WUX_ERR=!STEP_EC!)) & echo. & echo [3/3] Running SFC Scan... & sfc /scannow & set STEP_EC=!ERRORLEVEL! & if !STEP_EC! EQU 3010 (set WUX_REBOOT=1) else (if !STEP_EC! NEQ 0 (echo [!] Step 3 [SFC] failed with Exit Code !STEP_EC! & if !WUX_ERR! EQU 0 set WUX_ERR=!STEP_EC!))"
-    Unlock-UltixTrustedInstaller -Module "Z6_Integrity"
-    Start-ExternalConsoleAsync -Title "WinUltix - System Integrity Repair" -CommandChain $cmd -ControlsToDisable $ControlsToDisable
+    Start-ExternalConsoleAsync -Title "WinUltix - System Integrity Repair" -CommandChain $cmd -ControlsToDisable $ControlsToDisable -UnlockTrustedInstaller
 }
 
 function Clear-NetworkStack {
@@ -652,34 +686,28 @@ function Repair-WindowsUpdateSubsystem {
 
             # Stage 3: Reset Catroot2 signature cache & SoftwareDistribution DataStore
             $UltixSync.Progress = 55
-            $catroot2  = "$env:windir\System32\catroot2"
-            $dataStore = "$env:windir\SoftwareDistribution\DataStore"
-            $cacheState = @{ Removed = 0; Locked = [System.Collections.Generic.List[string]]::new() }
-            try {
-                [void](Invoke-UltixStep -Command "Remove-Item '$catroot2\*', '$dataStore\*' -Recurse -Force" -Action {
-                    foreach ($targetDir in @($catroot2, $dataStore)) {
-                        if (Test-Path -LiteralPath $targetDir) {
-                            $dirTag = Split-Path -Path $targetDir -Leaf
-                            foreach ($entry in @(Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction Stop)) {
-                                try {
-                                    if (-not $entry.PSIsContainer) { $entry.Attributes = 'Normal' }
-                                    Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop
-                                    $cacheState.Removed++
-                                } catch {
-                                    $cacheState.Locked.Add("$dirTag\$($entry.Name) ($($_.Exception.Message))")
-                                }
-                            }
-                        }
+            $catroot2    = "$env:windir\System32\catroot2"
+            $dataStore   = "$env:windir\SoftwareDistribution\DataStore"
+            $cacheDel    = 0
+            $cacheSkip   = 0
+            $cacheErrors = [System.Collections.Generic.List[string]]::new()
+            foreach ($targetDir in @($catroot2, $dataStore)) {
+                if ([System.IO.Directory]::Exists($targetDir)) {
+                    $dirTag = Split-Path -Path $targetDir -Leaf
+                    $rmRes  = Remove-UltixDirectoryTree -Path $targetDir -KeepRoot -Module "Z6_Integrity"
+                    $cacheDel  += [int]$rmRes.Deleted
+                    $cacheSkip += [int]$rmRes.Skipped
+                    if ($rmRes.Skipped -gt 0) {
+                        $errDetail = if (-not [string]::IsNullOrWhiteSpace($rmRes.FirstError)) { " ($($rmRes.FirstError))" } else { "" }
+                        $cacheErrors.Add("${dirTag}: $($rmRes.Skipped) skipped$errDetail")
                     }
-                    if ($cacheState.Locked.Count -gt 0) {
-                        throw "Removed $($cacheState.Removed) object(s), but $($cacheState.Locked.Count) locked/failed: $(($cacheState.Locked | Select-Object -First 4) -join '; ')"
-                    }
-                    return "Flushed $($cacheState.Removed) item(s) across Catroot2 and DataStore"
-                } -SuccessOutput "Flushed Catroot2 catalog cache and WU DataStore" -Module "Z6_Integrity")
-                $UltixSync.Logs.Enqueue(" -> [3/5] Flushed Catroot2 cryptographic catalog cache and WU DataStore ($($cacheState.Removed) object(s)).")
-            } catch {
+                }
+            }
+            if ($cacheSkip -eq 0) {
+                $UltixSync.Logs.Enqueue(" -> [3/5] Flushed Catroot2 cryptographic catalog cache and WU DataStore ($cacheDel object(s)).")
+            } else {
                 $stageErrors++
-                $UltixSync.Logs.Enqueue(" -> [3/5] [!] Catroot2/DataStore flush partial/failed: $($_.Exception.Message)")
+                $UltixSync.Logs.Enqueue(" -> [3/5] [!] Catroot2/DataStore flush partial ($cacheDel removed, $cacheSkip locked/skipped): $($cacheErrors -join '; ').")
             }
 
             # Stage 4: Per-DLL re-registration of active Win10/11 Cryptographic & WU COM DLLs with real exit verification
@@ -727,16 +755,14 @@ function Repair-WindowsUpdateSubsystem {
                 try {
                     $sPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
                     if (-not (Test-Path -LiteralPath $sPath)) { continue }
-                    $curSt     = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
-                    $wasLocked = ($curSt -eq 4)
-                    $targetSt  = if ($null -eq $curSt -or $wasLocked) { $svcDefaults[$svc] } else { [int]$curSt }
-                    $startNow  = ($svc -in @("cryptSvc", "bits", "wuauserv", "dosvc"))
+                    $startNow = ($svc -in @("cryptSvc", "bits", "wuauserv", "dosvc"))
 
-                    Set-ProtectedServiceStart -ServiceName $svc -StartValue $targetSt -StartService:$startNow -Module "Z6_Integrity"
-
-                    if ($wasLocked -and $svc -eq "dosvc") {
-                        Set-UltixRebootRequired -Reason "Services (TI)"
-                        $UltixSync.Logs.Enqueue("    [*] Unlocked TI-protected DoSvc from Start=4 -> $targetSt (Reboot recommended to finalize SCM state).")
+                    if ($svc -eq "dosvc") {
+                        [void](Unlock-UltixProtectedDoSvc -TargetStart $svcDefaults[$svc] -StartService:$startNow -Module "Z6_Integrity")
+                    } else {
+                        $curSt    = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
+                        $targetSt = if ($null -eq $curSt -or $curSt -eq 4) { $svcDefaults[$svc] } else { [int]$curSt }
+                        Set-ProtectedServiceStart -ServiceName $svc -StartValue $targetSt -StartService:$startNow -Module "Z6_Integrity"
                     }
 
                     if ($startNow) {
@@ -788,15 +814,15 @@ function Invoke-WMIAudit {
         $verifyOut = ""
         $verifyOk  = $false
         try {
-            $verifyOut = Invoke-UltixStep -Command "winmgmt.exe /verifyrepository" -Action {
-                $outText = (& winmgmt.exe /verifyrepository 2>&1 | Out-String).Trim()
-                $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-                if ($ec -ne 0) {
-                    throw "Exit Code ${ec}: $outText"
-                }
-                return $outText
-            } -Module "Z6_Integrity"
-            $verifyOk = $true
+            $vRes = Invoke-UltixExe -FilePath "winmgmt.exe" -Arguments @("/verifyrepository") -Module "Z6_Integrity" -CaptureOutput
+            if ($vRes.ExitCode -eq 0) {
+                $verifyOut = if (-not [string]::IsNullOrWhiteSpace($vRes.StdOut)) { $vRes.StdOut.Trim() } else { $vRes.StdErr.Trim() }
+                $verifyOk  = $true
+            } else {
+                $verifyErr = if (-not [string]::IsNullOrWhiteSpace($vRes.StdErr)) { $vRes.StdErr.Trim() } else { $vRes.StdOut.Trim() }
+                $verifyOut = "Exit Code $($vRes.ExitCode): $verifyErr"
+                $verifyOk  = $false
+            }
         } catch {
             $verifyOut = $_.Exception.Message
             $verifyOk  = $false
@@ -816,13 +842,15 @@ function Invoke-WMIAudit {
 
         $UltixSync.Progress = 100
         return [PSCustomObject]@{
-            VerifyOutput  = $verifyOut
-            VerifyHealthy = $verifyOk
-            CimHealthy    = $cimHealthy
+            UltixWmiAuditResult = $true
+            VerifyOutput        = $verifyOut
+            VerifyHealthy       = $verifyOk
+            CimHealthy          = $cimHealthy
         }
     } -OnComplete {
-        param($res)
+        param($taskOut)
         Update-Progress 0
+        $res = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixWmiAuditResult").Count -gt 0 }) | Select-Object -Last 1
         if ($null -ne $res) {
             if ($res.VerifyHealthy) {
                 Write-GUI "  [OK] winmgmt /verifyrepository: $($res.VerifyOutput)"
@@ -860,15 +888,14 @@ function Repair-WMIRepository {
             $UltixSync.Progress = 25
             $UltixSync.Logs.Enqueue(" -> [1/3] Running winmgmt /verifyrepository...")
             try {
-                $verifyOut = Invoke-UltixStep -Command "winmgmt.exe /verifyrepository" -Action {
-                    $outText = (& winmgmt.exe /verifyrepository 2>&1 | Out-String).Trim()
-                    $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-                    if ($ec -ne 0) {
-                        throw "Exit Code ${ec}: $outText"
-                    }
-                    return $outText
-                } -Module "Z6_Integrity"
-                $UltixSync.Logs.Enqueue("    [*] Status: $verifyOut")
+                $vRes = Invoke-UltixExe -FilePath "winmgmt.exe" -Arguments @("/verifyrepository") -Module "Z6_Integrity" -CaptureOutput
+                if ($vRes.ExitCode -eq 0) {
+                    $verifyOut = if (-not [string]::IsNullOrWhiteSpace($vRes.StdOut)) { $vRes.StdOut.Trim() } else { $vRes.StdErr.Trim() }
+                    $UltixSync.Logs.Enqueue("    [*] Status: $verifyOut")
+                } else {
+                    $verifyErr = if (-not [string]::IsNullOrWhiteSpace($vRes.StdErr)) { $vRes.StdErr.Trim() } else { $vRes.StdOut.Trim() }
+                    $UltixSync.Logs.Enqueue("    [!] Verification flagged repository error (proceeding to salvage): Exit Code $($vRes.ExitCode): $verifyErr")
+                }
             } catch {
                 $UltixSync.Logs.Enqueue("    [!] Verification flagged repository error (proceeding to salvage): $($_.Exception.Message)")
             }
@@ -876,15 +903,15 @@ function Repair-WMIRepository {
             $UltixSync.Progress = 55
             $UltixSync.Logs.Enqueue(" -> [2/3] Executing non-destructive winmgmt /salvagerepository...")
             try {
-                $salvageOut = Invoke-UltixStep -Command "winmgmt.exe /salvagerepository" -Action {
-                    $outText = (& winmgmt.exe /salvagerepository 2>&1 | Out-String).Trim()
-                    $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-                    if ($ec -ne 0) {
-                        throw "Exit Code ${ec}: $outText"
-                    }
-                    return $outText
-                } -Module "Z6_Integrity"
-                $UltixSync.Logs.Enqueue("    [*] Result: $salvageOut")
+                $sRes = Invoke-UltixExe -FilePath "winmgmt.exe" -Arguments @("/salvagerepository") -Module "Z6_Integrity" -CaptureOutput
+                if ($sRes.ExitCode -eq 0) {
+                    $salvageOut = if (-not [string]::IsNullOrWhiteSpace($sRes.StdOut)) { $sRes.StdOut.Trim() } else { $sRes.StdErr.Trim() }
+                    $UltixSync.Logs.Enqueue("    [*] Result: $salvageOut")
+                } else {
+                    $salvageFailed = $true
+                    $salvageErr = if (-not [string]::IsNullOrWhiteSpace($sRes.StdErr)) { $sRes.StdErr.Trim() } else { $sRes.StdOut.Trim() }
+                    $UltixSync.Logs.Enqueue("    [!] winmgmt /salvagerepository failed: Exit Code $($sRes.ExitCode): $salvageErr")
+                }
             } catch {
                 $salvageFailed = $true
                 $UltixSync.Logs.Enqueue("    [!] winmgmt /salvagerepository failed: $($_.Exception.Message)")
@@ -984,14 +1011,7 @@ function Clear-ShellIconCache {
 
             $UltixSync.Progress = 75
             $UltixSync.Logs.Enqueue(" -> [3/4] Restarting Explorer shell before triggering ie4uinit.exe rebuild...")
-            $expProcs = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-            if ($expProcs.Count -eq 0) {
-                [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe'" -Action {
-                    Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-                } -SuccessOutput "Explorer shell restarted" -Module "Z6_Integrity")
-            } else {
-                foreach ($ep in $expProcs) { if ($null -ne $ep) { $ep.Dispose() } }
-            }
+            Restart-UltixExplorerSafe -Module "Z6_Integrity"
             Start-Sleep -Milliseconds 1000
 
             $UltixSync.Progress = 90
@@ -1011,18 +1031,7 @@ function Clear-ShellIconCache {
             $UltixSync.Logs.Enqueue(" [!] Failed to rebuild Icon/Thumbnail cache: $($_.Exception.Message)")
         } finally {
             # Safety net: guarantee Explorer is restored even if an unexpected exception interrupted earlier stages
-            $expCheck = @(Get-Process -Name "explorer" -ErrorAction SilentlyContinue)
-            if ($expCheck.Count -eq 0) {
-                try {
-                    [void](Invoke-UltixStep -Command "Start-Process 'explorer.exe' (Safety Net)" -Action {
-                        Start-Process -FilePath "explorer.exe" -ErrorAction Stop
-                    } -SuccessOutput "Explorer shell restored" -Module "Z6_Integrity")
-                } catch {
-                    $UltixSync.Logs.Enqueue(" [!] Failed to restore explorer.exe: $($_.Exception.Message)")
-                }
-            } else {
-                foreach ($ep in $expCheck) { if ($null -ne $ep) { $ep.Dispose() } }
-            }
+            Restart-UltixExplorerSafe -Module "Z6_Integrity"
         }
     } -OnComplete {
         param($nullOut)
@@ -1086,15 +1095,16 @@ function Repair-TimeSynchronization {
             $srcOut = ""
             $srcOk  = $false
             try {
-                $srcOut = Invoke-UltixStep -Command "w32tm.exe /query /source" -Action {
-                    $outText = (& w32tm.exe /query /source 2>&1 | Out-String).Trim()
-                    $ec = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 1 }
-                    if ($ec -ne 0) {
-                        throw "Exit Code ${ec}: $outText"
-                    }
-                    return $outText
-                } -Module "Z6_Integrity"
-                $srcOk = $true
+                $srcRes = Invoke-UltixExe -FilePath "w32tm.exe" -Arguments @("/query", "/source") -Module "Z6_Integrity" -CaptureOutput
+                if ($srcRes.ExitCode -eq 0) {
+                    $srcOut = if (-not [string]::IsNullOrWhiteSpace($srcRes.StdOut)) { $srcRes.StdOut.Trim() } else { $srcRes.StdErr.Trim() }
+                    $srcOk  = $true
+                } else {
+                    $srcErr = if (-not [string]::IsNullOrWhiteSpace($srcRes.StdErr)) { $srcRes.StdErr.Trim() } else { $srcRes.StdOut.Trim() }
+                    $srcOut = "Exit Code $($srcRes.ExitCode): $srcErr"
+                    $stepErrors.Add("w32tm /query /source")
+                    $UltixSync.Logs.Enqueue("    [!] Failed to query active NTP source: $srcOut")
+                }
             } catch {
                 $srcOut = $_.Exception.Message
                 $stepErrors.Add("w32tm /query /source")
@@ -1150,6 +1160,7 @@ function Repair-UwpGamingRuntime {
     Update-Progress 10
 
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -ScriptBlock {
+        param($AppVersion)
         try {
             $errCount       = 0
             $errorNotes     = [System.Collections.Generic.List[string]]::new()
@@ -1182,14 +1193,12 @@ function Repair-UwpGamingRuntime {
                 $sPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$svc"
                 if (-not (Test-Path -LiteralPath $sPath)) { continue }
                 try {
-                    $curSt     = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
-                    $wasLocked = ($curSt -eq 4)
-                    $targetSt  = if ($wasLocked -or $svc -eq "dosvc") { $svcMap[$svc] } else { [int]$curSt }
-                    Set-ProtectedServiceStart -ServiceName $svc -StartValue $targetSt -StartService -Module "Z6_Integrity"
-
-                    if ($wasLocked -and $svc -eq "dosvc") {
-                        Set-UltixRebootRequired -Reason "Services (TI)"
-                        $UltixSync.Logs.Enqueue("    [*] Unlocked TI-protected DoSvc from Start=4 -> $targetSt (Reboot recommended to finalize SCM state).")
+                    if ($svc -eq "dosvc") {
+                        [void](Unlock-UltixProtectedDoSvc -TargetStart $svcMap[$svc] -ForceTargetStart -StartService -Module "Z6_Integrity")
+                    } else {
+                        $curSt    = (Get-ItemProperty -LiteralPath $sPath -Name "Start" -ErrorAction SilentlyContinue).Start
+                        $targetSt = if ($null -eq $curSt -or $curSt -eq 4) { $svcMap[$svc] } else { [int]$curSt }
+                        Set-ProtectedServiceStart -ServiceName $svc -StartValue $targetSt -StartService -Module "Z6_Integrity"
                     }
                 } catch {
                     $svcErrs++
@@ -1204,15 +1213,33 @@ function Repair-UwpGamingRuntime {
             # Clear any accidental Deprovisioned registry locks blocking Store, WinGet, or Xbox packages
             $deprovRoot = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned"
             if (Test-Path -LiteralPath $deprovRoot) {
-                foreach ($deprovKey in @(Get-ChildItem -LiteralPath $deprovRoot -ErrorAction SilentlyContinue | Where-Object {
-                    $_.PSChildName -match '(?i)(Winget|DesktopAppInstaller|WindowsStore|StorePurchaseApp|Xbox|GamingServices|VCLibs|UI\.Xaml|WindowsAppRuntime)'
-                })) {
+                $deprovTargets = [System.Collections.Generic.List[string]]::new()
+                foreach ($deprovKey in @(Get-ChildItem -LiteralPath $deprovRoot -ErrorAction SilentlyContinue)) {
                     try {
-                        Remove-UltixRegItem -Path "$deprovRoot\$($deprovKey.PSChildName)" -IgnoreMissing -Module "Z6_Integrity"
-                    } catch {
-                        $errCount++
-                        $UltixSync.Logs.Enqueue("    [!] Could not remove Deprovisioned lock '$($deprovKey.PSChildName)': $($_.Exception.Message)")
+                        $childName = $deprovKey.PSChildName
+                        if ($childName -match '(?i)(Winget|DesktopAppInstaller|WindowsStore|StorePurchaseApp|Xbox|GamingServices|VCLibs|UI\.Xaml|WindowsAppRuntime)') {
+                            $deprovTargets.Add($childName)
+                        }
+                    } finally {
+                        if ($null -ne $deprovKey -and $deprovKey -is [System.IDisposable]) {
+                            $deprovKey.Dispose()
+                        }
                     }
+                }
+
+                $deprovErrs = 0
+                foreach ($deprovName in $deprovTargets) {
+                    $deprovPath = "$deprovRoot\$deprovName"
+                    try {
+                        Remove-UltixRegItem -Path $deprovPath -IgnoreMissing -EscalateAcl -Module "Z6_Integrity"
+                    } catch {
+                        $deprovErrs++
+                        $errCount++
+                        $UltixSync.Logs.Enqueue("    [!] Could not remove Deprovisioned lock '$deprovName': $($_.Exception.Message)")
+                    }
+                }
+                if ($deprovErrs -gt 0) {
+                    $errorNotes.Add("Deprovisioned locks ($deprovErrs failed)")
                 }
             }
 
@@ -1227,36 +1254,39 @@ function Repair-UwpGamingRuntime {
 
             $storeCache = @(Get-ChildItem -Path "$env:LOCALAPPDATA\Packages\Microsoft.WindowsStore_*\LocalCache" -Directory -ErrorAction SilentlyContinue)
             if ($storeCache.Count -gt 0) {
-                $cacheState = @{ Removed = 0; Locked = [System.Collections.Generic.List[string]]::new() }
-                try {
-                    [void](Invoke-UltixStep -Command "Remove-Item '$env:LOCALAPPDATA\Packages\Microsoft.WindowsStore_*\LocalCache\*' -Recurse -Force" -Action {
-                        foreach ($dir in $storeCache) {
-                            foreach ($entry in @(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction Stop)) {
-                                try {
-                                    if (-not $entry.PSIsContainer) { $entry.Attributes = 'Normal' }
-                                    Remove-Item -LiteralPath $entry.FullName -Recurse -Force -ErrorAction Stop
-                                    $cacheState.Removed++
-                                } catch {
-                                    $cacheState.Locked.Add("$($entry.Name) ($($_.Exception.Message))")
-                                }
-                            }
-                        }
-                        if ($cacheState.Locked.Count -gt 0) {
-                            throw "Removed $($cacheState.Removed) item(s), but $($cacheState.Locked.Count) locked: $(($cacheState.Locked | Select-Object -First 4) -join '; ')"
-                        }
-                        return "Purged $($cacheState.Removed) Microsoft Store LocalCache item(s)"
-                    } -SuccessOutput "Flushed Microsoft Store LocalCache" -Module "Z6_Integrity")
-                    $UltixSync.Logs.Enqueue("    [*] Purged $($cacheState.Removed) Microsoft Store LocalCache item(s).")
-                } catch {
+                $storeDel    = 0
+                $storeSkip   = 0
+                $storeErrors = [System.Collections.Generic.List[string]]::new()
+                foreach ($dir in $storeCache) {
+                    $rmRes      = Remove-UltixDirectoryTree -Path $dir.FullName -KeepRoot -Module "Z6_Integrity"
+                    $storeDel  += [int]$rmRes.Deleted
+                    $storeSkip += [int]$rmRes.Skipped
+                    if ($rmRes.Skipped -gt 0) {
+                        $errDetail = if (-not [string]::IsNullOrWhiteSpace($rmRes.FirstError)) { " ($($rmRes.FirstError))" } else { "" }
+                        $storeErrors.Add("$($dir.FullName): $($rmRes.Skipped) skipped$errDetail")
+                    }
+                }
+                if ($storeSkip -eq 0) {
+                    $UltixSync.Logs.Enqueue("    [*] Purged $storeDel Microsoft Store LocalCache item(s).")
+                } else {
                     $errCount++
                     $errorNotes.Add("Store LocalCache")
-                    $UltixSync.Logs.Enqueue("    [!] Store LocalCache cleanup partial/failed: $($_.Exception.Message)")
+                    $UltixSync.Logs.Enqueue("    [!] Store LocalCache cleanup partial ($storeDel removed, $storeSkip locked/skipped): $($storeErrors -join '; ').")
                 }
             }
 
             try {
                 [void](Invoke-UltixStep -Command "wsreset.exe -i" -Action {
-                    $wsProc = Start-Process -FilePath "wsreset.exe" -ArgumentList "-i" -WindowStyle Hidden -PassThru -ErrorAction Stop
+                    $wsPsi = New-Object System.Diagnostics.ProcessStartInfo
+                    $wsPsi.FileName        = "wsreset.exe"
+                    $wsPsi.Arguments       = "-i"
+                    $wsPsi.UseShellExecute = $false
+                    $wsPsi.CreateNoWindow  = $true
+
+                    $wsProc = [System.Diagnostics.Process]::Start($wsPsi)
+                    if ($null -eq $wsProc) {
+                        throw [System.InvalidOperationException]::new("Failed to launch wsreset.exe -i")
+                    }
                     try {
                         $exited = $wsProc.WaitForExit(10000)
                         if (-not $exited) {
@@ -1321,7 +1351,13 @@ function Repair-UwpGamingRuntime {
                 $errorNotes.Add("winhttp proxy reset (Exit $ecProxy)")
                 $UltixSync.Logs.Enqueue("    [!] netsh winhttp reset proxy failed (Exit Code: $ecProxy).")
             }
-            Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -Name "ProxyEnable" -Value 0 -Type DWord -Module "Z6_Integrity"
+            try {
+                Set-UltixRegValue -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -Name "ProxyEnable" -Value 0 -Type DWord -Module "Z6_Integrity"
+            } catch {
+                $errCount++
+                $errorNotes.Add("WinINet ProxyEnable reset")
+                $UltixSync.Logs.Enqueue("    [!] Failed to reset WinINet ProxyEnable registry value: $($_.Exception.Message)")
+            }
             $tmpMsix    = Join-Path $env:TEMP "WinUltix_WingetSource2.msix"
             $sourceUrl  = "https://cdn.winget.microsoft.com/cache/source2.msix"
             $activeNics = @(Get-UltixActiveNetworkAdapters)
@@ -1390,7 +1426,7 @@ function Repair-UwpGamingRuntime {
         } catch {
             $UltixSync.Logs.Enqueue(" [!] UWP & Gaming runtime repair failed: $($_.Exception.Message)")
         }
-    } -OnComplete {
+    } -Arguments @($Global:AppVersion) -OnComplete {
         param($nullOut)
         Update-Progress 0
         Write-GUI ""
@@ -1432,7 +1468,11 @@ function Initialize-Z6UI {
             Invoke-AsyncTask -ScriptBlock $sb -ControlsToDisable $allTabButtons.ToArray() -OnComplete ({
                 param($output)
                 Update-Progress 0
-                $auditResult = $output | Select-Object -First 1
+                $auditResult = @($output | Where-Object {
+                    $_ -is [PSCustomObject] -and
+                    $_.PSObject.Properties.Match("ExitCode").Count -gt 0 -and
+                    $_.PSObject.Properties.Match("ActionData").Count -gt 0
+                }) | Select-Object -Last 1
                 if ($null -ne $auditResult) {
                     if ($auditResult.ExitCode -ne 0) {
                         $hexCode = "0x{0:X8}" -f ([int]$auditResult.ExitCode)

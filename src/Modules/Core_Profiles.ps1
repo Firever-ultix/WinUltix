@@ -54,20 +54,7 @@ function Export-WinUltixProfile {
 
         $UltixSync.Progress = 40
 
-        $customSrpMap = @{}
-        $customSrpKey = "HKLM:\SOFTWARE\WinUltix\SRP"
-        if (Test-Path -LiteralPath $customSrpKey) {
-            $regObj = Get-Item -LiteralPath $customSrpKey -ErrorAction SilentlyContinue
-            if ($null -ne $regObj) {
-                try {
-                    foreach ($p in $regObj.Property) {
-                        $customSrpMap[$p] = $regObj.GetValue($p)
-                    }
-                } finally {
-                    $regObj.Dispose()
-                }
-            }
-        }
+        $customSrpMap = Get-UltixRegValueMap -Path "HKLM:\SOFTWARE\WinUltix\SRP"
 
         $activeSrpLocks = @()
         if (Get-Command Get-RegState_SRP -ErrorAction SilentlyContinue) {
@@ -76,13 +63,14 @@ function Export-WinUltixProfile {
 
         $UltixSync.Progress = 60
 
-        # Merge disabled services across both Office (Light) and Gaming (Heavy) profiles
+        # Merge disabled services across both Office (Light) and Gaming (Heavy) profiles (skip absent services)
         $svcSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($svcFn in @("Get-ServicesState_Light", "Get-ServicesState_Heavy")) {
             if (Get-Command $svcFn -ErrorAction SilentlyContinue) {
                 foreach ($s in (& $svcFn)) {
-                    if (-not $s.IsDetected -and $null -ne $s.ActionData.Name) {
-                        [void]$svcSet.Add([string]$s.ActionData.Name)
+                    $svcName = if ($null -ne $s.ActionData) { [string]$s.ActionData.Name } else { "" }
+                    if (-not $s.IsDetected -and -not [string]::IsNullOrWhiteSpace($svcName) -and (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$svcName")) {
+                        [void]$svcSet.Add($svcName)
                     }
                 }
             }
@@ -91,7 +79,12 @@ function Export-WinUltixProfile {
 
         $activeTasks = @()
         if (Get-Command Get-TelemetryTasksState -ErrorAction SilentlyContinue) {
-            $activeTasks = @(Get-TelemetryTasksState | Where-Object { -not $_.IsDetected } | Select-Object -ExpandProperty UIDisplayName)
+            $allScheduled = @(Get-ScheduledTask -ErrorAction SilentlyContinue)
+            $activeTasks = @(Get-TelemetryTasksState | Where-Object {
+                if ($_.IsDetected -or $null -eq $_.ActionData -or [string]::IsNullOrWhiteSpace($_.ActionData.TaskPath)) { return $false }
+                $tp = [string]$_.ActionData.TaskPath
+                @($allScheduled | Where-Object { $_.TaskPath -like $tp -and $_.State -eq 'Disabled' }).Count -gt 0
+            } | Select-Object -ExpandProperty UIDisplayName)
         }
 
         $UltixSync.Progress = 75
@@ -165,24 +158,26 @@ function Export-WinUltixProfile {
             }
         }
 
-        Invoke-UltixStep -Command "Export-WinUltixProfile -Path '$OutFile'" -Action {
+        [void](Invoke-UltixStep -Command "Export-WinUltixProfile -Path '$OutFile'" -Action {
             $snapshot | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $OutFile -Encoding UTF8 -Force -ErrorAction Stop
-        } -SuccessOutput "Snapshot written ($($activeRegTweaks.Count) Reg, $($activePowerDisplay.Count) Pwr, $($activeUsbLayers.Count) USB, $($activeServices.Count) Svc)" -Module "PROFILE"
+        } -SuccessOutput "Snapshot written ($($activeRegTweaks.Count) Reg, $($activePowerDisplay.Count) Pwr, $($activeUsbLayers.Count) USB, $($activeServices.Count) Svc)" -Module "PROFILE")
         $UltixSync.Progress = 100
 
         $hwCount = @($hwSnapshot.TimerTweaks).Count + @($hwSnapshot.NVMeTweaks).Count + @($hwSnapshot.CPPCUnhidden).Count + @($hwSnapshot.GlobalNetwork).Count
         return [PSCustomObject]@{
-            FilePath  = $OutFile
-            RegCount  = $activeRegTweaks.Count
-            PwrCount  = $activePowerDisplay.Count
-            UsbCount  = $activeUsbLayers.Count
-            SvcCount  = $activeServices.Count
-            AffCount  = @($hwSnapshot.AffinityLasso).Count
-            HwCount   = $hwCount
+            UltixExportResult = $true
+            FilePath          = $OutFile
+            RegCount          = $activeRegTweaks.Count
+            PwrCount          = $activePowerDisplay.Count
+            UsbCount          = $activeUsbLayers.Count
+            SvcCount          = $activeServices.Count
+            AffCount          = @($hwSnapshot.AffinityLasso).Count
+            HwCount           = $hwCount
         }
     } -OnComplete ({
-        param($res)
+        param($taskOut)
         Update-Progress 0
+        $res = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixExportResult"
         if ($null -ne $res) {
             Write-GUI " -> [OK] Profile exported ($($res.RegCount) Reg, $($res.PwrCount) Power, $($res.UsbCount) USB, $($res.SvcCount) Svc, $($res.AffCount) Affinity, $($res.HwCount) HW Locks): $($res.FilePath)`n"
         }
@@ -193,8 +188,9 @@ function Show-WinUltixProfileImportModal {
     param([Parameter(Mandatory=$true)]$ProfileData)
 
     $categories = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $hasProp    = { param([string]$Name) return ($null -ne $ProfileData -and $null -ne $ProfileData.PSObject.Properties[$Name]) }
 
-    $regList = @($ProfileData.RegistryTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $regList = @(if (& $hasProp "RegistryTweaks") { $ProfileData.RegistryTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
     if ($regList.Count -gt 0) {
         $categories.Add([PSCustomObject]@{
             Key     = "RegistryTweaks"
@@ -204,7 +200,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    if ($ProfileData.PSObject.Properties.Match("Win32PrioritySeparation").Count -gt 0 -and $null -ne $ProfileData.Win32PrioritySeparation) {
+    if ((& $hasProp "Win32PrioritySeparation") -and $null -ne $ProfileData.Win32PrioritySeparation) {
         $qVal = [int]$ProfileData.Win32PrioritySeparation
         $qHex = ("0x{0:X2}" -f $qVal)
         $categories.Add([PSCustomObject]@{
@@ -215,7 +211,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    $pwrList = if ($ProfileData.PSObject.Properties.Match("PowerDisplayTweaks").Count -gt 0) { @($ProfileData.PowerDisplayTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
+    $pwrList = @(if (& $hasProp "PowerDisplayTweaks") { $ProfileData.PowerDisplayTweaks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
     if ($pwrList.Count -gt 0) {
         $categories.Add([PSCustomObject]@{
             Key     = "PowerDisplay"
@@ -225,7 +221,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    $usbList = if ($ProfileData.PSObject.Properties.Match("UsbSecurityLocks").Count -gt 0) { @($ProfileData.UsbSecurityLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
+    $usbList = @(if (& $hasProp "UsbSecurityLocks") { $ProfileData.UsbSecurityLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
     if ($usbList.Count -gt 0) {
         $categories.Add([PSCustomObject]@{
             Key     = "UsbSecurity"
@@ -235,9 +231,9 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    $srpList = @($ProfileData.ActiveSrpLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $srpList = @(if (& $hasProp "ActiveSrpLocks") { $ProfileData.ActiveSrpLocks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
     $customSrpLines = [System.Collections.Generic.List[string]]::new()
-    if ($null -ne $ProfileData.CustomSrpRoster) {
+    if ((& $hasProp "CustomSrpRoster") -and $null -ne $ProfileData.CustomSrpRoster) {
         foreach ($prop in $ProfileData.CustomSrpRoster.PSObject.Properties) {
             $customSrpLines.Add(" - [Custom] $($prop.Name) => $($prop.Value)")
         }
@@ -254,7 +250,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    $svcList = @($ProfileData.DisabledServices | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $svcList = @(if (& $hasProp "DisabledServices") { $ProfileData.DisabledServices | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
     if ($svcList.Count -gt 0) {
         $categories.Add([PSCustomObject]@{
             Key     = "Services"
@@ -264,7 +260,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    $tskList = if ($ProfileData.PSObject.Properties.Match("DisabledTasks").Count -gt 0) { @($ProfileData.DisabledTasks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) } else { @() }
+    $tskList = @(if (& $hasProp "DisabledTasks") { $ProfileData.DisabledTasks | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
     if ($tskList.Count -gt 0) {
         $categories.Add([PSCustomObject]@{
             Key     = "Tasks"
@@ -274,7 +270,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    if ($ProfileData.PSObject.Properties.Match("StartMenuClean").Count -gt 0 -and $ProfileData.StartMenuClean -eq $true) {
+    if ((& $hasProp "StartMenuClean") -and $ProfileData.StartMenuClean -eq $true) {
         $categories.Add([PSCustomObject]@{
             Key     = "StartMenu"
             Title   = "Start Menu 3-Icon Clean Layout"
@@ -283,7 +279,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    if ($ProfileData.PSObject.Properties.Match("DnsProfile").Count -gt 0 -and $null -ne $ProfileData.DnsProfile -and -not [string]::IsNullOrWhiteSpace($ProfileData.DnsProfile.Provider)) {
+    if ((& $hasProp "DnsProfile") -and $null -ne $ProfileData.DnsProfile -and $null -ne $ProfileData.DnsProfile.PSObject.Properties["Provider"] -and -not [string]::IsNullOrWhiteSpace($ProfileData.DnsProfile.Provider)) {
         $dp = $ProfileData.DnsProfile
         $dnsInfo = "Provider    : $($dp.Provider)`r`nNative DoH  : $(if($dp.EnableDoH){'Enabled'}else{'Disabled'})`r`nIPv6 DNS    : $(if($dp.EnableIPv6){'Enabled'}else{'Disabled'})"
         $categories.Add([PSCustomObject]@{
@@ -294,7 +290,7 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    $affList = @($ProfileData.AffinityLasso | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $affList = @(if (& $hasProp "AffinityLasso") { $ProfileData.AffinityLasso | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } })
     if ($affList.Count -gt 0) {
         $categories.Add([PSCustomObject]@{
             Key     = "AffinityLasso"
@@ -305,12 +301,12 @@ function Show-WinUltixProfileImportModal {
     }
 
     $hwDetail = [System.Collections.Generic.List[string]]::new()
-    if ($ProfileData.PSObject.Properties.Match("HardwareLocks").Count -gt 0 -and $null -ne $ProfileData.HardwareLocks) {
+    if ((& $hasProp "HardwareLocks") -and $null -ne $ProfileData.HardwareLocks) {
         $hl = $ProfileData.HardwareLocks
-        foreach ($x in @($hl.CPPCUnhidden))  { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [CPPC] Unhide: $x") } }
-        foreach ($x in @($hl.TimerTweaks))   { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [Timer] $x") } }
-        foreach ($x in @($hl.NVMeTweaks))    { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [NVMe/IO] $x") } }
-        foreach ($x in @($hl.GlobalNetwork)) { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [TCP] $x") } }
+        if ($null -ne $hl.PSObject.Properties["CPPCUnhidden"])  { foreach ($x in @($hl.CPPCUnhidden))  { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [CPPC] Unhide: $x") } } }
+        if ($null -ne $hl.PSObject.Properties["TimerTweaks"])   { foreach ($x in @($hl.TimerTweaks))   { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [Timer] $x") } } }
+        if ($null -ne $hl.PSObject.Properties["NVMeTweaks"])    { foreach ($x in @($hl.NVMeTweaks))    { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [NVMe/IO] $x") } } }
+        if ($null -ne $hl.PSObject.Properties["GlobalNetwork"]) { foreach ($x in @($hl.GlobalNetwork)) { if (-not [string]::IsNullOrWhiteSpace($x)) { $hwDetail.Add(" - [TCP] $x") } } }
     }
     if ($hwDetail.Count -gt 0) {
         $categories.Add([PSCustomObject]@{
@@ -321,19 +317,12 @@ function Show-WinUltixProfileImportModal {
         })
     }
 
-    $modal = New-Object System.Windows.Forms.Form
-    $modal.Text = "WinUltix - Inspect & Select Profile Categories to Import"
-    $modal.Size = New-Object System.Drawing.Size(860, 620)
-    $modal.MinimumSize = New-Object System.Drawing.Size(820, 520)
-    $modal.StartPosition = "CenterParent"
-    $modal.FormBorderStyle = "Sizable"
-    $modal.BackColor = [System.Drawing.Color]::FromArgb(255, 26, 27, 30)
-    $modal.ForeColor = [System.Drawing.Color]::White
-    $modal.Add_HandleCreated({ Enable-WinUltixDarkTitleBar -Form $this })
+    $modal = New-UltixModalDialog -Title "WinUltix - Inspect & Select Profile Categories to Import" -Width 860 -Height 620 -MinWidth 820 -MinHeight 520
 
-    $srcMachine = if ($ProfileData.SourceMachine) { [string]$ProfileData.SourceMachine } else { "Unknown" }
-    $srcVer     = if ($ProfileData.AppVersion) { [string]$ProfileData.AppVersion } else { "Unknown" }
-    $srcTs      = if ($ProfileData.ExportTimestamp) { [string]$ProfileData.ExportTimestamp } else { "Unknown" }
+    $srcMachine = if ((& $hasProp "SourceMachine") -and $ProfileData.SourceMachine) { [string]$ProfileData.SourceMachine } else { "Unknown" }
+    $srcVer     = if ((& $hasProp "AppVersion") -and $ProfileData.AppVersion) { [string]$ProfileData.AppVersion } else { "Unknown" }
+    $srcTs      = if ((& $hasProp "ExportTimestamp") -and $ProfileData.ExportTimestamp) { [string]$ProfileData.ExportTimestamp } else { "Unknown" }
+
 
     $lblMeta = New-Object System.Windows.Forms.Label
     $lblMeta.Text = "Snapshot: $srcMachine  |  App: $srcVer  |  Exported: $srcTs`r`nZero Black Boxes: Click any category on the left to inspect its exact items, and uncheck anything you want to skip."
@@ -366,17 +355,12 @@ function Show-WinUltixProfileImportModal {
     $btnSelNone.Font = Get-UltixFittedFont -Control $btnSelNone -Role "ToolbarButton"
     $btnSelNone.Enabled = ($categories.Count -gt 0)
 
-    $localFonts = [System.Collections.Generic.List[System.Drawing.Font]]::new()
-    $fntPreviewHdr = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-    $fntPreviewTxt = New-Object System.Drawing.Font("Consolas", 9.0)
-    $localFonts.AddRange([System.Drawing.Font[]]@($fntPreviewHdr, $fntPreviewTxt))
-
     $lblPreviewHdr = New-Object System.Windows.Forms.Label
     $lblPreviewHdr.Text = "Category Contents Preview:"
     $lblPreviewHdr.UseMnemonic = $false
     $lblPreviewHdr.Location = New-Object System.Drawing.Point(415, 59)
     $lblPreviewHdr.Size = New-Object System.Drawing.Size(415, 20)
-    $lblPreviewHdr.Font = $fntPreviewHdr
+    $lblPreviewHdr.Font = Get-UltixFont -Role "ModalLabel"
     $lblPreviewHdr.ForeColor = [System.Drawing.Color]::LightSkyBlue
     $lblPreviewHdr.Anchor = 'Top, Left, Right'
 
@@ -407,7 +391,7 @@ function Show-WinUltixProfileImportModal {
     $txtPreview.ReadOnly = $true
     $txtPreview.WordWrap = $false
     $txtPreview.ScrollBars = "Both"
-    $txtPreview.Font = $fntPreviewTxt
+    $txtPreview.Font = Get-UltixFont -Role "ModalMono"
     $txtPreview.Anchor = 'Top, Bottom, Left, Right'
 
     $bgEven = [System.Drawing.Color]::FromArgb(255, 28, 30, 34)
@@ -480,8 +464,7 @@ function Show-WinUltixProfileImportModal {
     $modal.CancelButton = $btnCancel
 
     try {
-        $useOwner = ($null -ne $global:form -and -not $global:form.IsDisposed -and -not $global:form.InvokeRequired)
-        $dlgRes   = if ($useOwner) { $modal.ShowDialog($global:form) } else { $modal.ShowDialog() }
+        $dlgRes = Show-UltixModalDialog -Form $modal
         if ($dlgRes -eq [System.Windows.Forms.DialogResult]::OK) {
             $chosen = [System.Collections.Generic.List[string]]::new()
             foreach ($it in $lvCats.Items) {
@@ -494,9 +477,6 @@ function Show-WinUltixProfileImportModal {
         return $null
     } finally {
         $modal.Dispose()
-        foreach ($f in $localFonts) {
-            if ($null -ne $f) { $f.Dispose() }
-        }
     }
 }
 
@@ -538,7 +518,8 @@ function Import-WinUltixProfile {
     Invoke-AsyncTask -ControlsToDisable $ControlsToDisable -Arguments @($profileData, @($selectedCats)) -ScriptBlock {
         param($Snapshot, [string[]]$SelectedCategories)
 
-        $UltixSync.TrackFailureLogs = $true
+        $UltixSync.TrackFailureLogs  = $true
+        $UltixSync.ExplorerRestarted = $false
         $catSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($ck in $SelectedCategories) { [void]$catSet.Add($ck) }
 
@@ -557,7 +538,7 @@ function Import-WinUltixProfile {
             $UltixSync.LockProgress = $true
             $hadCatErr = $false
             try {
-                & $Action
+                [void](& $Action)
             } catch {
                 $hadCatErr = $true
                 $importCtx.CategoryErrors++
@@ -613,13 +594,18 @@ function Import-WinUltixProfile {
                 })
 
                 if ($toApplyReg.Count -gt 0) {
-                    Invoke-ApplyRegistry -SelectedItems $toApplyReg -CategoryName "Imported Profile" -Operation "Apply"
-                    $importCtx.ModifiedRegItems = $toApplyReg
+                    if (Get-Command Invoke-ApplyRegistry -ErrorAction SilentlyContinue) {
+                        Invoke-ApplyRegistry -SelectedItems $toApplyReg -CategoryName "Imported Profile" -Operation "Apply"
+                        $importCtx.ModifiedRegItems = $toApplyReg
+                    } else {
+                        $UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyRegistry' - RegistryTweaks skipped.")
+                        Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyRegistry'" -ExitCode 1 -Module "PROFILE"
+                    }
                 }
             }
         }
 
-        if ($catSet.Contains("QuantumScheduler") -and $Snapshot.PSObject.Properties.Match("Win32PrioritySeparation").Count -gt 0 -and $null -ne $Snapshot.Win32PrioritySeparation) {
+        if ($catSet.Contains("QuantumScheduler") -and $null -ne $Snapshot.PSObject.Properties["Win32PrioritySeparation"] -and $null -ne $Snapshot.Win32PrioritySeparation) {
             & $invokeCategory "QuantumScheduler" {
                 $savedQuantum = [int]$Snapshot.Win32PrioritySeparation
                 $prioKey = "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl"
@@ -631,7 +617,7 @@ function Import-WinUltixProfile {
         $UltixSync.Progress = 35
 
         # 3. 7-Point Power & Display Tweaks
-        if ($catSet.Contains("PowerDisplay") -and $Snapshot.PSObject.Properties.Match("PowerDisplayTweaks").Count -gt 0 -and @($Snapshot.PowerDisplayTweaks).Count -gt 0 -and (Get-Command Get-PowerDisplayState -ErrorAction SilentlyContinue)) {
+        if ($catSet.Contains("PowerDisplay") -and $null -ne $Snapshot.PSObject.Properties["PowerDisplayTweaks"] -and @($Snapshot.PowerDisplayTweaks).Count -gt 0 -and (Get-Command Get-PowerDisplayState -ErrorAction SilentlyContinue)) {
             & $invokeCategory "PowerDisplay" {
                 $pwrSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                 foreach ($p in $Snapshot.PowerDisplayTweaks) {
@@ -642,7 +628,12 @@ function Import-WinUltixProfile {
                     $pwrSet.Contains($cleanName) -and $_.IsDetected
                 })
                 if ($toApplyPwr.Count -gt 0) {
-                    Invoke-ApplyPowerDisplay -SelectedItems $toApplyPwr -Operation "Apply"
+                    if (Get-Command Invoke-ApplyPowerDisplay -ErrorAction SilentlyContinue) {
+                        Invoke-ApplyPowerDisplay -SelectedItems $toApplyPwr -Operation "Apply"
+                    } else {
+                        $UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyPowerDisplay' - PowerDisplay skipped.")
+                        Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyPowerDisplay'" -ExitCode 1 -Module "PROFILE"
+                    }
                 }
             }
         }
@@ -650,7 +641,7 @@ function Import-WinUltixProfile {
         $UltixSync.Progress = 50
 
         # 4. 4-Layer USB Security Guard
-        if ($catSet.Contains("UsbSecurity") -and $Snapshot.PSObject.Properties.Match("UsbSecurityLocks").Count -gt 0 -and @($Snapshot.UsbSecurityLocks).Count -gt 0 -and (Get-Command Get-UsbSecurityState -ErrorAction SilentlyContinue)) {
+        if ($catSet.Contains("UsbSecurity") -and $null -ne $Snapshot.PSObject.Properties["UsbSecurityLocks"] -and @($Snapshot.UsbSecurityLocks).Count -gt 0 -and (Get-Command Get-UsbSecurityState -ErrorAction SilentlyContinue)) {
             & $invokeCategory "UsbSecurity" {
                 $usbSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
                 foreach ($u in $Snapshot.UsbSecurityLocks) { [void]$usbSet.Add([string]$u) }
@@ -658,7 +649,12 @@ function Import-WinUltixProfile {
                     ($usbSet.Contains($_.ActionData.Layer) -or $usbSet.Contains($_.UIDisplayName)) -and $_.IsDetected
                 })
                 if ($toApplyUsb.Count -gt 0) {
-                    Invoke-ApplyUsbSecurity -SelectedItems $toApplyUsb -Operation "Apply"
+                    if (Get-Command Invoke-ApplyUsbSecurity -ErrorAction SilentlyContinue) {
+                        Invoke-ApplyUsbSecurity -SelectedItems $toApplyUsb -Operation "Apply"
+                    } else {
+                        $UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyUsbSecurity' - UsbSecurity skipped.")
+                        Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyUsbSecurity'" -ExitCode 1 -Module "PROFILE"
+                    }
                 }
             }
         }
@@ -672,7 +668,12 @@ function Import-WinUltixProfile {
                 foreach ($s in $Snapshot.ActiveSrpLocks) { [void]$srpSet.Add([string]$s) }
                 $toApplySrp = @(Get-RegState_SRP | Where-Object { $srpSet.Contains($_.UIDisplayName) -and $_.IsDetected })
                 if ($toApplySrp.Count -gt 0) {
-                    Invoke-ApplySRP -SelectedItems $toApplySrp -Operation "Apply"
+                    if (Get-Command Invoke-ApplySRP -ErrorAction SilentlyContinue) {
+                        Invoke-ApplySRP -SelectedItems $toApplySrp -Operation "Apply"
+                    } else {
+                        $UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplySRP' - SrpLocks skipped.")
+                        Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplySRP'" -ExitCode 1 -Module "PROFILE"
+                    }
                 }
             }
         }
@@ -699,7 +700,12 @@ function Import-WinUltixProfile {
 
                 $toApplySvc = @($mergedSvcCatalog | Where-Object { $svcTargetSet.Contains($_.ActionData.Name) -and $_.IsDetected })
                 if ($toApplySvc.Count -gt 0) {
-                    Invoke-ApplyServices -SelectedItems $toApplySvc -ProfileName "Imported Profile" -Operation "Apply"
+                    if (Get-Command Invoke-ApplyServices -ErrorAction SilentlyContinue) {
+                        Invoke-ApplyServices -SelectedItems $toApplySvc -ProfileName "Imported Profile" -Operation "Apply"
+                    } else {
+                        $UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyServices' - Services skipped.")
+                        Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyServices'" -ExitCode 1 -Module "PROFILE"
+                    }
                 }
             }
         }
@@ -711,7 +717,12 @@ function Import-WinUltixProfile {
                 foreach ($tk in $Snapshot.DisabledTasks) { [void]$taskSet.Add([string]$tk) }
                 $toApplyTasks = @(Get-TelemetryTasksState | Where-Object { $taskSet.Contains($_.UIDisplayName) -and $_.IsDetected })
                 if ($toApplyTasks.Count -gt 0) {
-                    Invoke-ApplyTasks -SelectedItems $toApplyTasks -Operation "Apply"
+                    if (Get-Command Invoke-ApplyTasks -ErrorAction SilentlyContinue) {
+                        Invoke-ApplyTasks -SelectedItems $toApplyTasks -Operation "Apply"
+                    } else {
+                        $UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Invoke-ApplyTasks' - Tasks skipped.")
+                        Write-UltixExpertResult -OutputText "Missing function 'Invoke-ApplyTasks'" -ExitCode 1 -Module "PROFILE"
+                    }
                 }
             }
         }
@@ -719,19 +730,25 @@ function Import-WinUltixProfile {
         $UltixSync.Progress = 90
 
         # 8. Start Menu 3-Icon Layout & Active DNS/DoH Profile
-        if ($catSet.Contains("StartMenu") -and $Snapshot.PSObject.Properties.Match("StartMenuClean").Count -gt 0 -and $Snapshot.StartMenuClean -eq $true -and (Get-Command Clear-StartMenu -ErrorAction SilentlyContinue)) {
+        if ($catSet.Contains("StartMenu") -and $null -ne $Snapshot.PSObject.Properties["StartMenuClean"] -and $Snapshot.StartMenuClean -eq $true -and (Get-Command Clear-StartMenu -ErrorAction SilentlyContinue)) {
             & $invokeCategory "StartMenu" {
-                $smCur = @(Get-StartMenuState) | Select-Object -First 1
-                if ($null -ne $smCur -and $smCur.IsDetected) {
-                    [void](Clear-StartMenu -Operation "Apply")
-                    if ($null -eq $UltixSync.NestedErrors -or $UltixSync.NestedErrors.Count -eq 0) {
-                        $importCtx.DidClearStartMenu = $true
+                if (Get-Command Get-StartMenuState -ErrorAction SilentlyContinue) {
+                    $smCur = @(Get-StartMenuState) | Select-Object -First 1
+                    if ($null -ne $smCur -and $smCur.IsDetected) {
+                        $UltixSync.ExplorerRestarted = $false
+                        [void](Clear-StartMenu -Operation "Apply")
+                        if ($UltixSync.ExplorerRestarted -eq $true) {
+                            $importCtx.DidClearStartMenu = $true
+                        }
                     }
+                } else {
+                    $UltixSync.Logs.Enqueue("  [ERROR] Missing function 'Get-StartMenuState' - StartMenu skipped.")
+                    Write-UltixExpertResult -OutputText "Missing function 'Get-StartMenuState'" -ExitCode 1 -Module "PROFILE"
                 }
             }
         }
 
-        if ($catSet.Contains("DnsProfile") -and $Snapshot.PSObject.Properties.Match("DnsProfile").Count -gt 0 -and $null -ne $Snapshot.DnsProfile -and -not [string]::IsNullOrWhiteSpace($Snapshot.DnsProfile.Provider) -and (Get-Command Set-CustomDNS -ErrorAction SilentlyContinue)) {
+        if ($catSet.Contains("DnsProfile") -and $null -ne $Snapshot.PSObject.Properties["DnsProfile"] -and $null -ne $Snapshot.DnsProfile -and -not [string]::IsNullOrWhiteSpace($Snapshot.DnsProfile.Provider) -and (Get-Command Set-CustomDNS -ErrorAction SilentlyContinue)) {
             & $invokeCategory "DnsProfile" {
                 Set-CustomDNS -Provider ([string]$Snapshot.DnsProfile.Provider) -EnableDoH ([bool]$Snapshot.DnsProfile.EnableDoH) -EnableIPv6 ([bool]$Snapshot.DnsProfile.EnableIPv6)
             }
@@ -770,7 +787,7 @@ function Import-WinUltixProfile {
     } -OnComplete ({
         param($taskOut)
         Update-Progress 0
-        $resObj = @($taskOut | Where-Object { $_ -is [PSCustomObject] -and $_.PSObject.Properties.Match("UltixImportResult").Count -gt 0 }) | Select-Object -Last 1
+        $resObj = Get-UltixTaskResult -Output $taskOut -MarkerProperty "UltixImportResult"
         if ($null -ne $resObj -and @($resObj.ModifiedRegItems).Count -gt 0) {
             if ($resObj.DidClearStartMenu) {
                 # Explorer was already restarted by Clear-StartMenu; avoid a duplicate restart

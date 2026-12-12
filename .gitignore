@@ -33,3 +33,4 @@ WinUltix*.exe
 START.cmd
 wery*
 tmp/
+test/
