@@ -21,7 +21,7 @@ irm https://raw.githubusercontent.com/Firever-ultix/WinUltix/main/build/WinUltix
 **Prefer a standalone app?** Download `WinUltix_3.45.exe` (`1073 KB`) from **[Releases](https://github.com/Firever-ultix/WinUltix/releases)** (compiled from `WinUltix_Monolith.ps1`, `1033 KB`).
 
 * **`WinUltix_3.45.exe` SHA-256:** `8D0C35CAD92F60B13F7824556DFBF92C4A705211BDDF2D146006C7BF96F531AD`
-* **Build Verification:** Microsoft Defender CLI (`MpCmdRun.exe -Scan -ScanType 3`): **0 threats detected** · Regression Suite: **12/12 PASS** (`332 Passed`, `0 Failed`).
+* **Build Verification:** Microsoft Defender CLI (`MpCmdRun.exe -Scan -ScanType 3`): **0 threats detected** · VirusTotal: **[3/68 (Generic Static ML only)](https://www.virustotal.com/gui/file/8d0c35cad92f60b13f7824556dfbf92c4a705211bddf2d146006c7bf96f531ad)** · Regression Suite: **12/12 PASS** (`332 Passed`, `0 Failed`).
 
 ---
 
@@ -133,8 +133,9 @@ Buttons are color-coded for fast scanning: **Slate** = Standard Action · **Stee
 
 ### 🛡️ Antivirus False Positives & Transparency
 
-Because WinUltix is unsigned, requests Administrator rights, and modifies system registry keys, hardware power states, and OS services, heuristic antivirus scanners can occasionally flag the compiled `.exe`:
+Because WinUltix is an unsigned `.NET` (`MSIL`) wrapper that requests Administrator rights and modifies system registry keys, hardware power states, and OS services, generic static machine-learning (`Static ML`) scanners on VirusTotal can occasionally flag the compiled `.exe` even with zero signature or behavioral detections:
 
+* **Latest VirusTotal Scan (`v3.45`):** **[3/68](https://www.virustotal.com/gui/file/8d0c35cad92f60b13f7824556dfbf92c4a705211bddf2d146006c7bf96f531ad)** — strictly generic unsigned-PE ML flags (`SecureAge`, `SentinelOne Static ML`, `Tamiza`); clean across Microsoft Defender and major AV engines.
 * **100% Open Source & Clean Hygiene:** Every single line is readable in `/src/Modules` (with zero obfuscation, zero `AllocConsole` hooks, and zero `-WindowStyle Hidden` flags—actively enforced by the Tier 1 static test gate). You can audit the code, run directly from memory (`irm ... | iex`), inspect every executed command live with **`[ Expert: ON ]`**, or compile your own `.exe` using `Compile-WinUltix.ps1` (which runs an automatic post-build Windows Defender `MpCmdRun.exe` verification scan).
 
 ---
